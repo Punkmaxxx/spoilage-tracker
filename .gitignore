@@ -1,0 +1,11 @@
+# runtime data — never commit
+spoilage.db
+spoilage.db-wal
+spoilage.db-shm
+*.db-wal
+*.db-shm
+backups/
+reference/
+__pycache__/
+*.pyc
+.pytest_cache/

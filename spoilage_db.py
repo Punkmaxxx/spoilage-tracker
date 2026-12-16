@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Spoilage Tracker — data layer.
+
+Reads the product databases created by the barcode-inventory scanner app
+(read-only reference catalogue) and keeps a separate SQLite store of
+expiration-date / incoming-stock entries:
+
+    expirations(id, upc, expiration_date, quantity, source_db,
+                recorded_at, updated_at)
+
+Scanning a product in the GUI/CLI matches it against the reference
+catalogue, then asks for two things: the expiration date and the stock /
+inventory received.  Entries are listed by expiration date with a status
+(Expired / Today / Tomorrow / In N days); the daily report covers today and
+the next two days so it can later feed a once-a-day email.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+APP_NAME = "Spoilage Tracker"
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_STORE_NAME = "spoilage.db"
+DEFAULT_DATABASE_LABEL = "default"
+REPORT_DAYS = 2      # "today + the next two days"
+SOON_DAYS = 2        # entries this close (inclusive of today) count as soon
+
+# --------------------------------------------------------------------------
+# Reference databases (products created by the barcode-inventory scanner)
+# --------------------------------------------------------------------------
+
+
+def default_reference_dir() -> Path:
+    """Where to look for the scanner app's product databases.
+
+    Order: $SPOILAGE_REFERENCE_DIR, then a sibling ``barcode-inventory``
+    repo's ``databases/`` folder, then ``./reference`` next to this script.
+    """
+    env = os.environ.get("SPOILAGE_REFERENCE_DIR")
+    if env:
+        return Path(env).expanduser()
+    for candidate in (BASE_DIR.parent / "barcode-inventory" / "databases",
+                      BASE_DIR / "reference"):
+        if candidate.is_dir():
+            return candidate
+    return BASE_DIR.parent / "barcode-inventory" / "databases"
+
+
+def slugify(label: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (label or "").strip().lower()).strip("-")
+    return slug or "database"
+
+
+def label_from_stem(stem: str) -> str:
+    """'cheese-kraut' -> 'Cheese Kraut'."""
+    words = [w for w in re.split(r"[-_]+", stem) if w]
+    return " ".join(w[:1].upper() + w[1:] for w in words) or stem
+
+
+class ReferenceCatalog:
+    """Read-only index of products from the scanner app's labeled databases.
+
+    Every ``*.db`` file in the reference directory with a ``products`` table
+    is read once (and on :meth:`reload`).  ``order.json`` (written by the
+    scanner app) is honoured for label ordering when present.
+    """
+
+    def __init__(self, reference_dir=None):
+        self.reference_dir = (Path(reference_dir).expanduser()
+                              if reference_dir else default_reference_dir())
+        self.products: dict[str, dict] = {}
+        self.labels: list[str] = []
+        self.by_label: dict[str, list[str]] = {}
+        self.errors: list[str] = []
+        self.reload()
+
+    # -- loading ---------------------------------------------------------
+    def _db_files(self) -> list[tuple[str, Path]]:
+        if not self.reference_dir.is_dir():
+            return []
+        order: list[str] = []
+        try:
+            data = json.loads((self.reference_dir / "order.json")
+                              .read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                order = [str(x) for x in data]
+        except (OSError, ValueError, TypeError):
+            order = []
+        pos = {slugify(label): i for i, label in enumerate(order)}
+        labelled = [(label_from_stem(p.stem), p)
+                    for p in sorted(self.reference_dir.glob("*.db"))]
+        labelled.sort(key=lambda item: (pos.get(slugify(item[0]), 10_000),
+                                        item[0].lower()))
+        return labelled
+
+    def reload(self) -> None:
+        products: dict[str, dict] = {}
+        labels: list[str] = []
+        by_label: dict[str, list[str]] = {}
+        errors: list[str] = []
+        for label, path in self._db_files():
+            try:
+                uri = f"{path.resolve().as_uri()}?mode=ro"
+                con = sqlite3.connect(uri, uri=True)
+                con.row_factory = sqlite3.Row
+                try:
+                    cols = {r[1] for r in
+                            con.execute("PRAGMA table_info(products)")}
+                    if "upc" not in cols:
+                        raise sqlite3.OperationalError("no products table")
+                    wanted = ("upc", "title", "brand", "category", "size")
+                    sel = ", ".join(c for c in wanted if c in cols)
+                    rows = con.execute(
+                        f"SELECT {sel} FROM products").fetchall()
+                finally:
+                    con.close()
+            except Exception as exc:  # unreadable / not a scanner DB
+                errors.append(f"{path.name}: {exc}")
+                continue
+            labels.append(label)
+            by_label[label] = []
+            for r in rows:
+                row = dict(r)
+                upc = str(row.get("upc") or "").strip()
+                if not upc or upc in products:
+                    continue
+                products[upc] = {
+                    "upc": upc,
+                    "title": row.get("title") or "",
+                    "brand": row.get("brand") or "",
+                    "category": row.get("category") or "",
+                    "size": row.get("size") or "",
+                    "source": label,
+                }
+                by_label[label].append(upc)
+        self.products = products
+        self.labels = labels
+        self.by_label = by_label
+        self.errors = errors
+
+    # -- queries ---------------------------------------------------------
+    def lookup(self, code: str) -> dict | None:
+        return self.products.get(str(code or "").strip())
+
+    @property
+    def product_count(self) -> int:
+        return len(self.products)
+
+
+# --------------------------------------------------------------------------
+# Codes, dates, quantities
+# --------------------------------------------------------------------------
+
+
+def normalize_code(raw: str) -> str:
+    """Trim whitespace/newlines the scanner may append; never strip zeros."""
+    return (raw or "").strip()
+
+
+def is_valid_gtin(code: str) -> bool:
+    """GTIN check digit (8-14 digits, incl. UPC-A / EAN-13 / GTIN-14)."""
+    if not code or not code.isdigit() or not (8 <= len(code) <= 14):
+        return False
+    total = sum(int(c) * (3 if i % 2 == 0 else 1)
+                for i, c in enumerate(reversed(code[:-1])))
+    return (10 - total % 10) % 10 == int(code[-1])
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%m-%d-%Y",
+                 "%m/%d/%y", "%b %d, %Y", "%B %d, %Y", "%d %b %Y",
+                 "%d %B %Y")
+
+
+def parse_date_input(value, today: date | None = None) -> str:
+    """Validate an expiration date and return ISO ``YYYY-MM-DD``.
+
+    Accepts YYYY-MM-DD, MM/DD/YYYY, M/D/YY, 'Dec 25, 2026', etc.  A bare
+    ``MM/DD`` (e.g. ``12/25``) uses the current year, rolling to next year
+    when that date is already well past (>183 days ago).  Raises
+    ``ValueError`` with a short user-facing message.
+    """
+    today = today or date.today()
+    s = str(value or "").strip()
+    if not s:
+        raise ValueError("Enter the expiration date (YYYY-MM-DD).")
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})", s)
+    if m:
+        month, day = int(m.group(1)), int(m.group(2))
+        try:
+            parsed = date(today.year, month, day)
+        except ValueError:
+            raise ValueError(f"'{s}' is not a valid date.")
+        if (today - parsed).days > 183:
+            try:
+                parsed = parsed.replace(year=today.year + 1)
+            except ValueError:  # Feb 29 on a non-leap year
+                raise ValueError(f"'{s}' is not a valid date.")
+        return parsed.isoformat()
+    raise ValueError("Use YYYY-MM-DD (or MM/DD/YYYY) for the expiration date.")
+
+
+def parse_quantity(value) -> int:
+    """Validate stock/inventory: a whole number >= 0. Raises ValueError."""
+    s = str(value if value is not None else "").strip()
+    if not s:
+        raise ValueError("Enter the stock / inventory quantity.")
+    if not re.fullmatch(r"\d+", s):
+        raise ValueError("Stock / inventory must be a whole number (0 or more).")
+    qty = int(s)
+    if qty > 10_000_000:
+        raise ValueError("Stock / inventory is too large.")
+    return qty
+
+
+def days_until(expiration_date: str, today: date | None = None) -> int:
+    """Days from today until the ISO expiration date (negative = overdue)."""
+    today = today or date.today()
+    return (date.fromisoformat(expiration_date) - today).days
+
+
+def expiry_status(expiration_date: str,
+                  today: date | None = None) -> tuple[str, str]:
+    """Return (label, level) for one expiration date.
+
+    levels: expired | today | soon (<=SOON_DAYS days) | upcoming | ok
+    """
+    days = days_until(expiration_date, today)
+    if days < 0:
+        return (f"Expired {abs(days)}d", "expired")
+    if days == 0:
+        return ("Today", "today")
+    if days == 1:
+        return ("Tomorrow", "soon")
+    if days <= SOON_DAYS:
+        return (f"In {days} days", "soon")
+    if days <= 7:
+        return (f"In {days} days", "upcoming")
+    return (f"In {days} days", "ok")
+
+
+# --------------------------------------------------------------------------
+# Spoilage store (expiration-date entries in their own SQLite database)
+# --------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS expirations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    upc             TEXT NOT NULL,
+    expiration_date TEXT NOT NULL,              -- ISO YYYY-MM-DD
+    quantity        INTEGER NOT NULL DEFAULT 0, -- stock / inventory received
+    source_db       TEXT DEFAULT '',            -- reference database label
+    recorded_at     TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expirations_date ON expirations(expiration_date);
+CREATE INDEX IF NOT EXISTS idx_expirations_upc  ON expirations(upc);
+"""
+
+EXPORT_FIELDS = ("upc", "title", "brand", "category", "size",
+                 "expiration_date", "days_until", "status", "quantity",
+                 "source_db", "recorded_at", "updated_at", "id")
+
+
+def default_store_path() -> Path:
+    env = os.environ.get("SPOILAGE_STORE")
+    if env:
+        return Path(env).expanduser()
+    return BASE_DIR / DEFAULT_STORE_NAME
+
+
+class SpoilageStore:
+    """SQLite store for expiration-date / incoming-stock entries."""
+
+    def __init__(self, path=None):
+        self.path = str(path) if path else str(default_store_path())
+        parent = Path(self.path).parent
+        if str(parent) not in ("", "."):
+            parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        with self._lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.commit()
+
+    # -- validation helpers ---------------------------------------------
+    @staticmethod
+    def _check_upc(upc) -> str:
+        s = normalize_code(str(upc if upc is not None else ""))
+        if not s:
+            raise ValueError("No UPC/EAN given.")
+        if not s.isdigit():
+            raise ValueError("UPC/EAN must contain digits only.")
+        return s
+
+    # -- writes -----------------------------------------------------------
+    def add_entry(self, upc: str, expiration_date: str, quantity,
+                  source_db: str = "", today: date | None = None) -> dict:
+        """Record one incoming batch: expiration date + stock quantity."""
+        upc = self._check_upc(upc)
+        exp = parse_date_input(expiration_date, today=today)
+        qty = parse_quantity(quantity)
+        now = now_iso()
+        with self._lock:
+            cur = self.conn.execute(
+                """INSERT INTO expirations
+                   (upc, expiration_date, quantity, source_db,
+                    recorded_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (upc, exp, qty, (source_db or "").strip(), now, now))
+            self.conn.commit()
+            entry_id = cur.lastrowid
+        return self.get_entry(entry_id) or {}
+
+    def update_entry(self, entry_id: int, expiration_date=None,
+                     quantity=None, today: date | None = None) -> dict | None:
+        """Change the date and/or stock of an existing entry.
+
+        Returns the updated row, or None when the entry does not exist.
+        """
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM expirations WHERE id = ?",
+                (int(entry_id),)).fetchone()
+            if row is None:
+                return None
+            updates: dict = {}
+            if expiration_date is not None:
+                updates["expiration_date"] = parse_date_input(
+                    expiration_date, today=today)
+            if quantity is not None:
+                updates["quantity"] = parse_quantity(quantity)
+            if updates:
+                updates["updated_at"] = now_iso()
+                sets = ", ".join(f"{col} = ?" for col in updates)
+                self.conn.execute(
+                    f"UPDATE expirations SET {sets} WHERE id = ?",
+                    [*updates.values(), int(entry_id)])
+                self.conn.commit()
+        return self.get_entry(entry_id)
+
+    def delete_entry(self, entry_id) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "DELETE FROM expirations WHERE id = ?", (int(entry_id),))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # -- reads ------------------------------------------------------------
+    def get_entry(self, entry_id) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM expirations WHERE id = ?",
+                (int(entry_id),)).fetchone()
+        return dict(row) if row else None
+
+    def list_entries(self, source_db: str | None = None) -> list[dict]:
+        """All entries, soonest expiration first; optionally per aisle."""
+        with self._lock:
+            if source_db:
+                rows = self.conn.execute(
+                    """SELECT * FROM expirations WHERE source_db = ?
+                       ORDER BY expiration_date ASC, id ASC""",
+                    (source_db,)).fetchall()
+            else:
+                rows = self.conn.execute(
+                    """SELECT * FROM expirations
+                       ORDER BY expiration_date ASC, id ASC""").fetchall()
+        return [dict(r) for r in rows]
+
+    def stats(self, today: date | None = None,
+              days_ahead: int = SOON_DAYS) -> dict:
+        """Totals: entries, units, expiring within days_ahead, expired, today."""
+        today = today or date.today()
+        rows = self.list_entries()
+        units = expiring = expired = due_today = 0
+        for r in rows:
+            units += int(r["quantity"] or 0)
+            d = days_until(r["expiration_date"], today)
+            if d < 0:
+                expired += 1
+            if d == 0:
+                due_today += 1
+            if 0 <= d <= days_ahead:
+                expiring += 1
+        return {"entries": len(rows), "units": units, "expiring": expiring,
+                "expired": expired, "today": due_today}
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Enriched views, filtering, report and export
+# --------------------------------------------------------------------------
+
+
+def enrich_entry(row: dict, catalog: ReferenceCatalog | None,
+                 today: date | None = None) -> dict:
+    """Merge one stored entry with its reference product + derived status."""
+    today = today or date.today()
+    prod = catalog.lookup(row["upc"]) if catalog else None
+    label, level = expiry_status(row["expiration_date"], today)
+    return {
+        "id": int(row["id"]),
+        "upc": row["upc"],
+        "title": (prod or {}).get("title") or "",
+        "brand": (prod or {}).get("brand") or "",
+        "category": (prod or {}).get("category") or "",
+        "size": (prod or {}).get("size") or "",
+        "source_db": row.get("source_db") or (prod or {}).get("source") or "",
+        "expiration_date": row["expiration_date"],
+        "quantity": int(row["quantity"] or 0),
+        "days_until": days_until(row["expiration_date"], today),
+        "status": label,
+        "level": level,
+        "recorded_at": row.get("recorded_at") or "",
+        "updated_at": row.get("updated_at") or "",
+    }
+
+
+def build_entries(store: SpoilageStore, catalog: ReferenceCatalog | None,
+                  today: date | None = None,
+                  source_db: str | None = None) -> list[dict]:
+    """Enriched entries for display (optionally one source database)."""
+    today = today or date.today()
+    rows = store.list_entries(source_db=source_db)
+    return [enrich_entry(r, catalog, today) for r in rows]
+
+
+def filter_entries(rows: list[dict], query: str) -> list[dict]:
+    """Substring filter across upc / title / brand / category / source."""
+    q = (query or "").strip().lower()
+    if not q:
+        return list(rows)
+    keys = ("upc", "title", "brand", "category", "source_db")
+    return [r for r in rows
+            if any(q in str(r.get(k) or "").lower() for k in keys)]
+
+
+def expiring_entries(store: SpoilageStore, catalog: ReferenceCatalog | None,
+                     today: date | None = None,
+                     days_ahead: int = REPORT_DAYS) -> list[dict]:
+    """Enriched entries expiring today through today + days_ahead."""
+    today = today or date.today()
+    out = [enrich_entry(r, catalog, today) for r in store.list_entries()]
+    out = [e for e in out if 0 <= e["days_until"] <= days_ahead]
+    out.sort(key=lambda e: (e["expiration_date"], e["upc"], e["id"]))
+    return out
+
+
+def daily_report_text(entries: list[dict], today: date | None = None,
+                      days_ahead: int = REPORT_DAYS) -> str:
+    """Plain-text daily report: today and the next days_ahead days."""
+    today = today or date.today()
+    lines = [f"Spoilage report — {today.isoformat()}", ""]
+    for offset in range(0, days_ahead + 1):
+        day = (today + timedelta(days=offset)).isoformat()
+        if offset == 0:
+            heading = f"Today — {day}"
+        elif offset == 1:
+            heading = f"Tomorrow — {day}"
+        else:
+            heading = f"In {offset} days — {day}"
+        items = sorted((e for e in entries if e["expiration_date"] == day),
+                       key=lambda e: ((e.get("title") or "").lower(),
+                                      e["upc"], e["id"]))
+        plural = "item" if len(items) == 1 else "items"
+        lines.append(f"{heading}  ({len(items)} {plural})")
+        if not items:
+            lines.append("  (none)")
+        for e in items:
+            bits = [e.get("title") or "(unknown product)"]
+            extra = [str(x) for x in (e.get("brand"), e.get("source_db")) if x]
+            line = f"  • {bits[0]} — {e['quantity']} units — UPC {e['upc']}"
+            if extra:
+                line += " · " + " · ".join(extra)
+            lines.append(line)
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_rows(entries: list[dict]) -> list[dict]:
+    """Rows reduced to export fields (CSV column order / JSON objects)."""
+    return [{key: e.get(key, "") for key in EXPORT_FIELDS} for e in entries]

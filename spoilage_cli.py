@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Spoilage Tracker (CLI) — expiration-date log from the terminal.
+
+Interactive mode scans a UPC/EAN as a typed line (keyboard-wedge scanners
+send it followed by Enter), matches the code against the barcode-inventory
+reference databases, and then asks just two questions: expiration date and
+stock / inventory.
+
+    python3 spoilage_cli.py
+    python3 spoilage_cli.py --reference-dir ../barcode-inventory/databases
+
+Reports / inspection without scanning:
+
+    python3 spoilage_cli.py --report            # today + next 2 days
+    python3 spoilage_cli.py --report --days 5
+    python3 spoilage_cli.py --list              # full status list
+    python3 spoilage_cli.py --search milk
+    python3 spoilage_cli.py --stats
+    python3 spoilage_cli.py --export spoilage.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from datetime import date
+
+from spoilage_db import (EXPORT_FIELDS, REPORT_DAYS, ReferenceCatalog,
+                         SpoilageStore, build_entries, daily_report_text,
+                         expiring_entries, export_rows, filter_entries,
+                         is_valid_gtin, normalize_code, parse_date_input,
+                         parse_quantity)
+
+
+def _fmt_table_row(entry: dict) -> str:
+    return (f"#{entry['id']:<4} {entry['expiration_date']}  "
+            f"{entry['status']:<15} {entry['quantity']:>4} units  "
+            f"{entry['upc']:<14} {entry['title'] or '(unknown product)'}"
+            + (f" [{entry['source_db']}]" if entry["source_db"] else ""))
+
+
+def _print_list(store, catalog, search="", source_db=None):
+    rows = build_entries(store, catalog, source_db=source_db)
+    rows = filter_entries(rows, search)
+    rows.sort(key=lambda r: (r["expiration_date"], r["id"]))
+    if not rows:
+        print("No expiration entries.")
+        return
+    print(f"{'id':<5} {'expires':<10} {'status':<15} {'stock':>5}  "
+          f"{'upc':<14} product")
+    for e in rows:
+        print(f"{e['id']:<5} {e['expiration_date']:<10} {e['status']:<15} "
+              f"{e['quantity']:>5}  {e['upc']:<14} "
+              f"{e['title'] or '(unknown product)'}"
+              + (f" [{e['source_db']}]" if e["source_db"] else ""))
+
+
+def _print_stats(store, days_ahead):
+    s = store.stats(today=date.today(), days_ahead=days_ahead)
+    print(f"Entries: {s['entries']} · Units: {s['units']} · "
+          f"Expiring in ≤{days_ahead} days: {s['expiring']} "
+          f"(today: {s['today']}) · Expired: {s['expired']}")
+
+
+def _print_report(store, catalog, days_ahead, as_json=False, search="",
+                  source_db=None):
+    today = date.today()
+    entries = expiring_entries(store, catalog, today=today,
+                               days_ahead=days_ahead)
+    entries = filter_entries(entries, search)
+    if source_db:
+        entries = [e for e in entries if e["source_db"] == source_db]
+    if as_json:
+        print(json.dumps(export_rows(entries), indent=2, ensure_ascii=False))
+    else:
+        print(daily_report_text(entries, today=today,
+                                days_ahead=days_ahead), end="")
+
+
+def _export(store, catalog, path, search="", source_db=None):
+    rows = build_entries(store, catalog, source_db=source_db)
+    rows = filter_entries(rows, search)
+    rows.sort(key=lambda r: (r["expiration_date"], r["id"]))
+    out = export_rows(rows)
+    if path.lower().endswith(".json"):
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=2, ensure_ascii=False)
+    else:
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(EXPORT_FIELDS))
+            writer.writeheader()
+            writer.writerows(out)
+    print(f"Exported {len(out)} entries to {path}")
+
+
+HELP = """Commands while at the UPC> prompt:
+  <UPC/EAN>                     match product, then log expiration date + stock
+  list                          show the expiration status list
+  report [days]                 today + next N days (default 2)
+  stats                         totals
+  search <text>                 search entries
+  delete <id>                   delete an entry
+  export <file.csv|.json>       export all entries
+  reference                     show reference databases
+  help                          this message
+  quit                          exit"""
+
+
+def interactive(store, catalog) -> int:
+    print("Spoilage Tracker — scan/type a UPC/EAN, then give its expiration "
+          "date and stock.")
+    print(f"Reference: {catalog.product_count} products from "
+          f"{len(catalog.labels)} database(s) ({', '.join(catalog.labels) or 'none'})")
+    print(f"Store: {store.path}\nType 'help' for commands.")
+    while True:
+        try:
+            raw = input("UPC> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not raw:
+            continue
+        low = raw.lower()
+        if low in ("quit", "exit", "q"):
+            return 0
+        if low == "help":
+            print(HELP)
+            continue
+        if low == "list":
+            _print_list(store, catalog)
+            continue
+        if low == "stats":
+            _print_stats(store, REPORT_DAYS)
+            continue
+        if low == "reference":
+            print(f"Reference dir: {catalog.reference_dir}")
+            for label in catalog.labels:
+                print(f"  {label}: {len(catalog.by_label.get(label, []))} products")
+            for err in catalog.errors:
+                print(f"  warning: {err}")
+            continue
+        if low.startswith("report"):
+            parts = raw.split()
+            days = REPORT_DAYS
+            if len(parts) > 1:
+                try:
+                    days = max(0, int(parts[1]))
+                except ValueError:
+                    print("Usage: report [days]")
+                    continue
+            _print_report(store, catalog, days)
+            continue
+        if low.startswith("search"):
+            query = raw[len("search"):].strip()
+            _print_list(store, catalog, search=query)
+            continue
+        if low.startswith("delete"):
+            parts = raw.split()
+            if len(parts) != 2 or not parts[1].isdigit():
+                print("Usage: delete <id>")
+                continue
+            if store.delete_entry(int(parts[1])):
+                print(f"Deleted entry #{parts[1]}.")
+            else:
+                print(f"No entry #{parts[1]}.")
+            continue
+        if low.startswith("export"):
+            parts = raw.split(maxsplit=1)
+            if len(parts) != 2:
+                print("Usage: export <file.csv|.json>")
+                continue
+            try:
+                _export(store, catalog, parts[1])
+            except OSError as exc:
+                print(f"Export failed: {exc}")
+            continue
+
+        code = normalize_code(raw)
+        if not code.isdigit():
+            print(f"Ignored non-numeric input: {code!r}")
+            continue
+        if not is_valid_gtin(code):
+            print(f"{code}: warning — GTIN check digit failed (possible mis-scan)")
+        catalog.reload()
+        product = catalog.lookup(code)
+        if not product:
+            print(f"{code}: not found in reference databases "
+                  f"({catalog.reference_dir}) — no expiration logged.")
+            continue
+        print(f"Matched: {product['title'] or '(no title)'}"
+              + (f" — {product['brand']}" if product["brand"] else "")
+              + (f" [{product['source']}]" if product["source"] else ""))
+        try:
+            date_raw = input("Expiration date (YYYY-MM-DD): ")
+            qty_raw = input("Stock / inventory: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            continue
+        try:
+            date_iso = parse_date_input(date_raw)
+            qty = parse_quantity(qty_raw)
+            rec = store.add_entry(code, date_iso, qty,
+                                  product.get("source", ""))
+        except ValueError as exc:
+            print(f"Not logged: {exc}")
+            continue
+        print(f"Logged entry #{rec['id']}: {product['title'] or code} — "
+              f"expires {rec['expiration_date']} · stock {rec['quantity']}")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Spoilage Tracker CLI — log expiration dates and incoming "
+                    "stock for existing barcode-inventory products.")
+    parser.add_argument("--store", help="spoilage SQLite file "
+                        "(default: spoilage.db next to the scripts)")
+    parser.add_argument("--reference-dir", help="folder with the scanner app's "
+                        "product databases")
+    parser.add_argument("--report", action="store_true",
+                        help="print the expiring report (today + next N days)")
+    parser.add_argument("--days", type=int, default=REPORT_DAYS,
+                        help="days ahead for --report (default 2)")
+    parser.add_argument("--json", action="store_true",
+                        help="with --report: print JSON instead of text")
+    parser.add_argument("--list", action="store_true",
+                        help="print the expiration status list")
+    parser.add_argument("--search", default="",
+                        help="filter --list / --report / --export by text")
+    parser.add_argument("--source", help="filter by reference database label")
+    parser.add_argument("--stats", action="store_true", help="print totals")
+    parser.add_argument("--export", metavar="FILE",
+                        help="export entries (.csv or .json)")
+    args = parser.parse_args(argv)
+
+    store = SpoilageStore(args.store)
+    catalog = ReferenceCatalog(args.reference_dir)
+    try:
+        if args.report:
+            _print_report(store, catalog, args.days, args.json,
+                          args.search, args.source)
+            return 0
+        if args.list:
+            _print_list(store, catalog, args.search, args.source)
+            return 0
+        if args.stats:
+            _print_stats(store, args.days)
+            return 0
+        if args.export:
+            _export(store, catalog, args.export, args.search, args.source)
+            return 0
+        return interactive(store, catalog)
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
