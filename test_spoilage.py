@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import smtplib
 import sqlite3
 import tempfile
 import unittest
@@ -543,6 +544,37 @@ class TestMail(unittest.TestCase):
             raise RuntimeError("smtp down")
         with self.assertRaises(RuntimeError):
             sm.send_report_email(cfg, [], today=TODAY, server_factory=boom)
+
+    def test_smtp_failure_messages_mention_app_password(self):
+        cfg = sm.MailConfig(smtp_host="h", username="user", password="pw",
+                            from_addr="from@x.com", to_addrs=["to@x.com"])
+
+        class DisconnectServer:
+            def login(self, u, p):
+                raise smtplib.SMTPServerDisconnected(
+                    "Connection unexpectedly closed")
+            def quit(self):
+                pass
+
+        with self.assertRaises(RuntimeError) as cm:
+            sm.send_report_email(cfg, [], today=TODAY,
+                                 server_factory=lambda c, t: DisconnectServer())
+        self.assertIn("App Password", str(cm.exception))
+
+        class AuthFailServer:
+            def login(self, u, p):
+                raise smtplib.SMTPAuthenticationError(535,
+                                                      b"5.7.8 bad credentials")
+            def quit(self):
+                pass
+
+        with self.assertRaises(RuntimeError) as cm:
+            sm.send_report_email(cfg, [], today=TODAY,
+                                 server_factory=lambda c, t: AuthFailServer())
+        msg = str(cm.exception)
+        self.assertIn("App Password", msg)
+        self.assertIn("rejected", msg)
+        self.assertNotIn("pw", msg)   # never leak the password
 
 
 class TestSync(TempDirCase):

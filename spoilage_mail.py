@@ -252,30 +252,56 @@ def _open_smtp(cfg: MailConfig, timeout: float = 20):
     return server
 
 
+def _smtp_detail(exc) -> str:
+    raw = getattr(exc, "smtp_error", "") or ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    return (str(raw or exc)).strip()[:300]
+
+
 def send_email(cfg: MailConfig, msg: EmailMessage,
                server_factory=None, timeout: float = 20) -> str:
-    """Send one EmailMessage; returns a short result string."""
+    """Send one EmailMessage; returns a short result string.
+
+    Common auth failures are translated into actionable messages (Gmail
+    closes the connection or returns 535 when a normal password is used
+    instead of a 16-character App Password).
+    """
     problems = cfg.problems()
     if problems:
         raise ValueError("Email not configured: " + "; ".join(problems))
     factory = server_factory or _open_smtp
-    server = factory(cfg, timeout)
     try:
-        if hasattr(server, "__enter__"):
-            with server as smtp:
+        server = factory(cfg, timeout)
+        try:
+            if hasattr(server, "__enter__"):
+                with server as smtp:
+                    if cfg.username:
+                        smtp.login(cfg.username, cfg.password)
+                    smtp.send_message(msg)
+            else:
                 if cfg.username:
-                    smtp.login(cfg.username, cfg.password)
-                smtp.send_message(msg)
-        else:
-            if cfg.username:
-                server.login(cfg.username, cfg.password)
-            server.send_message(msg)
-    finally:
-        if hasattr(server, "quit") and not hasattr(server, "__enter__"):
-            try:
-                server.quit()
-            except Exception:
-                pass
+                    server.login(cfg.username, cfg.password)
+                server.send_message(msg)
+        finally:
+            if hasattr(server, "quit") and not hasattr(server, "__enter__"):
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+    except smtplib.SMTPAuthenticationError as exc:
+        raise RuntimeError(
+            "SMTP login was rejected — Gmail requires a 16-character App "
+            "Password (Google Account > Security > App passwords), not your "
+            "normal account password. Details: " + _smtp_detail(exc)) from None
+    except smtplib.SMTPServerDisconnected as exc:
+        raise RuntimeError(
+            "SMTP server closed the connection during login — this is what "
+            "Gmail does when a normal password is used instead of a 16-char "
+            "App Password (also verify security/port: ssl+465 or starttls+"
+            "587). Details: " + _smtp_detail(exc)) from None
+    except smtplib.SMTPException as exc:
+        raise RuntimeError("SMTP error: " + _smtp_detail(exc)) from None
     return ", ".join(cfg.to_addrs)
 
 

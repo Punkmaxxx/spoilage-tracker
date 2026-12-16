@@ -198,6 +198,26 @@ python3 spoilage_cli.py --email       # send the report now
 
 - `spoilage-mail.json` is git-ignored — credentials never go into the repo.
 
+**Troubleshooting Gmail / SMTP errors**
+
+- **`Connection unexpectedly closed` or `SMTP login rejected`:** you're almost
+  certainly using your **normal Gmail password** instead of an **App
+  Password**. Gmail requires 2-Step Verification + an App Password for SMTP.
+  1. Turn on 2-Step Verification (Google Account → Security → 2-Step
+     Verification) if it isn't already on.
+  2. Create an App Password: Google Account → Security → **App passwords**
+     (`https://myaccount.google.com/apppasswords`); name it e.g.
+     "Spoilage Tracker". Google shows a **16-character** code (often shown
+     as 4 groups of 4 letters). Paste it **without spaces** into
+     `spoilage-mail.json`'s `password` field (and into the data repo's
+     `SPOILAGE_SMTP_PASS` secret for the cloud workflow).
+  3. Check port/security: `465` + `ssl` or `587` + `starttls`.
+  4. If you ever typed your normal password somewhere insecure, change your
+     Google account password and create a new App Password.
+- Scheduled retries after a failure are throttled to once every 5 minutes
+  (manual **Send email** still tries immediately) so the log doesn't fill with
+  repeats.
+
 ## Cloud sync (automatic database backup)
 
 The app uploads the local database to a **private** GitHub data repository

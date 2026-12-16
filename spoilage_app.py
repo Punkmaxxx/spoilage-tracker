@@ -401,6 +401,7 @@ class SpoilageApp:
         self._sort_col = "expires"
         self._sort_desc = False
         self._email_busy = False
+        self._last_email_attempt = 0.0
         self._sync_busy = False
         self._shutting_down = False
         self._last_sync_attempt = 0.0
@@ -1028,6 +1029,7 @@ class SpoilageApp:
                 self._log("Email is already being sent…")
             return
         self._email_busy = True
+        self._last_email_attempt = time.monotonic()
         today = date.today()
         entries = expiring_entries(self.store, self.catalog, today=today,
                                    days_ahead=REPORT_DAYS)
@@ -1068,6 +1070,10 @@ class SpoilageApp:
         except ValueError:
             return
         if due:
+            # Back off scheduled retries after a failure (manual send is
+            # unaffected): don't hammer the server every tick.
+            if time.monotonic() - self._last_email_attempt < 300.0:
+                return
             self._log(f"Scheduled daily email due ({cfg.daily_time}) — "
                       "sending report…")
             self._start_email_worker(trigger="scheduled")
