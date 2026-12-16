@@ -25,13 +25,17 @@ import argparse
 import csv
 import json
 import sys
-from datetime import date
+import time
+from datetime import date, datetime
 
 from spoilage_db import (EXPORT_FIELDS, REPORT_DAYS, ReferenceCatalog,
                          SpoilageStore, build_entries, daily_report_text,
                          expiring_entries, export_rows, filter_entries,
                          is_valid_gtin, normalize_code, parse_date_input,
                          parse_quantity)
+from spoilage_mail import (daily_email_due, load_mail_config,
+                           send_report_email)
+from spoilage_sync import SyncError, load_sync_config, sync_now
 
 
 def _fmt_table_row(entry: dict) -> str:
@@ -79,6 +83,73 @@ def _print_report(store, catalog, days_ahead, as_json=False, search="",
                                 days_ahead=days_ahead), end="")
 
 
+def _send_email_now(store, catalog, config_path=None) -> int:
+    """Send the daily report email immediately (button / --email)."""
+    cfg = load_mail_config(config_path)
+    problems = cfg.problems()
+    if problems:
+        print("Email not configured: " + "; ".join(problems)
+              + " — create spoilage-mail.json (see spoilage-mail.example.json).")
+        return 1
+    today = date.today()
+    entries = expiring_entries(store, catalog, today=today,
+                               days_ahead=REPORT_DAYS)
+    try:
+        res = send_report_email(cfg, entries, today=today,
+                                days_ahead=REPORT_DAYS)
+    except Exception as exc:
+        print(f"Email failed: {exc}")
+        return 1
+    store.set_meta("last_daily_email_date", today.isoformat())
+    print(f"Email sent: {res['subject']} → {res['sent_to']}")
+    return 0
+
+
+def _run_sync(store, catalog, config_path=None) -> int:
+    """Upload the spoilage DB + reference snapshot to the cloud repo."""
+    cfg = load_sync_config(config_path)
+    try:
+        res = sync_now(config=cfg, store=store, catalog=catalog)
+    except SyncError as exc:
+        print(f"Sync failed: {exc}")
+        return 1
+    except Exception as exc:
+        print(f"Sync failed: {exc}")
+        return 1
+    print(f"Synced {len(res['files'])} files to {res['repo']} "
+          f"({res['report_count']} expiring items) at {res['uploaded_at']}")
+    return 0
+
+
+def daily_daemon(store, catalog) -> int:
+    """Stay running; send the daily report email once per day at daily_time."""
+    cfg = load_mail_config()
+    problems = cfg.problems()
+    if problems:
+        print("Email not configured: " + "; ".join(problems))
+        return 1
+    print(f"Daily email daemon — sends at {cfg.daily_time} to "
+          f"{', '.join(cfg.to_addrs)}. Ctrl+C to stop.")
+    try:
+        while True:
+            cfg = load_mail_config()
+            now = datetime.now()
+            last = store.get_meta("last_daily_email_date", "") or ""
+            try:
+                due = cfg.configured and daily_email_due(
+                    now, cfg.daily_time, last)
+            except ValueError:
+                due = False
+            if due:
+                rc = _send_email_now(store, catalog)
+                if rc == 0:
+                    print(f"[{now:%Y-%m-%d %H:%M}] daily email sent.")
+            time.sleep(20)
+    except KeyboardInterrupt:
+        print("\nDaemon stopped.")
+        return 0
+
+
 def _export(store, catalog, path, search="", source_db=None):
     rows = build_entries(store, catalog, source_db=source_db)
     rows = filter_entries(rows, search)
@@ -103,6 +174,8 @@ HELP = """Commands while at the UPC> prompt:
   search <text>                 search entries
   delete <id>                   delete an entry
   export <file.csv|.json>       export all entries
+  email                         send the expiring report email now
+  sync                          upload the database to the cloud repo
   reference                     show reference databases
   help                          this message
   quit                          exit"""
@@ -176,6 +249,12 @@ def interactive(store, catalog) -> int:
             except OSError as exc:
                 print(f"Export failed: {exc}")
             continue
+        if low == "email":
+            _send_email_now(store, catalog)
+            continue
+        if low == "sync":
+            _run_sync(store, catalog)
+            continue
 
         code = normalize_code(raw)
         if not code.isdigit():
@@ -232,6 +311,16 @@ def main(argv=None) -> int:
     parser.add_argument("--stats", action="store_true", help="print totals")
     parser.add_argument("--export", metavar="FILE",
                         help="export entries (.csv or .json)")
+    parser.add_argument("--email", action="store_true",
+                        help="send the daily expiring-report email now")
+    parser.add_argument("--daemon", action="store_true",
+                        help="stay running and send the daily email once a "
+                             "day at the configured daily_time")
+    parser.add_argument("--sync", action="store_true",
+                        help="upload spoilage.db + reference snapshot to the "
+                             "configured GitHub data repo")
+    parser.add_argument("--mail-config", help="path to spoilage-mail.json")
+    parser.add_argument("--sync-config", help="path to spoilage-sync.json")
     args = parser.parse_args(argv)
 
     store = SpoilageStore(args.store)
@@ -250,6 +339,12 @@ def main(argv=None) -> int:
         if args.export:
             _export(store, catalog, args.export, args.search, args.source)
             return 0
+        if args.email:
+            return _send_email_now(store, catalog, args.mail_config)
+        if args.sync:
+            return _run_sync(store, catalog, args.sync_config)
+        if args.daemon:
+            return daily_daemon(store, catalog)
         return interactive(store, catalog)
     finally:
         store.close()

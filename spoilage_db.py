@@ -105,6 +105,40 @@ class ReferenceCatalog:
         labels: list[str] = []
         by_label: dict[str, list[str]] = {}
         errors: list[str] = []
+
+        # A reference "directory" may instead be a JSON catalogue snapshot
+        # (written by sync / used by the cloud copy of the app).
+        if self.reference_dir.is_file() and self.reference_dir.suffix.lower() == ".json":
+            try:
+                data = json.loads(self.reference_dir.read_text(encoding="utf-8"))
+                raw_products = data.get("products") or {}
+                labels = [str(x) for x in (data.get("labels") or [])]
+                for key, row in raw_products.items():
+                    upc = str(row.get("upc") or key).strip()
+                    if not upc:
+                        continue
+                    products[upc] = {
+                        "upc": upc,
+                        "title": row.get("title") or "",
+                        "brand": row.get("brand") or "",
+                        "category": row.get("category") or "",
+                        "size": row.get("size") or "",
+                        "source": row.get("source") or "",
+                    }
+                    label = products[upc]["source"]
+                    if label and label not in labels:
+                        labels.append(label)
+                by_label = {label: [upc for upc, p in products.items()
+                                    if p.get("source") == label]
+                            for label in labels}
+            except Exception as exc:
+                errors.append(f"{self.reference_dir.name}: {exc}")
+            self.products = products
+            self.labels = labels
+            self.by_label = by_label
+            self.errors = errors
+            return
+
         for label, path in self._db_files():
             try:
                 uri = f"{path.resolve().as_uri()}?mode=ro"
@@ -152,6 +186,26 @@ class ReferenceCatalog:
     @property
     def product_count(self) -> int:
         return len(self.products)
+
+    def to_dict(self) -> dict:
+        """Serializable snapshot (used for the cloud/offline JSON catalogue)."""
+        return {
+            "version": 1,
+            "labels": list(self.labels),
+            "products": {upc: dict(p) for upc, p in self.products.items()},
+            "by_label": {label: list(upcs)
+                         for label, upcs in self.by_label.items()},
+        }
+
+
+def catalog_to_dict(catalog: ReferenceCatalog) -> dict:
+    return catalog.to_dict()
+
+
+def save_catalog_json(catalog: ReferenceCatalog, path) -> None:
+    Path(path).write_text(
+        json.dumps(catalog.to_dict(), ensure_ascii=False, indent=1),
+        encoding="utf-8")
 
 
 # --------------------------------------------------------------------------
@@ -270,6 +324,10 @@ CREATE TABLE IF NOT EXISTS expirations (
 );
 CREATE INDEX IF NOT EXISTS idx_expirations_date ON expirations(expiration_date);
 CREATE INDEX IF NOT EXISTS idx_expirations_upc  ON expirations(upc);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 EXPORT_FIELDS = ("upc", "title", "brand", "category", "size",
@@ -325,6 +383,7 @@ class SpoilageStore:
                     recorded_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (upc, exp, qty, (source_db or "").strip(), now, now))
+            self._mark_dirty_locked()
             self.conn.commit()
             entry_id = cur.lastrowid
         return self.get_entry(entry_id) or {}
@@ -353,6 +412,7 @@ class SpoilageStore:
                 self.conn.execute(
                     f"UPDATE expirations SET {sets} WHERE id = ?",
                     [*updates.values(), int(entry_id)])
+                self._mark_dirty_locked()
                 self.conn.commit()
         return self.get_entry(entry_id)
 
@@ -360,6 +420,8 @@ class SpoilageStore:
         with self._lock:
             cur = self.conn.execute(
                 "DELETE FROM expirations WHERE id = ?", (int(entry_id),))
+            if cur.rowcount > 0:
+                self._mark_dirty_locked()
             self.conn.commit()
             return cur.rowcount > 0
 
@@ -402,6 +464,40 @@ class SpoilageStore:
                 expiring += 1
         return {"entries": len(rows), "units": units, "expiring": expiring,
                 "expired": expired, "today": due_today}
+
+    # -- meta (sync state / last daily email, etc.) -----------------------
+    def _set_meta_locked(self, key: str, value) -> None:
+        self.conn.execute(
+            """INSERT INTO meta(key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (str(key), str(value)))
+
+    def _mark_dirty_locked(self) -> None:
+        """Flag unsynced changes and bump the monotonic revision counter."""
+        self._set_meta_locked("dirty", "1")
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key = 'revision'").fetchone()
+        try:
+            rev = int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            rev = 0
+        self._set_meta_locked("revision", str(rev + 1))
+
+    def get_meta(self, key: str, default=None):
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (str(key),)).fetchone()
+        return row["value"] if row is not None else default
+
+    def set_meta(self, key: str, value) -> None:
+        with self._lock:
+            self._set_meta_locked(key, value)
+            self.conn.commit()
+
+    def all_meta(self) -> dict:
+        with self._lock:
+            rows = self.conn.execute("SELECT key, value FROM meta").fetchall()
+        return {r["key"]: r["value"] for r in rows}
 
     def close(self) -> None:
         try:

@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Offline unit tests for Spoilage Tracker (no network, no GUI needed)."""
 
+import base64
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import spoilage_db as sd
 import spoilage_cli
+import spoilage_mail as sm
+import spoilage_sync as ss
 
 TODAY = date(2026, 12, 16)
 
@@ -353,6 +358,410 @@ class TestCLI(TempDirCase):
                                     "--report"])
         self.assertEqual(rc, 0)
         self.assertIn("Spoilage report", out.getvalue())
+
+
+    def test_email_and_sync_unconfigured(self):
+        ref = self.tmp / "ref"
+        ref.mkdir()
+        make_ref_db(ref / "dairy.db", [
+            ("036000291452", "Whole Milk", "Lactaid", "Milk", "1 gal")])
+        store_path = self.tmp / "cli2.db"
+        env_clear = {k: "" for k in list(os.environ) if k.startswith("SPOILAGE_")}
+        with patch.dict(os.environ, env_clear, clear=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = spoilage_cli.main([
+                    "--store", str(store_path),
+                    "--reference-dir", str(ref),
+                    "--email",
+                    "--mail-config", str(self.tmp / "no-mail.json")])
+            self.assertEqual(rc, 1)
+            self.assertIn("Email not configured", out.getvalue())
+
+        sync_cfg = self.tmp / "sync.json"
+        sync_cfg.write_text(json.dumps({"enabled": False,
+                                        "repo": "owner/data"}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = spoilage_cli.main([
+                "--store", str(store_path),
+                "--reference-dir", str(ref),
+                "--sync", "--sync-config", str(sync_cfg)])
+        self.assertEqual(rc, 1)
+        self.assertIn("Sync failed", out.getvalue())
+        self.assertIn("disabled", out.getvalue())
+
+
+class TestMail(unittest.TestCase):
+    def test_config_from_json_and_env(self):
+        with tempfile.TemporaryDirectory(prefix="spoilage-mail-") as td:
+            tmp = Path(td)
+            cfg_path = tmp / "mail.json"
+            cfg_path.write_text(json.dumps({
+                "smtp_host": "smtp.example.com",
+                "smtp_port": 587,
+                "security": "starttls",
+                "username": "u@example.com",
+                "password": "secret",
+                "from_addr": "from@example.com",
+                "to_addrs": ["a@example.com", "b@example.com"],
+                "daily_time": "06:30",
+                "subject_prefix": "Expiry",
+            }), encoding="utf-8")
+            cfg = sm.load_mail_config(cfg_path, env={})
+            self.assertTrue(cfg.configured)
+            self.assertEqual(cfg.smtp_host, "smtp.example.com")
+            self.assertEqual(cfg.smtp_port, 587)
+            self.assertEqual(cfg.security, "starttls")
+            self.assertEqual(cfg.to_addrs, ["a@example.com", "b@example.com"])
+            self.assertEqual(cfg.daily_time, "06:30")
+            self.assertEqual(cfg.problems(), [])
+
+            env = {
+                "SPOILAGE_SMTP_HOST": "smtp.other.com",
+                "SPOILAGE_SMTP_PORT": "2525",
+                "SPOILAGE_SMTP_SECURITY": "none",
+                "SPOILAGE_SMTP_USER": "uu",
+                "SPOILAGE_SMTP_PASS": "pp",
+                "SPOILAGE_EMAIL_FROM": "o@example.com",
+                "SPOILAGE_EMAIL_TO": "x@y.com; z@w.com",
+                "SPOILAGE_DAILY_TIME": "08:15",
+            }
+            cfg2 = sm.load_mail_config(cfg_path, env=env)
+            self.assertEqual(cfg2.smtp_host, "smtp.other.com")
+            self.assertEqual(cfg2.smtp_port, 2525)
+            self.assertEqual(cfg2.security, "none")
+            self.assertEqual(cfg2.username, "uu")
+            self.assertEqual(cfg2.password, "pp")
+            self.assertEqual(cfg2.from_addr, "o@example.com")
+            self.assertEqual(cfg2.to_addrs, ["x@y.com", "z@w.com"])
+            self.assertEqual(cfg2.daily_time, "08:15")
+
+            missing = sm.load_mail_config(tmp / "missing.json", env={})
+            self.assertFalse(missing.configured)
+            probs = " ".join(missing.problems())
+            self.assertIn("SMTP host", probs)
+            self.assertIn("recipient", probs)
+
+            bad = tmp / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            self.assertFalse(sm.load_mail_config(bad, env={}).configured)
+
+            badcfg = sm.MailConfig(smtp_host="h", from_addr="f@x.com",
+                                   to_addrs=["t@x.com"], security="weird",
+                                   daily_time="25:99")
+            probs = " ".join(badcfg.problems())
+            self.assertIn("security", probs)
+            self.assertIn("daily_time", probs)
+
+            self.assertEqual(sm.split_recipients("a@x.com, b@x.com; c@x.com  d@x.com"),
+                             ["a@x.com", "b@x.com", "c@x.com", "d@x.com"])
+
+    def test_daily_schedule(self):
+        self.assertEqual(sm.parse_daily_time("7:05"), (7, 5))
+        self.assertEqual(sm.parse_daily_time("23:59"), (23, 59))
+        for bad in ("24:00", "7", "07:60", "", "abc"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    sm.parse_daily_time(bad)
+        due = sm.daily_email_due
+        self.assertTrue(due(datetime(2026, 12, 16, 7, 0), "07:00", ""))
+        self.assertTrue(due(datetime(2026, 12, 16, 7, 1), "7:00", "2026-12-15"))
+        self.assertFalse(due(datetime(2026, 12, 16, 6, 59), "07:00", ""))
+        self.assertFalse(due(datetime(2026, 12, 16, 7, 30), "07:00",
+                             "2026-12-16"))
+
+    def test_build_email_plain_and_html(self):
+        cfg = sm.MailConfig(smtp_host="h", from_addr="from@x.com",
+                            to_addrs=["to@x.com"], subject_prefix="Spoilage report")
+        entries = [{
+            "id": 1, "upc": "036000291452", "title": "Whole <Milk> & Co",
+            "brand": "Lactaid", "category": "Milk", "size": "1 gal",
+            "source_db": "Dairy", "expiration_date": "2026-12-16",
+            "quantity": 2, "days_until": 0, "status": "Today",
+            "level": "today", "recorded_at": "", "updated_at": "",
+        }]
+        msg = sm.build_email(cfg, entries, today=TODAY, days_ahead=2)
+        self.assertEqual(msg["Subject"],
+                         "Spoilage report — 2026-12-16 (1 item expiring)")
+        self.assertEqual(msg["From"], "from@x.com")
+        self.assertEqual(msg["To"], "to@x.com")
+        plain = msg.get_body(preferencelist=("plain",)).get_content()
+        self.assertIn("Spoilage report — 2026-12-16", plain)
+        self.assertIn("Whole <Milk> & Co — 2 units — UPC 036000291452", plain)
+        html_part = msg.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("Spoilage report", html_part)
+        self.assertIn("Whole &lt;Milk&gt; &amp; Co", html_part)
+        self.assertNotIn("Whole <Milk>", html_part)
+        self.assertIn("Today — 2026-12-16", html_part)
+        self.assertIn("In 2 days — 2026-12-18", html_part)
+
+        empty = sm.build_email(cfg, [], today=TODAY, days_ahead=2)
+        self.assertEqual(empty["Subject"],
+                         "Spoilage report — 2026-12-16 (none expiring)")
+
+    def test_send_email_with_fake_server(self):
+        cfg = sm.MailConfig(smtp_host="h", username="user", password="pass",
+                            from_addr="from@x.com", to_addrs=["to@x.com"])
+        entries = [{
+            "id": 1, "upc": "036000291452", "title": "Whole Milk",
+            "brand": "Lactaid", "category": "Milk", "size": "",
+            "source_db": "Dairy", "expiration_date": "2026-12-16",
+            "quantity": 2, "days_until": 0, "status": "Today",
+            "level": "today", "recorded_at": "", "updated_at": "",
+        }]
+
+        class FakeSMTP:
+            def __init__(self):
+                self.logged = None
+                self.sent = []
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+            def login(self, u, p):
+                self.logged = (u, p)
+            def send_message(self, msg):
+                self.sent.append(msg)
+            def quit(self):
+                pass
+
+        srv = FakeSMTP()
+        res = sm.send_report_email(cfg, entries, today=TODAY,
+                                   server_factory=lambda c, timeout: srv)
+        self.assertEqual(srv.logged, ("user", "pass"))
+        self.assertEqual(len(srv.sent), 1)
+        self.assertEqual(res["sent_to"], "to@x.com")
+        self.assertEqual(res["count"], 1)
+        self.assertIn("(1 item expiring)", res["subject"])
+
+        unconfigured = sm.MailConfig()
+        with self.assertRaises(ValueError):
+            sm.send_report_email(unconfigured, [], today=TODAY)
+
+        def boom(c, timeout):
+            raise RuntimeError("smtp down")
+        with self.assertRaises(RuntimeError):
+            sm.send_report_email(cfg, [], today=TODAY, server_factory=boom)
+
+
+class TestSync(TempDirCase):
+    def _ref(self):
+        ref = self.tmp / "ref"
+        ref.mkdir()
+        make_ref_db(ref / "dairy.db", [
+            ("036000291452", "Whole Milk", "Lactaid", "Milk", "1 gal")])
+        return ref, sd.ReferenceCatalog(ref)
+
+    def test_catalog_json_roundtrip(self):
+        ref, cat = self._ref()
+        json_path = self.tmp / "reference.json"
+        sd.save_catalog_json(cat, json_path)
+        cat2 = sd.ReferenceCatalog(json_path)
+        self.assertEqual(cat2.labels, cat.labels)
+        self.assertEqual(cat2.product_count, cat.product_count)
+        self.assertEqual(cat2.lookup("036000291452"), cat.lookup("036000291452"))
+        self.assertEqual(cat2.errors, [])
+        self.assertEqual(sd.catalog_to_dict(cat)["labels"], cat.labels)
+
+    def test_meta_dirty_and_revision(self):
+        store = sd.SpoilageStore(self.tmp / "spoilage.db")
+        self.assertEqual(store.get_meta("dirty", "0"), "0")
+        self.assertEqual(store.get_meta("revision", "0"), "0")
+        a = store.add_entry("036000291452", TODAY.isoformat(), 2, "Dairy",
+                            today=TODAY)
+        self.assertEqual(store.get_meta("dirty"), "1")
+        self.assertEqual(store.get_meta("revision"), "1")
+        store.set_meta("dirty", "0")
+        b = store.add_entry("036000291452", (TODAY + timedelta(days=1)).isoformat(),
+                            3, "Dairy", today=TODAY)
+        self.assertEqual(store.get_meta("dirty"), "1")
+        self.assertEqual(store.get_meta("revision"), "2")
+        store.update_entry(a["id"], quantity=5, today=TODAY)
+        self.assertEqual(store.get_meta("revision"), "3")
+        store.set_meta("dirty", "0")
+        self.assertTrue(store.delete_entry(b["id"]))
+        self.assertEqual(store.get_meta("revision"), "4")
+        self.assertEqual(store.get_meta("dirty"), "1")
+        store.set_meta("dirty", "0")
+        self.assertFalse(store.delete_entry(9999))
+        self.assertEqual(store.get_meta("revision"), "4")
+        self.assertEqual(store.get_meta("dirty"), "0")
+        self.assertEqual(store.all_meta()["revision"], "4")
+        store.close()
+
+    def test_build_bundle(self):
+        ref, cat = self._ref()
+        store = sd.SpoilageStore(self.tmp / "spoilage.db")
+        for off, qty in ((0, 2), (2, 4), (5, 9)):
+            store.add_entry("036000291452",
+                            (TODAY + timedelta(days=off)).isoformat(), qty,
+                            "Dairy", today=TODAY)
+        out = self.tmp / "bundle"
+        bundle = ss.build_bundle(store.path, cat, out, today=TODAY)
+        store.close()
+        for name in ("spoilage.db", "reference.json", "report.json",
+                     "report.txt"):
+            self.assertIn(name, bundle)
+            self.assertTrue(bundle[name].exists(), name)
+        # db snapshot is a working spoilage store with all rows
+        copied = sd.SpoilageStore(bundle["spoilage.db"])
+        self.assertEqual(len(copied.list_entries()), 3)
+        copied.close()
+        # reference snapshot loads standalone
+        cat2 = sd.ReferenceCatalog(bundle["reference.json"])
+        self.assertEqual(cat2.lookup("036000291452")["title"], "Whole Milk")
+        # report covers today + next 2 days only
+        rows = json.loads(bundle["report.json"].read_text(encoding="utf-8"))
+        self.assertEqual([r["quantity"] for r in rows], [2, 4])
+        self.assertEqual(tuple(rows[0].keys()), sd.EXPORT_FIELDS)
+        txt = bundle["report.txt"].read_text(encoding="utf-8")
+        self.assertIn("Spoilage report — 2026-12-16", txt)
+        self.assertNotIn("9 units", txt)
+
+    def test_sync_config_and_token(self):
+        with tempfile.TemporaryDirectory(prefix="spoilage-sync-") as td:
+            tmp = Path(td)
+            p = tmp / "sync.json"
+            p.write_text(json.dumps({"enabled": True, "repo": "owner/data",
+                                     "branch": "dev"}), encoding="utf-8")
+            cfg = ss.load_sync_config(p, env={})
+            self.assertTrue(cfg.enabled)
+            self.assertEqual(cfg.repo, "owner/data")
+            self.assertEqual(cfg.branch, "dev")
+            self.assertTrue(cfg.configured)
+            self.assertEqual(cfg.problems(), [])
+
+            cfg2 = ss.load_sync_config(p, env={
+                "SPOILAGE_SYNC_ENABLED": "false",
+                "SPOILAGE_SYNC_REPO": "o2/r2",
+                "SPOILAGE_SYNC_BRANCH": "main",
+                "SPOILAGE_SYNC_TOKEN": "tok123",
+            })
+            self.assertFalse(cfg2.enabled)
+            self.assertEqual(cfg2.repo, "o2/r2")
+            self.assertEqual(cfg2.token, "tok123")
+
+            missing = ss.load_sync_config(tmp / "none.json", env={})
+            self.assertFalse(missing.configured)
+            self.assertIn("repo", " ".join(missing.problems()))
+
+            tokfile = tmp / "t.token"
+            tokfile.write_text("filetok\n", encoding="utf-8")
+            self.assertEqual(ss.resolve_token(ss.SyncConfig(token="cfgtok"),
+                                              env={}, allow_gh=False), "cfgtok")
+            self.assertEqual(ss.resolve_token(ss.SyncConfig(token="cfgtok"),
+                                              env={"SPOILAGE_SYNC_TOKEN": "envtok"},
+                                              allow_gh=False), "envtok")
+            self.assertEqual(ss.resolve_token(
+                ss.SyncConfig(token_file=str(tokfile)), env={}, allow_gh=False),
+                "filetok")
+            self.assertEqual(ss.resolve_token(ss.SyncConfig(), env={},
+                                              allow_gh=False), "")
+
+    def test_upload_file_sha_and_404(self):
+        calls = []
+        def api(url, token, method="GET", payload=None, timeout=25):
+            calls.append((url, token, method, payload))
+            if method == "GET":
+                return {"sha": "oldsha"}
+            return {"content": {"sha": "newsha"}}
+        res = ss.upload_file("owner/data", "main", "spoilage.db", b"hello db",
+                             "tok", "sync msg", api=api)
+        self.assertEqual(res["content"]["sha"], "newsha")
+        self.assertEqual([c[2] for c in calls], ["GET", "PUT"])
+        self.assertIn("?ref=main", calls[0][0])
+        payload = calls[1][3]
+        self.assertEqual(base64.b64decode(payload["content"]), b"hello db")
+        self.assertEqual(payload["sha"], "oldsha")
+        self.assertEqual(payload["branch"], "main")
+        self.assertEqual(payload["message"], "sync msg")
+
+        calls2 = []
+        def api404(url, token, method="GET", payload=None, timeout=25):
+            calls2.append((url, token, method, payload))
+            if method == "GET":
+                raise ss.SyncError("not found", code=404)
+            return {}
+        ss.upload_file("owner/data", "main", "new.txt", b"abc", "tok", "m",
+                       api=api404)
+        self.assertEqual([c[2] for c in calls2], ["GET", "PUT"])
+        self.assertNotIn("sha", calls2[1][3])
+
+        def api500(url, token, method="GET", payload=None, timeout=25):
+            raise ss.SyncError("boom", code=500)
+        with self.assertRaises(ss.SyncError):
+            ss.upload_file("owner/data", "main", "x", b"a", "tok", "m",
+                           api=api500)
+
+    def test_sync_now_flow_and_revision_race(self):
+        ref, cat = self._ref()
+        store = sd.SpoilageStore(self.tmp / "spoilage.db")
+        store.add_entry("036000291452", TODAY.isoformat(), 2, "Dairy",
+                        today=TODAY)
+        cfg = ss.SyncConfig(enabled=True, repo="owner/data", branch="main",
+                            token="tok")
+        puts = []
+        def fake_api(url, token, method="GET", payload=None, timeout=25):
+            if method == "PUT":
+                puts.append((url, payload))
+                return {"content": {"sha": "new"}}
+            if "/contents/" in url:
+                raise ss.SyncError("not found", code=404)
+            return {"full_name": "owner/data"}
+        res = ss.sync_now(cfg, store=store, catalog=cat, token="tok",
+                          uploader=fake_api, today=TODAY)
+        self.assertEqual(res["repo"], "owner/data")
+        self.assertEqual(set(res["files"]), set(ss.UPLOAD_FILES))
+        self.assertEqual(res["report_count"], 1)
+        self.assertEqual(len(puts), 4)
+        paths = [p["message"].split("— ")[-1] for _, p in puts]
+        self.assertEqual(set(paths), set(ss.UPLOAD_FILES))
+        by_path = {p["message"].split("— ")[-1]: p for _, p in puts}
+        self.assertEqual(base64.b64decode(
+            by_path["report.json"]["content"]).decode("utf-8").count("\"upc\""), 1)
+        self.assertTrue(base64.b64decode(
+            by_path["spoilage.db"]["content"]).startswith(b"SQLite format 3"))
+        self.assertEqual(store.get_meta("dirty"), "0")
+        self.assertTrue(store.get_meta("last_sync_at"))
+        self.assertEqual(store.get_meta("last_sync_repo"), "owner/data")
+        self.assertEqual(store.get_meta("revision"), "1")
+        store.close()
+
+        # race: a new entry is added while the upload is in flight -> keep dirty
+        store2 = sd.SpoilageStore(self.tmp / "spoilage2.db")
+        store2.add_entry("036000291452", TODAY.isoformat(), 2, "Dairy",
+                         today=TODAY)
+        def racing_api(url, token, method="GET", payload=None, timeout=25):
+            if method == "PUT":
+                if "spoilage.db" in url and store2.get_meta("dirty") == "1":
+                    # simulate a scan landing during upload, only once
+                    store2.add_entry("036000291452",
+                                     (TODAY + timedelta(days=1)).isoformat(),
+                                     1, "Dairy", today=TODAY)
+                return {"content": {"sha": "new"}}
+            if "/contents/" in url:
+                raise ss.SyncError("not found", code=404)
+            return {"full_name": "owner/data"}
+        ss.sync_now(cfg, store=store2, catalog=cat, token="tok",
+                    uploader=racing_api, today=TODAY)
+        self.assertEqual(store2.get_meta("dirty"), "1")
+        self.assertTrue(store2.get_meta("last_sync_at"))
+        self.assertEqual(store2.get_meta("revision"), "2")
+        store2.close()
+
+        # disabled / unconfigured / missing token
+        with self.assertRaises(ss.SyncError):
+            ss.sync_now(ss.SyncConfig(enabled=False, repo="o/r"), store=None,
+                        catalog=cat, token="tok", uploader=fake_api)
+        with self.assertRaises(ss.SyncError):
+            ss.sync_now(ss.SyncConfig(enabled=True, repo="bad"), store=None,
+                        catalog=cat, token="tok", uploader=fake_api)
+        no_tok = ss.SyncConfig(enabled=True, repo="owner/data",
+                               branch="main", token="")
+        with self.assertRaises(ss.SyncError):
+            ss.sync_now(no_tok, store=None, catalog=cat, token=None,
+                        uploader=fake_api, allow_gh_token=False)
 
 
 if __name__ == "__main__":

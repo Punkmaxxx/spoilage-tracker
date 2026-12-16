@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy to spoilage-mail.json (git-ignored) and fill in. For Gmail use an App Password, not your normal password. Or set SPOILAGE_SMTP_* / SPOILAGE_EMAIL_* environment variables instead.",
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "security": "ssl",
+  "username": "you@gmail.com",
+  "password": "your-app-password",
+  "from_addr": "you@gmail.com",
+  "to_addrs": ["you@gmail.com"],
+  "daily_time": "07:00",
+  "subject_prefix": "Spoilage report"
+}

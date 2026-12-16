@@ -47,6 +47,17 @@ Python GUI DB
   as text or JSON (`--report`, `--json`).
 - **Export** the current list to CSV or JSON (includes enriched product
   fields + computed `days_until` / `status`).
+- **Email reports** — **Send email** sends the daily expiring report
+  immediately (plain text + HTML), and the app checks the configured
+  `daily_time` every few seconds while open so it sends automatically once
+  per day (also available as CLI `--email` / `--daemon`).
+- **Automatic cloud backup** — the spoilage database, reference snapshot and
+  latest reports upload to a private GitHub data repo automatically when
+  changes are pending and a connection is available (retries while the app
+  stays open) and once more just before the app exits.
+- **Cloud daily email** — a GitHub Actions workflow in the data repo runs
+  daily, sends the same report by SMTP from GitHub's runner (no laptop
+  needed), and can be triggered manually.
 - **Separate spoilage store** — runtime entries live in `spoilage.db` next
   to the scripts (git-ignored), never touching the scanner app's product
   databases.
@@ -108,6 +119,9 @@ Workflow:
 6. **Export ▾** writes CSV or JSON of the currently filtered list; the
    **Reference database** dropdown limits the table (and export) to one aisle
    ("All databases" shows everything).
+7. **Send email** sends the report email immediately; **Sync now** uploads the
+   database to the cloud data repo. Both also happen automatically — see
+   below.
 
 Default reference location search order: `$SPOILAGE_REFERENCE_DIR` →
 `../barcode-inventory/databases` → `./reference`. Default store:
@@ -138,6 +152,168 @@ python3 spoilage_cli.py --list --search milk --source Dairy
 python3 spoilage_cli.py --stats
 python3 spoilage_cli.py --export spoilage.csv       # or .json
 ```
+
+## Email reports (button + automatic daily)
+
+Create a git-ignored `spoilage-mail.json` next to the scripts from
+`spoilage-mail.example.json` (or set environment variables):
+
+```json
+{
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "security": "ssl",
+  "username": "you@gmail.com",
+  "password": "your-16-char-app-password",
+  "from_addr": "you@gmail.com",
+  "to_addrs": ["you@gmail.com"],
+  "daily_time": "07:00",
+  "subject_prefix": "Spoilage report"
+}
+```
+
+- **Gmail:** use an **App Password** (Google Account → Security → 2-Step
+  Verification → App passwords), not your normal password. Other providers
+  work too (`security`: `ssl` on 465, `starttls` on 587, or `none`).
+- Env overrides (used by the cloud workflow too): `SPOILAGE_SMTP_HOST`,
+  `SPOILAGE_SMTP_PORT`, `SPOILAGE_SMTP_SECURITY`, `SPOILAGE_SMTP_USER`,
+  `SPOILAGE_SMTP_PASS`, `SPOILAGE_EMAIL_FROM`, `SPOILAGE_EMAIL_TO` (comma
+  separated), `SPOILAGE_DAILY_TIME` (`HH:MM` 24-hour local time).
+- **Manual send:** the GUI **Send email** button, `spoilage_cli.py --email`,
+  or the interactive `email` command. The email has a plain-text body and an
+  HTML version and contains the **today / tomorrow / in 2 days** report
+  (subject e.g. `Spoilage report — 2026-12-16 (2 items expiring)`).
+- **Automatic daily send:** while the GUI is open, a timer checks roughly
+  every 15 seconds; once the configured `daily_time` passes (and today's
+  email hasn't gone out yet — tracked in the store's `meta`
+  `last_daily_email_date`), it sends the report in the background and logs
+  the result. If the app is opened later in the day and the email wasn't sent
+  today, it catches up and sends immediately.
+- **CLI daemon (runs without the GUI):**
+
+```bash
+python3 spoilage_cli.py --daemon      # stays running, sends daily at daily_time
+python3 spoilage_cli.py --email       # send the report now
+```
+
+- `spoilage-mail.json` is git-ignored — credentials never go into the repo.
+
+## Cloud sync (automatic database backup)
+
+The app uploads the local database to a **private** GitHub data repository
+(`Punkmaxxx/spoilage-tracker-data` for this deployment) using the GitHub
+Contents API — no git binary needed:
+
+| File | Contents |
+|---|---|
+| `spoilage.db` | consistent SQLite snapshot (entries + meta) |
+| `reference.json` | snapshot of the reference product catalogue |
+| `report.json` | today + next 2 days expiring rows (export fields) |
+| `report.txt` | same report as plain text (the future email body) |
+
+Create a git-ignored `spoilage-sync.json` next to the scripts from
+`spoilage-sync.example.json`:
+
+```json
+{
+  "enabled": true,
+  "provider": "github",
+  "repo": "Punkmaxxx/spoilage-tracker-data",
+  "branch": "main"
+}
+```
+
+- **Token lookup:** `SPOILAGE_SYNC_TOKEN` → `GITHUB_TOKEN` → `token` in
+  `spoilage-sync.json` → `token_file` → `gh auth token` (if you're logged in
+  with the GitHub CLI, nothing else is needed). Env overrides:
+  `SPOILAGE_SYNC_ENABLED`, `SPOILAGE_SYNC_REPO`, `SPOILAGE_SYNC_BRANCH`,
+  `SPOILAGE_SYNC_TOKEN`, `SPOILAGE_SYNC_TOKEN_FILE`.
+- **Automatic when online while the app is open:** every local change bumps
+  `dirty` + `revision` in the store's `meta` table. A background tick (15 s)
+  uploads when `dirty=1` and sync is configured; if the network/API fails it
+  logs once ("will retry automatically when online") and retries on later
+  ticks (throttled ~20 s), so a reconnection is picked up without restarting.
+  Only if no new edit happened during the upload does it clear `dirty`
+  (a scan logged mid-upload stays dirty and gets synced next time).
+- **Automatic before exit:** on window close (or `app.shutdown()`), if changes
+  are unsynced it attempts a final upload (up to 8 s) before closing.
+- **Manual:** the GUI **Sync now** button, `spoilage_cli.py --sync`, or the
+  interactive `sync` command. Log lines report the files uploaded, repo and
+  timestamp; `meta` records `last_sync_at` / `last_sync_repo`.
+- The repo must already exist (create it once; e.g.
+  `gh repo create Punkmaxxx/spoilage-tracker-data --private`). If no
+  `spoilage-sync.json` exists, cloud sync is simply off and nothing leaves the
+  laptop.
+
+## Cloud daily email (GitHub Actions — no laptop needed)
+
+The private data repo `Punkmaxxx/spoilage-tracker-data` holds a scheduled
+workflow (`.github/workflows/daily-email.yml`) that runs every day at
+**11:00 UTC (6:00 AM EST)** and on manual dispatch:
+
+1. checks out the data repo (`spoilage.db`, `reference.json`, …),
+2. clones the public `spoilage-tracker` app repo (no token needed),
+3. runs `spoilage_cli.py --store ./spoilage.db --reference-dir ./reference.json --email`
+   with SMTP secrets from the data repo.
+
+**One-time setup — add SMTP secrets to the data repo (never in chat/code):**
+
+```bash
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_HOST   --body "smtp.gmail.com"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_PORT   --body "465"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_SECURITY --body "ssl"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_USER   --body "you@gmail.com"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_PASS   --body "your-app-password"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_EMAIL_FROM  --body "you@gmail.com"
+gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_EMAIL_TO    --body "you@gmail.com"
+```
+
+(Or set them in the repo's Settings → Secrets and variables → Actions.) Until
+at least `SPOILAGE_SMTP_HOST` and `SPOILAGE_EMAIL_TO` are set, the workflow
+exits cleanly with a "SMTP secrets not configured — skipping" notice instead
+of failing.
+
+- **Manual cloud send:** `gh workflow run daily-email.yml -R Punkmaxxx/spoilage-tracker-data`
+  and watch it with `gh run list -R Punkmaxxx/spoilage-tracker-data` /
+  `gh run view <id> -R Punkmaxxx/spoilage-tracker-data`.
+- **Change the schedule:** edit the `cron:` line in
+  `.github/workflows/daily-email.yml` (UTC; `0 11 * * *` = 6 AM Eastern
+  Standard, 7 AM Eastern Daylight). GitHub Actions cron can start a few
+  minutes late.
+- **What triggers the cloud copy being fresh:** the desktop app uploads the
+  database when changes happen / on exit. If the laptop is off, the workflow
+  sends the report from the last uploaded snapshot.
+- GitHub Actions includes 2,000 free minutes/month on private repos; this job
+  uses only a few seconds per day. Scheduled workflows in *public* repos are
+  auto-disabled after 60 days without repo activity — the data repo is
+  private, and a manual `workflow_dispatch` re-runs it anytime.
+
+## Free hosting options & the cloud roadmap
+
+Short version of what is actually free/possible (checked Dec 2026):
+
+| Option | Can run the Python apps? | Scheduled daily email? | Always-on web UI / DB? | Cost |
+|---|---|---|---|---|
+| **GitHub Actions** (implemented) | Runs report scripts on a schedule (ephemeral worker) | ✅ cron + manual | ❌ no inbound web server / interactive UI | Free (public unlimited; private 2,000 min/mo) |
+| **GitHub Pages** | ❌ static files only | ❌ | ⚠️ read-only static dashboard only (can be generated by Actions); no server code or DB writes | Free for public repos |
+| **Cloudflare Workers + D1 + Cron Triggers** | Rewrite in JS/TS (or call an API) | ✅ Cron Triggers | ✅ always-on web UI + SQLite-like D1 DB + API; needs port of the logic; email via HTTP API (e.g. Resend/Brevo) | Free tier: 100k req/day, D1 5 GB total/500 MB per DB, cron included |
+| **PythonAnywhere (free)** | ✅ one web app + 512 MB persistent disk (SQLite OK) | ❌ scheduled tasks are paid-only for accounts created after Jan 2026 (could be poked daily by GitHub Actions) | ✅ web UI at `username.pythonanywhere.com` | Free web app; scheduled tasks need $10/mo tier |
+| **Render / Vercel-style free web services** | ✅ Python web app | ❌/limited; free instances sleep and disks are ephemeral (need external DB) | ⚠️ sleeps when idle | Free tier |
+
+**Recommendation for the eventual always-on system:** keep the desktop apps
+as they are now (barcode scanner + spoilage tracker local, sync to cloud),
+use **GitHub Actions** now for daily email, and when you want an always-on
+cloud database + web interface, move the sync target to **Cloudflare Workers
++ D1 + Cron Triggers** (or a small always-free VM / PythonAnywhere web app
+waking itself via HTTP). Both desktop apps already keep product data and
+spoilage data in portable SQLite; a web API over the same tables is the
+straightforward next step, and the Android app can then talk to that API
+instead of touching SQLite. GitHub Pages can show a read-only daily report
+dashboard generated by the same Actions workflow, but it cannot host the
+editing UI or database. None of the truly free web hosts give a full
+"run Python via cron + always-on server + persistent DB" without either a
+paid tier or a rewrite; the GitHub Actions + private data repo setup covers
+the daily-email requirement at $0 today.
 
 ## Reference databases
 
@@ -184,6 +360,12 @@ CREATE TABLE expirations (
     recorded_at     TEXT NOT NULL,              -- ISO 8601 UTC
     updated_at      TEXT NOT NULL
 );
+
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,                     -- 'dirty', 'revision',
+    value TEXT                                  -- 'last_daily_email_date',
+                                                -- 'last_sync_at', ...
+);
 ```
 
 Product title/brand/category/size are looked up live from the reference
@@ -195,15 +377,19 @@ name in barcode-inventory shows up here automatically.
 | File | Purpose |
 |---|---|
 | `spoilage_app.py` | Tkinter GUI: scanner-burst detection, expiration status table, `ExpiryDialog` (the 2-field popup), `ReportDialog`, export, reference filter |
-| `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting, `--report` / `--list` / `--stats` / `--export` |
-| `spoilage_db.py` | Reference catalogue reader, spoilage SQLite store, date/quantity validation, status rules, daily report text, export rows |
+| `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting, `--report` / `--list` / `--stats` / `--export`, `--email`, `--daemon`, `--sync` |
+| `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, status rules, daily report text, export rows |
+| `spoilage_mail.py` | SMTP config (`spoilage-mail.json`/env), plain+HTML report email, send, daily-schedule helpers |
+| `spoilage_sync.py` | Local bundle (db snapshot + reference/report files) and GitHub Contents API upload; config/token resolution |
+| `spoilage-mail.example.json` | Template for git-ignored `spoilage-mail.json` |
+| `spoilage-sync.example.json` | Template for git-ignored `spoilage-sync.json` |
 | `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
 
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v
+python3 -m unittest test_spoilage -v   # 24 offline tests
 ```
 
 ## Notes & limits

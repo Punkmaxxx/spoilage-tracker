@@ -26,6 +26,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import queue
+import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
@@ -38,6 +40,9 @@ from spoilage_db import (APP_NAME, EXPORT_FIELDS, REPORT_DAYS,
                          daily_report_text, expiring_entries, export_rows,
                          filter_entries, is_valid_gtin, normalize_code,
                          parse_date_input, parse_quantity)
+from spoilage_mail import (daily_email_due, load_mail_config,
+                           send_report_email)
+from spoilage_sync import SyncError, load_sync_config, sync_now
 
 
 # ── macOS-inspired style constants (shared with barcode-inventory) ────
@@ -395,6 +400,13 @@ class SpoilageApp:
         self._modal_open = False
         self._sort_col = "expires"
         self._sort_desc = False
+        self._email_busy = False
+        self._sync_busy = False
+        self._shutting_down = False
+        self._last_sync_attempt = 0.0
+        self._sync_fail_logged = False
+        self._ui_queue: queue.Queue = queue.Queue()
+        self._tick_after_id = None
 
         self._build_ui()
         self.root.bind_all("<Key>", self._on_global_key)
@@ -409,7 +421,13 @@ class SpoilageApp:
         for err in self.catalog.errors:
             self._log(f"Reference warning: {err}")
         self._log(f"Store: {self.store.path}")
+        self._log_config_state()
         self._log("Scan a UPC/EAN to log an expiration date and incoming stock.")
+        try:
+            self.root.after(100, self._drain_ui)
+            self._tick_after_id = self.root.after(3000, self._background_tick)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # UI construction (mirrors the barcode-inventory scanner app)
@@ -451,7 +469,13 @@ class SpoilageApp:
             side="left", padx=(0, 4))
         self._mac_button(toolbar, "Expiring report…", self._show_report).pack(
             side="left", padx=(0, 4))
-        self._mac_button(toolbar, "↻ Reload reference",
+        self.email_btn = self._mac_button(toolbar, "Send email",
+                                          self._send_email_now)
+        self.email_btn.pack(side="left", padx=(0, 4))
+        self.sync_btn = self._mac_button(toolbar, "Sync now",
+                                         self._sync_now)
+        self.sync_btn.pack(side="left", padx=(0, 4))
+        self._mac_button(toolbar, "↻ Reload",
                          self._reload_reference).pack(side="left", padx=(0, 4))
         self.export_btn = self._mac_button(toolbar, "Export ▾",
                                            self._show_export_menu)
@@ -922,6 +946,230 @@ class SpoilageApp:
             return
         self._log(f"Exported {len(rows)} entries to {path}")
 
+    # ------------------------------------------------------------------
+    # Email reports + cloud sync (button-triggered, scheduled, automatic)
+    # ------------------------------------------------------------------
+    def _log_config_state(self) -> None:
+        try:
+            mcfg = load_mail_config()
+            if mcfg.configured:
+                self._log(f"Daily email: on — {mcfg.daily_time} → "
+                          f"{', '.join(mcfg.to_addrs)} "
+                          "(button + automatic daily check)")
+            else:
+                self._log("Daily email: off — create spoilage-mail.json "
+                          "(see spoilage-mail.example.json)")
+        except Exception as exc:
+            self._log(f"Daily email config error: {exc}")
+        try:
+            scfg = load_sync_config()
+            if scfg.configured:
+                self._log(f"Cloud sync: on → {scfg.repo} "
+                          "(auto-upload when online and before exit)")
+            else:
+                self._log("Cloud sync: off — create spoilage-sync.json "
+                          "(see spoilage-sync.example.json)")
+        except Exception as exc:
+            self._log(f"Cloud sync config error: {exc}")
+
+    def _ui(self, fn) -> None:
+        """Queue a callable to run on the Tk main thread."""
+        self._ui_queue.put(fn)
+
+    def _drain_ui(self) -> None:
+        if self._shutting_down:
+            return
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
+        try:
+            self.root.after(100, self._drain_ui)
+        except Exception:
+            pass
+
+    def _schedule_background_tick(self) -> None:
+        if self._shutting_down:
+            return
+        try:
+            self._tick_after_id = self.root.after(15000,
+                                                  self._background_tick)
+        except Exception:
+            pass
+
+    def _background_tick(self) -> None:
+        """Periodic check: scheduled daily email + pending cloud sync."""
+        if self._shutting_down:
+            return
+        self._check_scheduled_email()
+        self._maybe_sync_auto()
+        self._schedule_background_tick()
+
+    # -- email ---------------------------------------------------------
+    def _start_email_worker(self, trigger: str = "manual") -> None:
+        try:
+            cfg = load_mail_config()
+        except Exception as exc:
+            self._log(f"Email failed ({trigger}): {exc}")
+            return
+        problems = cfg.problems()
+        if problems:
+            self._log("Email not configured: " + "; ".join(problems)
+                      + " — create spoilage-mail.json "
+                        "(see spoilage-mail.example.json).")
+            return
+        if self._email_busy:
+            if trigger == "manual":
+                self._log("Email is already being sent…")
+            return
+        self._email_busy = True
+        today = date.today()
+        entries = expiring_entries(self.store, self.catalog, today=today,
+                                   days_ahead=REPORT_DAYS)
+
+        def work():
+            try:
+                res = send_report_email(cfg, entries, today=today,
+                                        days_ahead=REPORT_DAYS)
+                self.store.set_meta("last_daily_email_date", today.isoformat())
+                msg = (f"Email sent ({trigger}): {res['subject']} → "
+                       f"{res['sent_to']}")
+                self._ui(lambda: self._log(msg))
+            except Exception as exc:
+                msg = f"Email failed ({trigger}): {exc}"
+                self._ui(lambda: self._log(msg))
+            finally:
+                self._email_busy = False
+
+        threading.Thread(target=work, daemon=True,
+                         name="spoilage-email").start()
+
+    def _send_email_now(self) -> None:
+        self._start_email_worker(trigger="manual")
+
+    def _check_scheduled_email(self) -> None:
+        if self._email_busy:
+            return
+        try:
+            cfg = load_mail_config()
+        except Exception:
+            return
+        if not cfg.configured:
+            return
+        now = datetime.now()
+        last = self.store.get_meta("last_daily_email_date", "") or ""
+        try:
+            due = daily_email_due(now, cfg.daily_time, last)
+        except ValueError:
+            return
+        if due:
+            self._log(f"Scheduled daily email due ({cfg.daily_time}) — "
+                      "sending report…")
+            self._start_email_worker(trigger="scheduled")
+
+    # -- cloud sync ------------------------------------------------------
+    def _maybe_sync_auto(self) -> None:
+        if self._sync_busy or self._shutting_down:
+            return
+        try:
+            cfg = load_sync_config()
+        except Exception:
+            return
+        if not cfg.configured:
+            return
+        if self.store.get_meta("dirty", "0") != "1":
+            return
+        now = time.monotonic()
+        if now - self._last_sync_attempt < 20.0:
+            return
+        self._start_sync_worker(trigger="auto", cfg=cfg)
+
+    def _start_sync_worker(self, trigger: str = "manual", cfg=None) -> None:
+        cfg = cfg or load_sync_config()
+        problems = cfg.problems()
+        if problems or not cfg.enabled:
+            if trigger == "manual":
+                self._log("Cloud sync not configured: "
+                          + ("; ".join(problems) if problems else
+                             "disabled in spoilage-sync.json"))
+            return
+        if self._sync_busy:
+            if trigger == "manual":
+                self._log("Cloud sync is already in progress…")
+            return
+        self._sync_busy = True
+        self._last_sync_attempt = time.monotonic()
+        store = self.store
+        catalog = self.catalog
+
+        def work():
+            try:
+                res = sync_now(config=cfg, store=store, catalog=catalog)
+                self._sync_fail_logged = False
+                msg = (f"Cloud sync ({trigger}): uploaded "
+                       f"{len(res['files'])} files to {res['repo']} "
+                       f"({res['report_count']} expiring items) "
+                       f"at {res['uploaded_at']}")
+                self._ui(lambda: self._log(msg))
+            except Exception as exc:
+                should_log = (not self._sync_fail_logged
+                              or trigger == "manual")
+                if should_log:
+                    self._sync_fail_logged = True
+                    msg = f"Cloud sync ({trigger}) unavailable: {exc}"
+                    if trigger == "auto":
+                        msg += " — will retry automatically when online."
+                    self._ui(lambda: self._log(msg))
+            finally:
+                self._sync_busy = False
+
+        threading.Thread(target=work, daemon=True,
+                         name="spoilage-sync").start()
+
+    def _sync_now(self) -> None:
+        self._start_sync_worker(trigger="manual")
+
+    def shutdown(self) -> None:
+        """Stop timers and attempt a final cloud sync before exiting."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        try:
+            if self._tick_after_id is not None:
+                self.root.after_cancel(self._tick_after_id)
+        except Exception:
+            pass
+        try:
+            cfg = load_sync_config()
+            if cfg.configured and self.store.get_meta("dirty", "0") == "1":
+                self._log("Shutting down — final cloud sync…")
+                done = threading.Event()
+                result: dict = {}
+
+                def work():
+                    try:
+                        result["ok"] = sync_now(config=cfg, store=self.store,
+                                                catalog=self.catalog)
+                    except Exception as exc:
+                        result["err"] = str(exc)
+                    finally:
+                        done.set()
+
+                threading.Thread(target=work, daemon=True,
+                                 name="spoilage-sync-exit").start()
+                done.wait(timeout=8.0)
+        except Exception:
+            pass
+        try:
+            self.store.close()
+        except Exception:
+            pass
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -940,7 +1188,7 @@ def main() -> None:
                       reference_dir=args.reference_dir)
 
     def on_close():
-        app.store.close()
+        app.shutdown()
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)

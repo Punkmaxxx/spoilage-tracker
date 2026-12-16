@@ -2,6 +2,9 @@
 spoilage.db
 spoilage.db-wal
 spoilage.db-shm
+spoilage-mail.json
+spoilage-sync.json
+*.token
 *.db-wal
 *.db-shm
 backups/
