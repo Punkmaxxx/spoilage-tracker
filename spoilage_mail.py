@@ -11,6 +11,7 @@ git-ignored ``spoilage-mail.json`` next to the scripts (see
     SPOILAGE_EMAIL_FROM (default: SMTP user),
     SPOILAGE_EMAIL_TO (comma-separated),
     SPOILAGE_DAILY_TIME (HH:MM local time, default 07:00)
+    SPOILAGE_DAILY_AUTO (true/false — GUI automatic daily send; default true)
 
 Used by:
   * GUI "Send email" button + automatic daily check while the app is open
@@ -35,6 +36,12 @@ from spoilage_db import BASE_DIR, REPORT_DAYS, daily_report_text
 
 DEFAULT_MAIL_CONFIG = BASE_DIR / "spoilage-mail.json"
 DEFAULT_DAILY_TIME = "07:00"
+
+
+def _truthy(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on", "y")
 
 
 def split_recipients(value) -> list[str]:
@@ -70,6 +77,7 @@ class MailConfig:
     from_addr: str = ""
     to_addrs: list[str] = field(default_factory=list)
     daily_time: str = DEFAULT_DAILY_TIME
+    daily_auto: bool = True          # GUI auto-send once a day at daily_time
     subject_prefix: str = "Spoilage report"
 
     @property
@@ -116,6 +124,8 @@ def load_mail_config(path=None, env=None) -> MailConfig:
             cfg.to_addrs = split_recipients(data.get("to_addrs"))
             if data.get("daily_time"):
                 cfg.daily_time = str(data["daily_time"])
+            if "daily_auto" in data:
+                cfg.daily_auto = _truthy(data.get("daily_auto"))
             if data.get("subject_prefix"):
                 cfg.subject_prefix = str(data["subject_prefix"])
     except FileNotFoundError:
@@ -144,6 +154,8 @@ def load_mail_config(path=None, env=None) -> MailConfig:
         cfg.to_addrs = split_recipients(env["SPOILAGE_EMAIL_TO"])
     if env.get("SPOILAGE_DAILY_TIME"):
         cfg.daily_time = env["SPOILAGE_DAILY_TIME"].strip()
+    if env.get("SPOILAGE_DAILY_AUTO"):
+        cfg.daily_auto = _truthy(env.get("SPOILAGE_DAILY_AUTO"))
     if env.get("SPOILAGE_EMAIL_SUBJECT_PREFIX"):
         cfg.subject_prefix = env["SPOILAGE_EMAIL_SUBJECT_PREFIX"].strip()
     return cfg

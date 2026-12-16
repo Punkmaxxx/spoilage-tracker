@@ -1061,7 +1061,7 @@ class SpoilageApp:
             cfg = load_mail_config()
         except Exception:
             return
-        if not cfg.configured:
+        if not cfg.configured or not getattr(cfg, "daily_auto", True):
             return
         now = datetime.now()
         last = self.store.get_meta("last_daily_email_date", "") or ""

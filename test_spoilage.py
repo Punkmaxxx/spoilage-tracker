@@ -407,10 +407,14 @@ class TestMail(unittest.TestCase):
                 "from_addr": "from@example.com",
                 "to_addrs": ["a@example.com", "b@example.com"],
                 "daily_time": "06:30",
+                "daily_auto": False,
                 "subject_prefix": "Expiry",
             }), encoding="utf-8")
             cfg = sm.load_mail_config(cfg_path, env={})
             self.assertTrue(cfg.configured)
+            self.assertFalse(cfg.daily_auto)
+            self.assertTrue(sm.load_mail_config(cfg_path, env={
+                "SPOILAGE_DAILY_AUTO": "true"}).daily_auto)
             self.assertEqual(cfg.smtp_host, "smtp.example.com")
             self.assertEqual(cfg.smtp_port, 587)
             self.assertEqual(cfg.security, "starttls")

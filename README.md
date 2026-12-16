@@ -188,7 +188,11 @@ Create a git-ignored `spoilage-mail.json` next to the scripts from
   email hasn't gone out yet — tracked in the store's `meta`
   `last_daily_email_date`), it sends the report in the background and logs
   the result. If the app is opened later in the day and the email wasn't sent
-  today, it catches up and sends immediately.
+  today, it catches up and sends immediately. Set `"daily_auto": false` in
+  `spoilage-mail.json` to turn the GUI's automatic daily send off while
+  keeping the **Send email** button working — do this when the GitHub Actions
+  cloud workflow is your daily sender, so you don't get two emails on days
+  the laptop is open.
 - **CLI daemon (runs without the GUI):**
 
 ```bash
