@@ -291,15 +291,21 @@ def send_email(cfg: MailConfig, msg: EmailMessage,
                     pass
     except smtplib.SMTPAuthenticationError as exc:
         raise RuntimeError(
-            "SMTP login was rejected — Gmail requires a 16-character App "
-            "Password (Google Account > Security > App passwords), not your "
-            "normal account password. Details: " + _smtp_detail(exc)) from None
+            "SMTP login was rejected — check the username + password/key for "
+            "this provider. Gmail: use a 16-character App Password (not the "
+            "normal account password). Brevo: use the SMTP Login shown on "
+            "SMTP & API > SMTP (often xxxx@smtp-brevo.com) plus the SMTP key "
+            "(xsmtpsib-...); if the detail says 'Unauthorized IP address', go "
+            "to Settings > Security > Authorized IPs "
+            "(app.brevo.com/security/authorised_ips) and Deactivate blocking "
+            "for SMTP keys (or authorize the IP). Details: "
+            + _smtp_detail(exc)) from None
     except smtplib.SMTPServerDisconnected as exc:
         raise RuntimeError(
-            "SMTP server closed the connection during login — this is what "
-            "Gmail does when a normal password is used instead of a 16-char "
-            "App Password (also verify security/port: ssl+465 or starttls+"
-            "587). Details: " + _smtp_detail(exc)) from None
+            "SMTP server closed the connection during login — check username/"
+            "password and security/port (ssl+465 or starttls+587). For Gmail "
+            "this usually means a normal password was used instead of a "
+            "16-char App Password. Details: " + _smtp_detail(exc)) from None
     except smtplib.SMTPException as exc:
         raise RuntimeError("SMTP error: " + _smtp_detail(exc)) from None
     return ", ".join(cfg.to_addrs)
