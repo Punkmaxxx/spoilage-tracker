@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy to spoilage-mail.json (git-ignored). SMTP2GO free plan: 1,000 emails/month (200/day), no card. Create an SMTP user in the SMTP2GO dashboard and verify your sender address; username/password are the SMTP user credentials (not your login password).",
+  "smtp_host": "mail.smtp2go.com",
+  "smtp_port": 587,
+  "security": "starttls",
+  "username": "your-smtp2go-smtp-user",
+  "password": "your-smtp2go-smtp-password",
+  "from_addr": "your-verified-sender@example.com",
+  "to_addrs": ["punkmaxx@gmail.com"],
+  "daily_time": "07:00",
+  "subject_prefix": "Spoilage report"
+}

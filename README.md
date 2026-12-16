@@ -218,6 +218,48 @@ python3 spoilage_cli.py --email       # send the report now
   (manual **Send email** still tries immediately) so the log doesn't fill with
   repeats.
 
+### Using a non-Google SMTP relay
+
+The app works with **any standard SMTP server** — the Gmail settings above
+are only one option. Free relays not tied to a Google account (SMTP endpoints
+tested reachable from this machine; limits are as published Dec 2026 — check
+current terms at signup):
+
+| Provider | SMTP host | Port / security | Username / password | Free tier |
+|---|---|---|---|---|
+| **SMTP2GO** (recommended — simplest) | `mail.smtp2go.com` | `587` + `starttls` (also `2525`+`starttls`, `465`+`ssl`) | SMTP username + password from the SMTP2GO dashboard (SMTP Users) | 1,000 emails/month (200/day), no card; verify a sender address |
+| **Brevo** | `smtp-relay.brevo.com` | `587` + `starttls` (or `465` + `ssl`) | Brevo login email + SMTP key (SMTP & API → SMTP tab) | 300 emails/day free, no card |
+| **Mailjet** | `in-v3.mailjet.com` | `587` + `starttls` (or `465` + `ssl`) | API key (username) + API secret (password) | 6,000 emails/month (200/day), no card; verify sender |
+
+For example, an SMTP2GO `spoilage-mail.json` (see
+`spoilage-mail.smtp2go.example.json`):
+
+```json
+{
+  "smtp_host": "mail.smtp2go.com",
+  "smtp_port": 587,
+  "security": "starttls",
+  "username": "your-smtp2go-smtp-user",
+  "password": "your-smtp2go-smtp-password",
+  "from_addr": "your-verified-sender@example.com",
+  "to_addrs": ["punkmaxx@gmail.com"],
+  "daily_time": "07:00",
+  "subject_prefix": "Spoilage report"
+}
+```
+
+- `to_addrs` can still be `punkmaxx@gmail.com` — only the **sending relay**
+  changes; no Google account is involved in sending.
+- `from_addr` generally must be a sender address you **verify** in the
+  provider's dashboard (they email a confirmation link/code).
+- For the cloud GitHub Actions workflow, put the same values (host/port/
+  security/user/pass/from/to) in the data repo secrets — names are unchanged
+  (`SPOILAGE_SMTP_HOST`, `SPOILAGE_SMTP_PORT`, `SPOILAGE_SMTP_SECURITY`,
+  `SPOILAGE_SMTP_USER`, `SPOILAGE_SMTP_PASS`, `SPOILAGE_EMAIL_FROM`,
+  `SPOILAGE_EMAIL_TO`).
+- The Gmail-specific **App Password** steps above apply only when using
+  `smtp.gmail.com`.
+
 ## Cloud sync (automatic database backup)
 
 The app uploads the local database to a **private** GitHub data repository
