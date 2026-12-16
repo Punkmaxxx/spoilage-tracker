@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to spoilage-mail.json (git-ignored). SMTP2GO free plan: 1,000 emails/month (200/day), no card. Create an SMTP user in the SMTP2GO dashboard and verify your sender address; username/password are the SMTP user credentials (not your login password).",
+  "_comment": "NOTE: SMTP2GO only accepts signup with an email at a domain you own (Gmail/Yahoo addresses are rejected at signup - 'error code 6'). If you do not have a domain, use Gmail SMTP + App Password (spoilage-mail.example.json) or Brevo/Mailjet (spoilage-mail.brevo.example.json). Create an SMTP user in the SMTP2GO dashboard (username/password are those SMTP credentials, not your login password) and verify your sender domain/address.",
   "smtp_host": "mail.smtp2go.com",
   "smtp_port": 587,
   "security": "starttls",

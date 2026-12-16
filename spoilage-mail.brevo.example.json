@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to spoilage-mail.json (git-ignored). Brevo free plan: 300 emails/day. Username is your Brevo login email; password is an SMTP key generated under SMTP & API -> SMTP. Verify your sender address in Brevo. Port 587 with starttls (or 465 with ssl).",
+  "_comment": "Copy to spoilage-mail.json (ignored). Brevo free plan: 300 emails/day; signup accepts ordinary email addresses (no domain needed). Username is your Brevo login email; password is an SMTP key generated under SMTP & API -> SMTP. Verify a sender address in Brevo (confirmation email) and use it as from_addr. Port 587 + starttls (or 465 + ssl). Sending from a free Gmail/Outlook address can hurt deliverability; test it.",
   "smtp_host": "smtp-relay.brevo.com",
   "smtp_port": 587,
   "security": "starttls",

@@ -220,27 +220,46 @@ python3 spoilage_cli.py --email       # send the report now
 
 ### Using a non-Google SMTP relay
 
-The app works with **any standard SMTP server** — the Gmail settings above
-are only one option. Free relays not tied to a Google account (SMTP endpoints
-tested reachable from this machine; limits are as published Dec 2026 — check
-current terms at signup):
+The app works with **any standard SMTP server** — the Gmail settings above are
+only one option.
 
-| Provider | SMTP host | Port / security | Username / password | Free tier |
+**Do you need to buy a domain?** Not for one report email a day:
+
+- **No domain, no extra accounts:** Gmail SMTP + a 16-character **App
+  Password** (steps above) is free and reliable — especially when the
+  recipient is also a Gmail inbox. That's the simplest path.
+- **No domain, avoiding Google SMTP:** **Brevo** and **Mailjet** free plans
+  accept signup with an ordinary email address and let you verify a sender
+  address (they email you a confirmation link/code). Sending "from" a free
+  Gmail/Outlook address through them can be flagged because SPF/DKIM don't
+  align with the From domain, so deliverability is less certain — test it.
+- **SMTP2GO requires a domain:** signup rejects Gmail/Yahoo addresses
+  ("error code 6 — please use an email at your own domain"). Skip it unless
+  you buy a domain.
+- **Buying a domain** (roughly $10–15/year at Cloudflare Registrar, Porkbun,
+  Namecheap, …) is optional, not required today. It lets you fully
+  authenticate SPF/DKIM with any relay and use a permanent sender like
+  `spoilage@yourdomain`, and it's reusable later for the cloud web
+  interface/API or the Android app. Only worth it if you want guaranteed
+  third-party-relay deliverability now or a branded address.
+
+| Provider | Signup email | SMTP host / port / security | Credentials | Free tier (Dec 2026) |
 |---|---|---|---|---|
-| **SMTP2GO** (recommended — simplest) | `mail.smtp2go.com` | `587` + `starttls` (also `2525`+`starttls`, `465`+`ssl`) | SMTP username + password from the SMTP2GO dashboard (SMTP Users) | 1,000 emails/month (200/day), no card; verify a sender address |
-| **Brevo** | `smtp-relay.brevo.com` | `587` + `starttls` (or `465` + `ssl`) | Brevo login email + SMTP key (SMTP & API → SMTP tab) | 300 emails/day free, no card |
-| **Mailjet** | `in-v3.mailjet.com` | `587` + `starttls` (or `465` + `ssl`) | API key (username) + API secret (password) | 6,000 emails/month (200/day), no card; verify sender |
+| **Gmail SMTP** (no domain needed) | existing Gmail account | `smtp.gmail.com` · `465` + `ssl` (or `587` + `starttls`) | Gmail address + 16-char **App Password** | free |
+| **Brevo** | any email | `smtp-relay.brevo.com` · `587` + `starttls` (or `465` + `ssl`) | Brevo login email + SMTP key (SMTP & API → SMTP tab) | 300 emails/day, no card |
+| **Mailjet** | any email | `in-v3.mailjet.com` · `587` + `starttls` (or `465` + `ssl`) | API key (username) + API secret | 6,000/month (200/day); verify sender |
+| **SMTP2GO** | own/business domain only | `mail.smtp2go.com` · `587` + `starttls` (or `465` + `ssl`) | SMTP username + password from SMTP Users | 1,000/month (200/day) |
 
-For example, an SMTP2GO `spoilage-mail.json` (see
-`spoilage-mail.smtp2go.example.json`):
+For example, a Brevo `spoilage-mail.json` (also
+`spoilage-mail.brevo.example.json`):
 
 ```json
 {
-  "smtp_host": "mail.smtp2go.com",
+  "smtp_host": "smtp-relay.brevo.com",
   "smtp_port": 587,
   "security": "starttls",
-  "username": "your-smtp2go-smtp-user",
-  "password": "your-smtp2go-smtp-password",
+  "username": "you@example.com",
+  "password": "your-brevo-smtp-key",
   "from_addr": "your-verified-sender@example.com",
   "to_addrs": ["punkmaxx@gmail.com"],
   "daily_time": "07:00",
@@ -249,16 +268,14 @@ For example, an SMTP2GO `spoilage-mail.json` (see
 ```
 
 - `to_addrs` can still be `punkmaxx@gmail.com` — only the **sending relay**
-  changes; no Google account is involved in sending.
-- `from_addr` generally must be a sender address you **verify** in the
-  provider's dashboard (they email a confirmation link/code).
+  changes.
+- `from_addr` must be a sender address you **verify** in the provider's
+  dashboard.
 - For the cloud GitHub Actions workflow, put the same values (host/port/
   security/user/pass/from/to) in the data repo secrets — names are unchanged
   (`SPOILAGE_SMTP_HOST`, `SPOILAGE_SMTP_PORT`, `SPOILAGE_SMTP_SECURITY`,
   `SPOILAGE_SMTP_USER`, `SPOILAGE_SMTP_PASS`, `SPOILAGE_EMAIL_FROM`,
   `SPOILAGE_EMAIL_TO`).
-- The Gmail-specific **App Password** steps above apply only when using
-  `smtp.gmail.com`.
 
 ## Cloud sync (automatic database backup)
 
