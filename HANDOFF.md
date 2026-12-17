@@ -1,0 +1,128 @@
+# HANDOFF.md — Spoilage Tracker / Spoiled Rotten
+
+> Read this first if you are taking over. Current state, deploy/run notes,
+> cloud architecture, pitfalls, and next steps.
+
+## Project at a glance
+
+| | |
+|---|---|
+| **Name** | Spoilage Tracker (cloud umbrella: Spoiled Rotten) |
+| **Repos** | https://github.com/Punkmaxxx/spoilage-tracker (public, `main`) · private data repo `Punkmaxxx/spoilage-tracker-data` |
+| **Live** | https://spoiled-rotten.date (`/` landing, `/spoilage/`, `/inventory/`; also `www`) |
+| **Local path** | `/home/zoat/Public/sandbox/spoilage-tracker` |
+| **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
+| **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
+
+## Current state (handoff snapshot — 2026-12-16)
+
+- Working tree clean on `main`; `README.md` + `web/README.md` + this HANDOFF
+  describe the unified cloud apps.
+- `python3 -m unittest test_spoilage`: **25 offline tests**; desktop GUI
+  verified under Xvfb historically.
+- **Unified Cloudflare Worker + D1** (`web/`, deployed at
+  `https://spoiled-rotten.date`):
+  - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
+  - Shared password session (`APP_PASSWORD` secret; cookie `Path=/`) and
+    shared D1 (`spoilage-tracker-db`).
+  - D1 tables: `inventory_databases`, `inventory_products`,
+    `inventory_categories` (60 presets + custom), `expirations`,
+    `sync_ops`, `meta`, and the `reference_products` view (unique UPC,
+    first-wins by database sort order) used by Spoilage Tracker.
+  - Migration `0002_inventory.sql` added inventory tables, `rev`/`deleted`
+    tombstones, `sync_rev` clock and `sync_ops`; legacy `products` table unused.
+  - Production D1 seeded via `web/scripts/push_inventory.py` (local
+    `barcode-inventory/databases`): 4 DBs / 534 products (Cheese Kraut 110,
+    Chips 149, Dairy 275, Default 0); reference view exposes 533 unique UPCs;
+    **2** seeded expiry entries at time of handoff.
+- **Inventory web app** (`/inventory/`):
+  - Labeled databases: new/rename/copy/clear/delete (Default protected);
+    scanner bursts + manual entry; scans increment quantity and trigger
+    server-side lookup (Open Food Facts family → UPCitemdb → Open Library)
+    with English measure conversion, brand normalization, category
+    inference; product details editor; categories add; export CSV/JSON.
+  - **Inline category dropdown in every table row** (change/clear saves
+    immediately via `PATCH /api/inventory/products/:upc?db=`; stops row-click
+    propagation so render doesn't destroy it; offline queued).
+- **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
+  (date + stock) → D1; status table, source filter, report, export.
+- **Offline / local device backups:** both web apps are PWAs — `/sw.js`
+  shell cache (`spoiled-rotten-shell-v2`), localStorage state snapshots
+  (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
+  `inventory_local_cache_v1`) and outbox queues
+  (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
+  `op_id` when online. Logging out clears that device's cache/outbox.
+- **Sync endpoints ready:** `GET /api/sync/changes?since=<rev>` (all tables
+  incl. tombstones), `POST /api/sync/inventory` bulk upsert, idempotent ops
+  (`op_id` body or `X-Op-Id`); bearer `SYNC_TOKEN` works on API alongside
+  cookies. `scripts/push_inventory.py` uploads local DB snapshot.
+- **Desktop sync: NOT yet wired.** Python Tk apps keep local SQLite copies
+  (local backups) but do not auto-push/pull D1; daily email still runs from
+  the private GitHub data repo snapshot. Next step: desktop adapter using
+  change feed + op-id mutations.
+
+## Deploy / verify
+
+```bash
+cd web
+npx wrangler login
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql   # once
+SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
+npx wrangler deploy
+```
+
+Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`. Don't commit
+`.dev.vars`, `seed.sql`, or credentials. Worker routes/custom domains:
+`spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
+
+## Files that matter
+
+| Path | Purpose |
+|---|---|
+| `spoilage_db.py` | local reference reader + `SpoilageStore` SQLite (`spoilage.db`) |
+| `spoilage_app.py` / `spoilage_cli.py` | desktop Tk GUI / CLI |
+| `spoilage_mail.py` / `spoilage_sync.py` | Brevo SMTP email + GitHub data-repo sync |
+| `web/src/index.js` | Worker router + cookie login |
+| `web/src/util.js` | dates, quantities, sync revision, auth, op cache |
+| `web/src/spoilage.js` | expiry + reference catalog handlers |
+| `web/src/inventory.js` | inventory databases/categories/state |
+| `web/src/inventory_products.js` | scan/edit/delete/relookup |
+| `web/src/lookup.js` | provider chain + inference/measures |
+| `web/src/catalog.js` | generated 60 categories + 66 rules |
+| `web/src/sync.js` | change feed + bulk import |
+| `web/public/index.html` | landing |
+| `web/public/spoilage/`, `web/public/inventory/` | app UIs |
+| `web/public/sw.js` | service-worker shell cache |
+| `web/migrations/0001_init.sql`, `0002_inventory.sql` | D1 schema |
+| `web/scripts/push_inventory.py` | local databases → cloud snapshot |
+
+## Key behaviours / pitfalls
+
+- D1 `reference_products` is a view over `inventory_products`; spoilage labels
+  and product lookups depend on active inventory DBs and their sort order.
+- Worker API auth accepts session cookie OR Bearer `SYNC_TOKEN`; `/api/session`
+  returns authenticated true for bearer too. Mutation ops dedupe by `op_id` in
+  `sync_ops`; offline outbox relies on the op id living in the request body.
+- Offline queue only queues records the client applies locally first; logging
+  out clears cache/outbox so an offline reload cannot bypass login afterwards.
+- Service-worker cache name must be bumped when static app files change, else
+  old JS can stick in browsers; bump and reload/refresh caches when testing.
+- Scanning in browsers needs page focus (HID keyboard-wedge bursts + Enter),
+  and the web app treats modal `<select>` clicks specially so row-click
+  re-render doesn't close a category dropdown.
+- Daily email runs from the private data repo snapshot (GitHub Actions), not
+  from D1; if moving it to D1 later, use Brevo HTTP API (Workers can't SMTP).
+- Never commit real SMTP/API creds; `spoilage-mail.json`/`spoilage-sync.json`/
+  `.dev.vars`/`seed.sql` are ignored. Verify credentials stayed out of diffs.
+
+## Next steps / ideas
+
+- Desktop Python ↔ D1 bidirectional sync adapter (outbox + change feed) for
+  inventory and spoilage; local SQLite remains the offline copy.
+- Point daily email/report at D1 and authenticate `spoiled-rotten.date` in
+  Brevo (SPF/DKIM) now that the domain exists.
+- Optional camera barcode fallback on phones, PWA install manifest/icons,
+  structured changelog per device, conflict UI when desktop edits collide.
+- Keep refactoring lookup/category rule parity between Python and JS; add
+  tests for `web/src` lookup mapping and offline outbox behavior if the
+  project grows.

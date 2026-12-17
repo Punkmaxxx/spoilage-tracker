@@ -502,11 +502,12 @@ name in barcode-inventory shows up here automatically.
 | `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
 | `web/` | Unified Cloudflare Worker + D1 cloud apps (spoilage + inventory), offline PWA assets, sync API — live at https://spoiled-rotten.date; see `web/README.md` |
+| `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v   # 24 offline tests
+python3 -m unittest test_spoilage -v   # 25 offline tests
 ```
 
 ## Notes & limits
