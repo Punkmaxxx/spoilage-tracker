@@ -46,6 +46,7 @@
     lastScan: { code: "", t: 0 },
     serverQueue: { total: 0, pending: [], counts: {} },
     queuedCurrent: false,
+    auditMode: false,
     offlineMode: false,
   };
   const el = {};
@@ -856,6 +857,21 @@
     }
   }
 
+  function setAuditMode(flag, announce = true) {
+    state.auditMode = Boolean(flag);
+    if (el.auditBtn) {
+      el.auditBtn.classList.toggle("audit-active", state.auditMode);
+      el.auditBtn.setAttribute("aria-pressed", String(state.auditMode));
+      el.auditBtn.textContent = state.auditMode ? "Audit catalog: ON" : "Audit catalog";
+    }
+    if (announce && state.authed) {
+      notice(state.auditMode
+        ? "Audit catalog mode ON — UPCs already in the current database are ignored (qty unchanged); new UPCs are added once and queued for lookup."
+        : "Audit catalog mode OFF — normal scanning (existing quantities increment).");
+    }
+    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+  }
+
   function enqueueScan(raw) {
     const upc = String(raw || "").trim();
     if (!upc) return;
@@ -870,7 +886,7 @@
       notice("Create or select a database first.", true);
       return;
     }
-    state.scanQueue.push({ upc, db: state.dbSlug });
+    state.scanQueue.push({ upc, db: state.dbSlug, audit: state.auditMode });
     updateQueueHint();
     if (!state.scanning) processQueue();
   }
@@ -885,33 +901,39 @@
         try {
           const data = await api("/api/inventory/scan", {
             method: "POST",
-            body: { db: item.db, upc: item.upc, op_id: opId() },
+            body: { db: item.db, upc: item.upc, op_id: opId(), audit: Boolean(item.audit) },
           });
           const product = data.product;
-          if (item.db === state.dbSlug) {
-            const idx = state.products.findIndex((p) => p.upc === item.upc);
-            if (idx >= 0) state.products[idx] = product;
-            else state.products.unshift(product);
-            state.selectedUpc = item.upc;
-            recomputeStats();
-            render();
-            cacheState(state.dbSlug);
+          const auditIgnored = Boolean(data.audit && data.audit.ignored);
+          if (auditIgnored) {
+            notice(`Audit: ${item.upc} already in ${item.db} — ignored (qty unchanged).`);
+          } else {
+            if (item.db === state.dbSlug) {
+              const idx = state.products.findIndex((p) => p.upc === item.upc);
+              if (idx >= 0) state.products[idx] = product;
+              else state.products.unshift(product);
+              state.selectedUpc = item.upc;
+              recomputeStats();
+              render();
+              cacheState(state.dbSlug);
+            }
+            let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
+            if (data.audit && data.audit.added) msg = "Audit: new UPC added — " + msg;
+            if (data.lookup && data.lookup.queued) {
+              if (item.db === state.dbSlug) state.queuedCurrent = true;
+              msg += " · lookup queued";
+              scheduleQueuePoll(250);
+            } else if (data.lookup && data.lookup.attempted) {
+              msg += data.lookup.found
+                ? ` · found via ${data.lookup.source}`
+                : (data.lookup.had_error
+                  ? " · lookup unavailable — saved as not found"
+                  : " · not found online — saved");
+            }
+            const warnCheck = !gtinValid(item.upc) && item.upc.length >= 8 && item.upc.length <= 14;
+            notice((warnCheck ? "⚠ check digit invalid — " : "") + msg,
+              Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
           }
-          let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
-          if (data.lookup && data.lookup.queued) {
-            if (item.db === state.dbSlug) state.queuedCurrent = true;
-            msg += " · lookup queued";
-            scheduleQueuePoll(250);
-          } else if (data.lookup && data.lookup.attempted) {
-            msg += data.lookup.found
-              ? ` · found via ${data.lookup.source}`
-              : (data.lookup.had_error
-                ? " · lookup unavailable — saved as not found"
-                : " · not found online — saved");
-          }
-          const warnCheck = !gtinValid(item.upc) && item.upc.length >= 8 && item.upc.length <= 14;
-          notice((warnCheck ? "⚠ check digit invalid — " : "") + msg,
-            Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
         } catch (err) {
           if (err && err.offline) {
             const map = readLocal(CACHE_KEY, {});
@@ -923,36 +945,46 @@
             } else if (cachedData) {
               product = (cachedData.products || []).find((p) => p.upc === item.upc) || null;
             }
-            queueOp("POST", "/api/inventory/scan", { db: item.db, upc: item.upc, quantity_delta: 1 });
-            if (product) {
-              product.quantity_on_hand = Number(product.quantity_on_hand || 0) + 1;
-              product.last_scanned_at = now;
-              product.updated_at = now;
+            const audit = Boolean(item.audit);
+            if (audit && product) {
+              notice(`Offline — audit: ${item.upc} already in ${item.db} — ignored.`);
             } else {
-              product = {
-                db_slug: item.db, upc: item.upc, title: "", brand: "", manufacturer: "",
-                description: "", category: "", gpc_category: "", size: "", model: "",
-                color: "", image_url: "", currency: "", serving_size: "", allergens: "",
-                ingredients: "", nutriments: "", lowest_price: null, highest_price: null,
-                lookup_status: "not_found", lookup_sources: "", quantity_on_hand: 1,
-                last_scanned_at: now, created_at: now, updated_at: now, rev: 0,
-              };
-              if (item.db === state.dbSlug) state.products.unshift(product);
-              else if (cachedData) {
-                cachedData.products = cachedData.products || [];
-                cachedData.products.unshift(product);
+              queueOp("POST", "/api/inventory/scan",
+                { db: item.db, upc: item.upc, quantity_delta: 1, ...(audit ? { audit: true } : {}) });
+              if (product) {
+                if (!audit) {
+                  product.quantity_on_hand = Number(product.quantity_on_hand || 0) + 1;
+                  product.last_scanned_at = now;
+                  product.updated_at = now;
+                }
+              } else {
+                product = {
+                  db_slug: item.db, upc: item.upc, title: "", brand: "", manufacturer: "",
+                  description: "", category: "", gpc_category: "", size: "", model: "",
+                  color: "", image_url: "", currency: "", serving_size: "", allergens: "",
+                  ingredients: "", nutriments: "", lowest_price: null, highest_price: null,
+                  lookup_status: "not_found", lookup_sources: "", quantity_on_hand: 1,
+                  last_scanned_at: now, created_at: now, updated_at: now, rev: 0,
+                };
+                if (item.db === state.dbSlug) state.products.unshift(product);
+                else if (cachedData) {
+                  cachedData.products = cachedData.products || [];
+                  cachedData.products.unshift(product);
+                }
               }
+              if (item.db === state.dbSlug) {
+                state.selectedUpc = item.upc;
+                recomputeStats();
+                cacheState(state.dbSlug);
+                render();
+              } else if (cachedData) {
+                map[item.db] = cachedData;
+                writeLocal(CACHE_KEY, map);
+              }
+              notice(audit
+                ? `Offline — audit: new UPC ${item.upc} (${item.db}) saved locally; will sync.`
+                : `Offline — scanned ${item.upc} (${item.db}) saved locally; will sync.`, true);
             }
-            if (item.db === state.dbSlug) {
-              state.selectedUpc = item.upc;
-              recomputeStats();
-              cacheState(state.dbSlug);
-              render();
-            } else if (cachedData) {
-              map[item.db] = cachedData;
-              writeLocal(CACHE_KEY, map);
-            }
-            notice(`Offline — scanned ${item.upc} (${item.db}) saved locally; will sync.`, true);
           } else {
             notice(`Scan ${item.upc} failed: ${err.message}`, true);
           }
@@ -1029,6 +1061,7 @@
   // -----------------------------------------------------------------------
   function showLoginView() {
     state.authed = false;
+    setAuditMode(false, false);
     clearTimeout(queuePollTimer);
     state.serverQueue = { total: 0, pending: [], counts: {} };
     state.queuedCurrent = false;
@@ -1108,6 +1141,7 @@
     });
     el.manageDbBtn.addEventListener("click", openManageModal);
 
+    el.auditBtn.addEventListener("click", () => setAuditMode(!state.auditMode));
     el.searchInput.addEventListener("input", () => { state.query = el.searchInput.value; render(); });
     el.scanBtn.addEventListener("click", onScanSubmit);
     el.scanInput.addEventListener("keydown", (ev) => {
@@ -1234,7 +1268,7 @@
     const ids = [
       "loginView", "loginForm", "loginPassword", "loginError",
       "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn",
-      "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
       "headRow", "entriesBody", "emptyState",
       "productModal", "productModalTitle", "productModalUpc", "productModalMeta",
@@ -1259,6 +1293,7 @@
     cacheElements();
     buildHeader();
     bindEvents();
+    setAuditMode(false, false);
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }

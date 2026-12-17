@@ -6,7 +6,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
 | `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, online lookup, inline category picker in the main table |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog toggle, online lookup, inline category picker in the main table |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -55,7 +55,8 @@ DELETE /api/inventory/databases/:slug   delete (Default protected)
 POST   /api/inventory/databases/:slug/clear
 POST   /api/inventory/databases/:slug/copy {label}
 POST   /api/inventory/categories        {name} add category
-POST   /api/inventory/scan              {db, upc, quantity_delta?} increment + save placeholder + queue lookup
+POST   /api/inventory/scan              {db, upc, quantity_delta?, audit?} increment/audit-check + save placeholder + queue lookup
+                                       audit:true => audit:{ignored:true} for existing active UPCs (no mutation), audit:{added:true} for new 
 GET    /api/inventory/queue             per-database pending lookup counts
 POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups
 POST   /api/inventory/relookup          {db, upc}
@@ -80,7 +81,19 @@ clears the queue; pending markers persist in D1 and resume when the app opens.
 Clear/delete database and delete product endpoints prune their queue markers;
 renaming only changes the label (slug stays stable). Network-failed lookups
 retry up to 3 attempts and otherwise stay unknown with their placeholder row;
-repeat scans increment quantity but dedupe via `UNIQUE(db_slug, upc)`. **External scheduler (implemented):** the Worker exposes protected
+repeat scans increment quantity but dedupe via `UNIQUE(db_slug, upc)`.
+
+**Audit catalog mode:** the inventory toolbar has an **Audit catalog** toggle
+(`state.auditMode`; button shows `Audit catalog: ON`, `aria-pressed="true"`).
+Each queued scan captures the mode at scan time (`audit:true` in the POST
+body). Server-side, `handleScan` checks for an active existing row first: if
+present it returns `audit:{ignored:true, added:false}` with the unchanged
+product — no quantity increment, no timestamp bump, no lookup and no queue
+write; if missing (or previously deleted) it takes the normal new-UPC path
+(placeholder qty 1 + queue lookup) and returns `audit:{ignored:false,
+added:true}`. Audit mode persists across database switches/new databases and
+offline outbox replay (offline audit checks locally cached rows, ignores
+existing ones, or queues the new scan with `audit:true`). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.

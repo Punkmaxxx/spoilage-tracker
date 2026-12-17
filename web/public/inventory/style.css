@@ -66,6 +66,9 @@ h2 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
 .btn.wide { width: 100%; margin-top: 10px; padding: 10px 14px; font-size: 15px; }
 .btn.primary { background: var(--accent); color: #fff; }
 .btn.primary:hover { background: var(--accent-hover); }
+.btn.audit-btn { font-weight: 600; }
+.btn.audit-btn.audit-active { background: var(--accent); color: #fff; }
+.btn.audit-btn.audit-active:hover { background: var(--accent-hover); }
 
 .link-btn {
   border: none;

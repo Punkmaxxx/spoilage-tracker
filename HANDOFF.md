@@ -49,16 +49,27 @@
     dedupe repeated UPC scans (`UNIQUE(db_slug, upc)`, qty still increments),
     and are drained by scan `ctx.waitUntil`, the UI queue poll
     (`/api/inventory/queue` + `POST /api/inventory/queue/drain`), and the
-    Worker `scheduled()` handler if cron is enabled. Clear/delete DB and
-    delete product prune queue markers. Label rename keeps the same slug, so
-    queue entries follow automatically.
+    Worker `scheduled()` handler if cron is enabled (or via the protected
+    `/api/run-cron` endpoint pinged every 5 min by the private data repo's
+    GitHub Actions workflow). Clear/delete DB and delete product prune queue
+    markers. Label rename keeps the same slug, so queue entries follow
+    automatically.
+  - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
+    `state.auditMode` is captured as `audit:true` on each queued scan. Server
+    `handleScan` returns `audit:{ignored:true,added:false}` without touching
+    qty/timestamps/lookup/queue when the UPC is an active row in that DB;
+    otherwise it saves the new placeholder qty 1 + queues lookup and returns
+    `audit:{ignored:false,added:true}`. UI shows `Audit: <upc> already in
+    <db> — ignored (qty unchanged)` for ignored scans, updates/enqueues new
+    ones normally, persists audit mode across DB switch/new DB, and handles
+    offline audit via local cache check + outbox with `audit:true`.
   - **Inline category dropdown in every table row** (change/clear saves
     immediately via `PATCH /api/inventory/products/:upc?db=`; stops row-click
     propagation so render doesn't destroy it; offline queued).
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v3`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v4`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent

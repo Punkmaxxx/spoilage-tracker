@@ -71,6 +71,18 @@ export async function handleScan(request, env) {
   const existing = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
+  const auditMode = body.audit === true;
+  if (auditMode && existing && Number(existing.deleted || 0) === 0) {
+    // Audit catalog mode: existing active UPCs are ignored completely (no
+    // quantity change, no timestamp bump, no lookup).
+    const resp = {
+      product: mapProduct(existing),
+      lookup: { queued: false, attempted: false, found: existing.lookup_status === "found", source: "", had_error: false },
+      audit: { ignored: true, added: false },
+    };
+    await rememberOp(env, opId, resp);
+    return json(resp);
+  }
   const now = nowIso();
   const rev = await nextRev(env);
   if (existing) {
@@ -111,6 +123,7 @@ export async function handleScan(request, env) {
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
   const resp = { product: mapProduct(finalRow), lookup };
+  if (auditMode) resp.audit = { ignored: false, added: true };
   await rememberOp(env, opId, resp);
   return json(resp);
 }
