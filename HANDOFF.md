@@ -82,7 +82,7 @@ SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.da
 npx wrangler deploy
 ```
 
-Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`. Don't commit
+Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`. Don't commit
 `.dev.vars`, `seed.sql`, or credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
 
@@ -119,11 +119,20 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`. Don't commit
 - Inventory lookup queue is persisted in D1 per database (`inventory_lookup_queue`,
   `UNIQUE(db_slug, upc)`). Never clear it on database switch; scans save the
   placeholder before queueing; drain is strict FIFO across jobs and skips
-  orphan/deleted rows. Scan `ctx.waitUntil` drains one; UI poll drains up to 2;
-  cron schedule deployment currently fails unless a Cloudflare `workers.dev`
-  subdomain is created once in the dashboard (Worker `scheduled()` logic is
-  present; without cron, page-open polling + resume on next open still match
-  desktop queue behavior while the app is open).
+  orphan/deleted rows. Scan `ctx.waitUntil` drains one; UI poll drains up to 2.
+  Shared `runScheduledTask(env)` is called by the native `scheduled()` handler
+  and by public-but-secret-protected `GET/POST /api/run-cron`
+  (`Authorization: Bearer <env.CRON_SECRET>`, timing-safe compare, returns
+  `{ok, triggered, task}` after `ctx.waitUntil`). Because Cloudflare cron
+  schedules require a one-time `workers.dev` subdomain on this account, the
+  private `spoilage-tracker-data` repo runs
+  `.github/workflows/lookup-queue-drain.yml` every 5 minutes (plus manual
+  dispatch) to POST `/api/run-cron` with its `CRON_SECRET` Actions secret;
+  the same secret is set on the Worker (`wrangler secret put CRON_SECRET`).
+  Verified local + live (401 wrong/no token; 200 trigger; live drain enriched
+  rows) and workflow run `50177316149` succeeded. `[triggers]` stays out of
+  `wrangler.toml` until a workers.dev subdomain exists; cron-job.org or any
+  1-minute external scheduler can use the same URL/Bearer header.
 - Service-worker cache name must be bumped when static app files change, else
   old JS can stick in browsers; bump and reload/refresh caches when testing.
 - Scanning in browsers needs page focus (HID keyboard-wedge bursts + Enter),

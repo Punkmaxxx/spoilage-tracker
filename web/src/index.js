@@ -26,6 +26,31 @@ async function handleLogin(request, env) {
   });
 }
 
+async function runScheduledTask(env) {
+  // Shared by the native scheduled() trigger and the protected /api/run-cron
+  // endpoint used by external schedulers when Cloudflare cron is unavailable.
+  return invprod.drainLookupQueue(env, { limit: 3 });
+}
+
+async function handleRunCron(request, env, ctx) {
+  if (!env.CRON_SECRET) {
+    return apiError("server_not_configured",
+      "CRON_SECRET is not set on the Worker.", 503);
+  }
+  const expected = `Bearer ${env.CRON_SECRET}`;
+  const supplied = request.headers.get("Authorization") || "";
+  if (!timingSafeEqual(supplied, expected)) {
+    return apiError("unauthorized", "Unauthorized.", 401);
+  }
+  const task = runScheduledTask(env);
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+    return json({ ok: true, triggered: true, task: "lookup-queue-drain" });
+  }
+  const result = await task;
+  return json({ ok: true, triggered: true, task: "lookup-queue-drain", result });
+}
+
 async function handleApi(request, env, url, ctx) {
   const method = request.method.toUpperCase();
   const path = url.pathname.replace(/\/+$/, "") || "/";
@@ -46,6 +71,9 @@ async function handleApi(request, env, url, ctx) {
     const authed = await hasSession(request, env) ||
       (!!env.SYNC_TOKEN && timingSafeEqual(bearerToken(request), env.SYNC_TOKEN));
     return json({ authenticated: authed });
+  }
+  if (path === "/api/run-cron" && (method === "GET" || method === "POST")) {
+    return handleRunCron(request, env, ctx);
   }
 
   // --- everything below needs a session cookie or the machine SYNC_TOKEN ----
@@ -134,7 +162,7 @@ async function handleApi(request, env, url, ctx) {
 export default {
   async scheduled(event, env, ctx) {
     // Keep per-database lookup backlogs draining even when no client is open.
-    ctx.waitUntil(invprod.drainLookupQueue(env, { limit: 3 }));
+    ctx.waitUntil(runScheduledTask(env));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);

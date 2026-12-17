@@ -92,7 +92,11 @@ writes queue in an outbox with idempotent `op_id`s and sync automatically when
 the connection returns. The inventory web app also persists its per-database
 lookup backlog in D1 (`inventory_lookup_queue`) and drains it while the page is
 open / when it is reopened, matching the desktop scanner's per-database queue.
-The desktop Python apps remain local-first SQLite copies; wiring them to the
+Pending lookups are also drained when no page is open: a free GitHub Actions
+workflow in the private data repo pings the Worker's protected
+`/api/run-cron` endpoint every 5 minutes with `CRON_SECRET` (a native
+Cloudflare cron trigger remains optional). The desktop Python apps remain
+local-first SQLite copies; wiring them to the
 cloud change feed (`/api/sync/changes`) is the next sync adapter step. The
 daily email workflow still uses the GitHub data repo snapshot.
 

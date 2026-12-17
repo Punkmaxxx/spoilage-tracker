@@ -30,7 +30,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 
 ## API summary
 
-Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`.
+Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`; `GET/POST /api/run-cron` requires `Authorization: Bearer <CRON_SECRET>` (external scheduler trigger, drains the lookup queue via the same helper as `scheduled()`).
 
 Everything else accepts the browser session cookie **or** `Authorization: Bearer <SYNC_TOKEN>`.
 
@@ -80,11 +80,19 @@ clears the queue; pending markers persist in D1 and resume when the app opens.
 Clear/delete database and delete product endpoints prune their queue markers;
 renaming only changes the label (slug stays stable). Network-failed lookups
 retry up to 3 attempts and otherwise stay unknown with their placeholder row;
-repeat scans increment quantity but dedupe via `UNIQUE(db_slug, upc)`. **Cron
-note:** the Worker includes `scheduled()` drain logic, but Cloudflare requires
-a one-time `workers.dev` subdomain creation in the dashboard before cron
-schedules can be deployed; without it the page-open poll and scan-triggered
-drain keep queues moving and persisted markers resume on next open.
+repeat scans increment quantity but dedupe via `UNIQUE(db_slug, upc)`. **External scheduler (implemented):** the Worker exposes protected
+`GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
+timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
+as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
+The private `spoilage-tracker-data` repo has
+`.github/workflows/lookup-queue-drain.yml` running every 5 minutes (GitHub's
+minimum, may start late) plus manual dispatch; it calls that endpoint with the
+`CRON_SECRET` GitHub Actions secret. The same secret is stored on the Worker
+with `wrangler secret put CRON_SECRET`. Native Cloudflare cron remains
+available if a `workers.dev` subdomain is created once in the dashboard
+(omit `[triggers]` until then so deploys stay green). A free 1-minute
+scheduler such as cron-job.org can also POST the same endpoint/header for
+faster unattended draining.
 
 Mutation endpoints accept an optional `op_id` in the body (or `X-Op-Id`
 header); replaying the same `op_id` returns the cached result without applying
@@ -145,6 +153,7 @@ npx wrangler login
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0001_init.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql
+npx wrangler secret put CRON_SECRET
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler secret put APP_PASSWORD
 npx wrangler secret put SESSION_SECRET
