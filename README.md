@@ -64,6 +64,33 @@ Python GUI DB
 - **Offline unit tests** for reference loading, date/quantity validation,
   entry CRUD, status calculation, report window and export fields.
 
+## Web interface (Cloudflare Workers + D1) — live
+
+**Live URL:** https://spoiled-rotten.date (also https://www.spoiled-rotten.date)
+
+The `web/` folder is a serverless web version of Spoilage Tracker running on
+Cloudflare Workers with a D1 (SQLite) database:
+
+- Password login (the `APP_PASSWORD` Worker secret; session cookie) and logout.
+- **Scanner support in the browser:** HID bursts are detected by keystroke
+  timing while the page is focused; manual UPC entry works too.
+- Scan/enter a UPC → matched against the **533-product reference catalogue**
+  in D1 → automatic **Log expiration** modal with only **Expiration date** and
+  **Stock / inventory** → saved to D1.
+- Status table with the same columns/colored statuses as the desktop app,
+  sortable headings, live search, reference-database filter, edit, delete,
+  **Expiring report…** (today + next 2 days, copyable), CSV/JSON export, and
+  30-second auto-refresh.
+- Responsive layout for tablet/phone browsers (a Bluetooth HID scanner works
+  as an external keyboard on Android tablets/iPad).
+- API in `web/src/index.js`; UI in `web/public/`; schema in
+  `web/migrations/0001_init.sql`; config/routes in `web/wrangler.toml`.
+  See `web/README.md` for endpoints and deploy/update steps.
+- Desktop sync note: the web app currently reads a seeded reference
+  catalogue and its own D1 entries; desktop↔D1 two-way entry sync is the next
+  integration step. The daily email workflow continues to use the GitHub data
+  repo snapshot.
+
 ## Requirements
 
 - Python **3.10+** (stdlib only: `tkinter`, `sqlite3`, `csv`, `json`, …)
@@ -372,6 +399,11 @@ of failing.
   private, and a manual `workflow_dispatch` re-runs it anytime.
 
 ## Free hosting options & the cloud roadmap
+
+> **Implemented:** the web interface now runs on **Cloudflare Workers + D1**
+> in `web/`, live at https://spoiled-rotten.date (custom domain
+> `spoiled-rotten.date`). The table below explains the trade-offs that led
+> there; the daily email still runs via GitHub Actions.
 
 Short version of what is actually free/possible (checked Dec 2026):
 

@@ -1,0 +1,25 @@
+name = "spoilage-tracker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "spoiled-rotten.date", custom_domain = true },
+  { pattern = "www.spoiled-rotten.date", custom_domain = true }
+]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[observability]
+enabled = true
+
+[vars]
+STORE_TZ = "America/New_York"
+REPORT_DAYS = "2"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "spoilage-tracker-db"
+database_id = "5d68aa82-4898-4602-b3bc-75173038399a"
