@@ -500,6 +500,7 @@ name in barcode-inventory shows up here automatically.
 | `spoilage-sync.example.json` | Template for git-ignored `spoilage-sync.json` |
 | `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
+| `web/` | Cloudflare Workers + D1 web app (API, static UI, migration, Wrangler config) — live at https://spoiled-rotten.date; see `web/README.md` |
 
 ## Tests
 
