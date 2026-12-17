@@ -189,6 +189,9 @@ export async function handleClearDatabase(request, env, slug) {
   const res = await env.DB.prepare(
     "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND deleted = 0"
   ).bind(rev, now, slug).run();
+  await env.DB.prepare(
+    "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
+  ).bind(slug).run();
   const resp = { ok: true, cleared: Number(res.meta?.changes || 0) };
   await rememberOp(env, opId, resp);
   return json(resp);
@@ -210,6 +213,9 @@ export async function handleDeleteDatabase(request, env, slug) {
   await env.DB.prepare(
     "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND deleted = 0"
   ).bind(rev, now, slug).run();
+  await env.DB.prepare(
+    "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
+  ).bind(slug).run();
   const resp = { ok: true, deleted: slug };
   await rememberOp(env, opId, resp);
   return json(resp);

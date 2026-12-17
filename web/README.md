@@ -20,6 +20,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | `inventory_databases` | labeled aisle databases (slug, label, sort_order, rev, deleted) |
 | `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted |
 | `inventory_categories` | 60 preset categories plus custom additions |
+| `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
 | `expirations` | spoilage entries (soft delete with `deleted` + `rev`) |
 | `reference_products` (view) | unique UPC product, first database by `sort_order`; used by Spoilage Tracker |
 | `meta` | includes the monotonic `sync_rev` revision clock |
@@ -54,7 +55,9 @@ DELETE /api/inventory/databases/:slug   delete (Default protected)
 POST   /api/inventory/databases/:slug/clear
 POST   /api/inventory/databases/:slug/copy {label}
 POST   /api/inventory/categories        {name} add category
-POST   /api/inventory/scan              {db, upc, quantity_delta?} increment + online lookup
+POST   /api/inventory/scan              {db, upc, quantity_delta?} increment + save placeholder + queue lookup
+GET    /api/inventory/queue             per-database pending lookup counts
+POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups
 POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
@@ -64,6 +67,24 @@ Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
 Pet Food Facts -> Open Products Facts -> UPCitemdb trial -> Open Library
 (ISBN-13). English measure conversion, brand normalization, and the
 60-category inference rulebook were ported from the desktop app.
+
+**Per-database lookup queue (parity with desktop scanner):** every unknown/new
+scan is saved immediately as a placeholder row (`lookup_status='not_found'`)
+with its quantity, then a marker is inserted into `inventory_lookup_queue` for
+that database and the scan request returns right away. A background
+`drainLookupQueue()` enriches results into their owning database (`db_slug`)
+in FIFO order; it is triggered by the scan request's `ctx.waitUntil`, the UI's
+queue poll (`POST /api/inventory/queue/drain` while pending), and a scheduled
+handler if cron trigger is configured. Switching/creating databases never
+clears the queue; pending markers persist in D1 and resume when the app opens.
+Clear/delete database and delete product endpoints prune their queue markers;
+renaming only changes the label (slug stays stable). Network-failed lookups
+retry up to 3 attempts and otherwise stay unknown with their placeholder row;
+repeat scans increment quantity but dedupe via `UNIQUE(db_slug, upc)`. **Cron
+note:** the Worker includes `scheduled()` drain logic, but Cloudflare requires
+a one-time `workers.dev` subdomain creation in the dashboard before cron
+schedules can be deployed; without it the page-open poll and scan-triggered
+drain keep queues moving and persisted markers resume on next open.
 
 Mutation endpoints accept an optional `op_id` in the body (or `X-Op-Id`
 header); replaying the same `op_id` returns the cached result without applying
@@ -105,7 +126,7 @@ local backup uploader).
 | `src/util.js` | responses, dates, revision clock, auth, op cache |
 | `src/spoilage.js` | spoilage handlers + reference catalog |
 | `src/inventory.js` | database/category management + state |
-| `src/inventory_products.js` | scan / edit / delete / relookup |
+| `src/inventory_products.js` | scan / edit / delete / relookup + per-database lookup queue drain |
 | `src/lookup.js` | lookup providers, inference, measures, brand normalization |
 | `src/catalog.js` | generated 60 categories + 66 category rules |
 | `src/sync.js` | change feed + bulk inventory import |
@@ -123,6 +144,7 @@ npm install
 npx wrangler login
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0001_init.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler secret put APP_PASSWORD
 npx wrangler secret put SESSION_SECRET

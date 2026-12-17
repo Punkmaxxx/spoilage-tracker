@@ -73,9 +73,11 @@ One Cloudflare Worker + D1 backend now serves both apps:
 - **`/spoilage/`** — Spoilage Tracker web UI: scanner-burst capture, scan ->
   reference lookup -> expiry popup (date + stock), status table, report, export.
 - **`/inventory/`** — Barcode Inventory web UI: labeled databases, scanner ->
-  online lookup + category inference -> quantity, product details editor,
+  immediate placeholder save + per-database persistent lookup queue ->
+  online enrichment + category inference -> quantity, product details editor,
   category presets, inline category dropdown in each table row, database
-  management (new/rename/copy/clear/delete), export.
+  management (new/rename/copy/clear/delete), export. Switching/creating
+  databases never drops a lookup backlog.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the
   active inventory databases, so inventory additions are immediately available
@@ -87,10 +89,12 @@ the sync design.
 **Offline + local device backups:** both web apps are offline-capable (service
 worker shell cache plus `localStorage` state/catalogue snapshots). Offline
 writes queue in an outbox with idempotent `op_id`s and sync automatically when
-the connection returns. The desktop Python apps remain local-first SQLite
-copies; wiring them to the cloud change feed (`/api/sync/changes`) is the next
-sync adapter step. The daily email workflow still uses the GitHub data repo
-snapshot.
+the connection returns. The inventory web app also persists its per-database
+lookup backlog in D1 (`inventory_lookup_queue`) and drains it while the page is
+open / when it is reopened, matching the desktop scanner's per-database queue.
+The desktop Python apps remain local-first SQLite copies; wiring them to the
+cloud change feed (`/api/sync/changes`) is the next sync adapter step. The
+daily email workflow still uses the GitHub data repo snapshot.
 
 ## Requirements
 

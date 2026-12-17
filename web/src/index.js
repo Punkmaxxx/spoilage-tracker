@@ -26,7 +26,7 @@ async function handleLogin(request, env) {
   });
 }
 
-async function handleApi(request, env, url) {
+async function handleApi(request, env, url, ctx) {
   const method = request.method.toUpperCase();
   const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -86,10 +86,21 @@ async function handleApi(request, env, url) {
     return inv.handleAddCategory(request, env);
   }
   if (path === "/api/inventory/scan" && method === "POST") {
-    return invprod.handleScan(request, env);
+    const resp = await invprod.handleScan(request, env);
+    if (resp.ok && ctx && typeof ctx.waitUntil === "function") {
+      // Start draining the per-database lookup queue right after replying.
+      ctx.waitUntil(invprod.drainLookupQueue(env, { limit: 1 }));
+    }
+    return resp;
   }
   if (path === "/api/inventory/relookup" && method === "POST") {
     return invprod.handleRelookup(request, env);
+  }
+  if (path === "/api/inventory/queue" && method === "GET") {
+    return invprod.handleQueueStatus(env);
+  }
+  if (path === "/api/inventory/queue/drain" && method === "POST") {
+    return invprod.handleDrainQueue(request, env, url);
   }
   const dbMatch = /^\/api\/inventory\/databases\/([^/]+)(?:\/(clear|copy))?$/.exec(path);
   if (dbMatch) {
@@ -121,11 +132,15 @@ async function handleApi(request, env, url) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    // Keep per-database lookup backlogs draining even when no client is open.
+    ctx.waitUntil(invprod.drainLookupQueue(env, { limit: 3 }));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, url);
+        return await handleApi(request, env, url, ctx);
       } catch (err) {
         console.error("API error:", err && err.stack ? err.stack : err);
         return apiError("server_error", "Internal server error.", 500);

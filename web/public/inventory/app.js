@@ -44,10 +44,14 @@
     scanQueue: [],
     scanning: false,
     lastScan: { code: "", t: 0 },
+    serverQueue: { total: 0, pending: [], counts: {} },
+    queuedCurrent: false,
     offlineMode: false,
   };
   const el = {};
   let noticeTimer = null;
+  let queuePollTimer = null;
+  let queuePollBusy = false;
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -167,14 +171,17 @@
     if (!q.length || flushOutbox.busy) return;
     flushOutbox.busy = true;
     let synced = 0;
+    let syncedScan = false;
     try {
       while (q.length) {
         const op = q[0];
         try {
           await api(op.path, { method: op.method, body: op.body });
+          if (op.path === "/api/inventory/scan" && op.body && op.body.db === state.dbSlug) {
+            syncedScan = true;
+          }
           q.shift();
           saveOutbox(q);
-          synced += 1;
         } catch (err) {
           if (err.offline || err.status === 401 || !err.status) break;
           if (err.status >= 400 && err.status < 500) {
@@ -188,6 +195,10 @@
       if (synced) {
         notice(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`);
         await loadState(state.dbSlug);
+        if (syncedScan) {
+          state.queuedCurrent = true;
+          scheduleQueuePoll(300);
+        }
       }
       if (!q.length) setOffline(false);
     } finally {
@@ -497,6 +508,7 @@
     state.modal = null;
     state.editing = null;
     document.body.classList.remove("modal-open");
+    if (state.authed && state.queuedCurrent) scheduleQueuePoll(150);
     if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
   }
 
@@ -781,13 +793,66 @@
   // Scan queue / scanner bursts
   // -----------------------------------------------------------------------
   function updateQueueHint() {
-    const count = state.scanQueue.length + (state.scanning ? 1 : 0);
-    if (count > 0) {
-      el.queueHint.textContent = `${count} scan${count === 1 ? "" : "s"} queued — looking up product info…`;
+    const localCount = state.scanQueue.length + (state.scanning ? 1 : 0);
+    if (localCount > 0) {
+      el.queueHint.textContent = `${localCount} scan${localCount === 1 ? "" : "s"} queued — saving…`;
+      el.queueHint.classList.add("queue-busy");
+      return;
+    }
+    const serverTotal = Number(state.serverQueue.total || 0);
+    if (serverTotal > 0) {
+      const parts = (state.serverQueue.pending || [])
+        .filter((p) => Number(p.count) > 0)
+        .map((p) => ({ label: p.label || p.db_slug, count: Number(p.count) }));
+      let detail;
+      if (parts.length === 1) detail = `${parts[0].label} — ${serverTotal} pending`;
+      else detail = `${serverTotal} pending (${parts.map((p) => `${p.label} ${p.count}`).join(" · ")})`;
+      el.queueHint.textContent = `Lookup queue: ${detail}`;
       el.queueHint.classList.add("queue-busy");
     } else {
       el.queueHint.textContent = "Scanner bursts work while this page is focused";
       el.queueHint.classList.remove("queue-busy");
+    }
+  }
+
+  function scheduleQueuePoll(delay = 1200) {
+    clearTimeout(queuePollTimer);
+    queuePollTimer = setTimeout(() => { pollLookupQueue(); }, delay);
+  }
+
+  async function pollLookupQueue() {
+    clearTimeout(queuePollTimer);
+    if (!state.authed || state.offlineMode || !navigator.onLine || queuePollBusy) return;
+    queuePollBusy = true;
+    const prev = state.serverQueue;
+    try {
+      try {
+        await api("/api/inventory/queue/drain", { method: "POST", body: { limit: 2 } });
+      } catch (err) {
+        if (err && err.status === 401) return;
+      }
+      if (state.offlineMode || !navigator.onLine) return;
+      const status = await api("/api/inventory/queue");
+      state.serverQueue = {
+        total: Number(status.total || 0),
+        pending: status.pending || [],
+        counts: status.counts || {},
+      };
+      updateQueueHint();
+      const nowCur = state.serverQueue.counts[state.dbSlug] || 0;
+      const prevCur = prev && prev.counts ? (prev.counts[state.dbSlug] || 0) : 0;
+      const canRefresh = state.dbSlug && !state.modal && !state.scanning && !state.scanQueue.length;
+      if (canRefresh && ((state.queuedCurrent && nowCur === 0) || prevCur > nowCur)) {
+        if (nowCur === 0) state.queuedCurrent = false;
+        try { await loadState(state.dbSlug); } catch (_) { /* keep local */ }
+      }
+      if (state.serverQueue.total > 0 || state.queuedCurrent) {
+        scheduleQueuePoll(1200);
+      }
+    } catch (err) {
+      if (!err || err.status !== 401) scheduleQueuePoll(3000);
+    } finally {
+      queuePollBusy = false;
     }
   }
 
@@ -833,7 +898,11 @@
             cacheState(state.dbSlug);
           }
           let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
-          if (data.lookup && data.lookup.attempted) {
+          if (data.lookup && data.lookup.queued) {
+            if (item.db === state.dbSlug) state.queuedCurrent = true;
+            msg += " · lookup queued";
+            scheduleQueuePoll(250);
+          } else if (data.lookup && data.lookup.attempted) {
             msg += data.lookup.found
               ? ` · found via ${data.lookup.source}`
               : (data.lookup.had_error
@@ -960,6 +1029,9 @@
   // -----------------------------------------------------------------------
   function showLoginView() {
     state.authed = false;
+    clearTimeout(queuePollTimer);
+    state.serverQueue = { total: 0, pending: [], counts: {} };
+    state.queuedCurrent = false;
     closeModal();
     el.appView.classList.add("hidden");
     el.loginView.classList.remove("hidden");
@@ -973,8 +1045,9 @@
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
     await loadState();
-       flushOutbox();
+    flushOutbox();
     el.scanInput.focus();
+    scheduleQueuePoll(80);
   }
 
   function enterOfflineFromMap(map) {
@@ -1207,6 +1280,7 @@
     window.addEventListener("online", () => {
       setOffline(false);
       flushOutbox().then(() => loadState(state.dbSlug)).catch(() => {});
+      scheduleQueuePoll(400);
     });
     window.addEventListener("offline", () => setOffline(true));
     setInterval(async () => {

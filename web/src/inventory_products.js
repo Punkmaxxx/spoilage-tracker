@@ -94,21 +94,18 @@ export async function handleScan(request, env) {
   }
 
   const needLookup = !existing || existing.lookup_status !== "found" || Number(existing.deleted || 0) === 1;
-  const lookup = { attempted: false, found: false, source: "", had_error: false };
+  const lookup = { queued: false, attempted: false, found: false, source: "", had_error: false };
   if (needLookup) {
-    const cats = await loadCategories(env);
-    const result = await lookupProduct(upc, cats);
-    lookup.attempted = true;
-    lookup.found = !!result.found;
-    lookup.source = result.source || "";
-    lookup.had_error = !!result.had_error;
-    if (result.found) {
-      const rev2 = await nextRev(env);
-      const u = infoUpdateSets(result.info, result.source, nowIso(), rev2);
-      await env.DB.prepare(
-        `UPDATE inventory_products SET ${u.sets.join(", ")} WHERE db_slug = ? AND upc = ?`
-      ).bind(...u.params, dbSlug, upc).run();
-    }
+    // Persist a per-database pending marker and return immediately; the
+    // lookup is enriched asynchronously by drainLookupQueue (request
+    // waitUntil, scheduled cron, and the UI's queue poll). The UPC + qty
+    // placeholder was already written above, so nothing can be lost.
+    const qres = await env.DB.prepare(
+      `INSERT OR IGNORE INTO inventory_lookup_queue
+         (db_slug, upc, state, queued_at) VALUES (?, ?, 'queued', ?)`
+    ).bind(dbSlug, upc, now).run();
+    lookup.queued = true;
+    if (Number(qres.meta?.changes || 0) > 0) lookup.enqueued = true;
   }
   const finalRow = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
@@ -194,6 +191,9 @@ export async function handleDeleteProduct(request, env, upc, url) {
   await env.DB.prepare(
     "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
   ).bind(rev, nowIso(), dbSlug, upc).run();
+  await env.DB.prepare(
+    "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).run();
   const resp = { ok: true, db_slug: dbSlug, upc };
   await rememberOp(env, opId, resp);
   return json(resp);
@@ -227,4 +227,137 @@ export async function handleRelookup(request, env) {
   };
   await rememberOp(env, opId, resp);
   return json(resp);
+}
+
+
+// ---------------------------------------------------------------------------
+// Per-database persistent lookup queue (async scan enrichment)
+// ---------------------------------------------------------------------------
+
+export async function handleQueueStatus(env) {
+  const res = await env.DB.prepare(
+    `SELECT q.db_slug AS db_slug,
+            COALESCE(d.label, q.db_slug) AS label,
+            COUNT(*) AS count,
+            COALESCE(MAX(d.sort_order), 999999) AS sort_order
+       FROM inventory_lookup_queue q
+       LEFT JOIN inventory_databases d ON d.slug = q.db_slug
+      GROUP BY q.db_slug
+      ORDER BY sort_order, q.db_slug`
+  ).all();
+  const pending = (res.results || []).map((r) => ({
+    db_slug: r.db_slug,
+    label: r.label || r.db_slug,
+    count: Number(r.count || 0),
+  }));
+  const counts = {};
+  for (const p of pending) counts[p.db_slug] = p.count;
+  return json({
+    total: pending.reduce((a, p) => a + p.count, 0),
+    pending,
+    counts,
+  });
+}
+
+export async function handleDrainQueue(request, env, url) {
+  let limit = Number(url.searchParams.get("limit") || 1);
+  if (request.method === "POST") {
+    const body = (await readJson(request)) || {};
+    if (body.limit !== undefined) limit = Number(body.limit);
+  }
+  limit = Math.max(1, Math.min(Number.isFinite(limit) ? limit : 1, 3));
+  const result = await drainLookupQueue(env, { limit });
+  return json({ ok: true, ...result });
+}
+
+export async function drainLookupQueue(env, opts = {}) {
+  const limit = Math.max(1, Math.min(Number(opts.limit || 1), 4));
+  const summary = { processed: 0, found: 0, notFound: 0, requeued: 0 };
+
+  // Recover jobs left "running" by a crashed/timed-out worker invocation.
+  try {
+    const cutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    await env.DB.prepare(
+      "UPDATE inventory_lookup_queue SET state = 'queued', started_at = '' WHERE state = 'running' AND started_at <> '' AND started_at < ?"
+    ).bind(cutoff).run();
+
+    // Drop orphan jobs whose product or database no longer exists.
+    await env.DB.prepare(
+      `DELETE FROM inventory_lookup_queue
+        WHERE NOT EXISTS (
+          SELECT 1 FROM inventory_products p
+          JOIN inventory_databases d ON d.slug = p.db_slug
+          WHERE p.db_slug = inventory_lookup_queue.db_slug
+            AND p.upc = inventory_lookup_queue.upc
+            AND p.deleted = 0 AND d.deleted = 0
+        )`
+    ).run();
+
+    for (let i = 0; i < limit; i++) {
+      // Strict global FIFO: only the oldest queued job is eligible if no
+      // earlier job is still queued or running (matches desktop worker).
+      const job = await env.DB.prepare(
+        `SELECT j.* FROM inventory_lookup_queue j
+          WHERE j.state = 'queued'
+            AND NOT EXISTS (SELECT 1 FROM inventory_lookup_queue b WHERE b.id < j.id)
+          ORDER BY j.id LIMIT 1`
+      ).first();
+      if (!job) break;
+
+      const claim = await env.DB.prepare(
+        "UPDATE inventory_lookup_queue SET state = 'running', started_at = ?, attempts = attempts + 1 WHERE id = ? AND state = 'queued'"
+      ).bind(nowIso(), job.id).run();
+      if (!Number(claim.meta?.changes || 0)) {
+        // Another invocation claimed it; stop and let that one finish.
+        break;
+      }
+
+      const row = await env.DB.prepare(
+        `SELECT p.* FROM inventory_products p
+         JOIN inventory_databases d ON d.slug = p.db_slug
+         WHERE p.db_slug = ? AND p.upc = ? AND p.deleted = 0 AND d.deleted = 0`
+      ).bind(job.db_slug, job.upc).first();
+      if (!row) {
+        await env.DB.prepare("DELETE FROM inventory_lookup_queue WHERE id = ?")
+          .bind(job.id).run();
+        continue;
+      }
+
+      summary.processed += 1;
+      let result;
+      try {
+        const cats = await loadCategories(env);
+        result = await lookupProduct(job.upc, cats);
+      } catch (err) {
+        result = { found: false, source: "", had_error: true };
+      }
+
+      if (result.found) {
+        const rev = await nextRev(env);
+        const u = infoUpdateSets(result.info, result.source, nowIso(), rev);
+        await env.DB.prepare(
+          `UPDATE inventory_products SET ${u.sets.join(", ")} WHERE db_slug = ? AND upc = ?`
+        ).bind(...u.params, job.db_slug, job.upc).run();
+        await env.DB.prepare("DELETE FROM inventory_lookup_queue WHERE id = ?")
+          .bind(job.id).run();
+        summary.found += 1;
+      } else if (result.had_error && Number(job.attempts || 0) < 3) {
+        // Network trouble: keep the placeholder + pending marker and let a
+        // later waitUntil/cron/poll retry (max 3 attempts).
+        await env.DB.prepare(
+          "UPDATE inventory_lookup_queue SET state = 'queued', started_at = '', last_error = ? WHERE id = ?"
+        ).bind("network error during lookup", job.id).run();
+        summary.requeued += 1;
+        break;
+      } else {
+        // Clean not-found (or third failed attempt): placeholder stays unknown.
+        await env.DB.prepare("DELETE FROM inventory_lookup_queue WHERE id = ?")
+          .bind(job.id).run();
+        summary.notFound += 1;
+      }
+    }
+  } catch (err) {
+    console.error("drainLookupQueue:", err && err.stack ? err.stack : err);
+  }
+  return summary;
 }

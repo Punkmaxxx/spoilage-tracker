@@ -37,17 +37,28 @@
     **2** seeded expiry entries at time of handoff.
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
-    scanner bursts + manual entry; scans increment quantity and trigger
-    server-side lookup (Open Food Facts family → UPCitemdb → Open Library)
-    with English measure conversion, brand normalization, category
+    scanner bursts + manual entry; scans save a placeholder row + quantity
+    immediately in their database and enqueue an online lookup in D1
+    (`inventory_lookup_queue`, per `db_slug`); results enrich the owning DB
+    via a FIFO `drainLookupQueue` (Open Food Facts family → UPCitemdb → Open
+    Library) with English measure conversion, brand normalization, category
     inference; product details editor; categories add; export CSV/JSON.
+  - **Persistent per-database lookup queue** (parity with desktop): scan
+    requests return immediately with `lookup.queued=true`; queue markers are
+    stored per DB, survive database switches/new databases and page reloads,
+    dedupe repeated UPC scans (`UNIQUE(db_slug, upc)`, qty still increments),
+    and are drained by scan `ctx.waitUntil`, the UI queue poll
+    (`/api/inventory/queue` + `POST /api/inventory/queue/drain`), and the
+    Worker `scheduled()` handler if cron is enabled. Clear/delete DB and
+    delete product prune queue markers. Label rename keeps the same slug, so
+    queue entries follow automatically.
   - **Inline category dropdown in every table row** (change/clear saves
     immediately via `PATCH /api/inventory/products/:upc?db=`; stops row-click
     propagation so render doesn't destroy it; offline queued).
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v2`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v3`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
@@ -86,14 +97,14 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`. Don't commit
 | `web/src/util.js` | dates, quantities, sync revision, auth, op cache |
 | `web/src/spoilage.js` | expiry + reference catalog handlers |
 | `web/src/inventory.js` | inventory databases/categories/state |
-| `web/src/inventory_products.js` | scan/edit/delete/relookup |
+| `web/src/inventory_products.js` | scan/edit/delete/relookup + lookup-queue drain/status |
 | `web/src/lookup.js` | provider chain + inference/measures |
 | `web/src/catalog.js` | generated 60 categories + 66 rules |
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
 | `web/public/sw.js` | service-worker shell cache |
-| `web/migrations/0001_init.sql`, `0002_inventory.sql` | D1 schema |
+| `web/migrations/0001_init.sql`, `0002_inventory.sql`, `0003_inventory_queue.sql` | D1 schema |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
@@ -105,6 +116,14 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`. Don't commit
   `sync_ops`; offline outbox relies on the op id living in the request body.
 - Offline queue only queues records the client applies locally first; logging
   out clears cache/outbox so an offline reload cannot bypass login afterwards.
+- Inventory lookup queue is persisted in D1 per database (`inventory_lookup_queue`,
+  `UNIQUE(db_slug, upc)`). Never clear it on database switch; scans save the
+  placeholder before queueing; drain is strict FIFO across jobs and skips
+  orphan/deleted rows. Scan `ctx.waitUntil` drains one; UI poll drains up to 2;
+  cron schedule deployment currently fails unless a Cloudflare `workers.dev`
+  subdomain is created once in the dashboard (Worker `scheduled()` logic is
+  present; without cron, page-open polling + resume on next open still match
+  desktop queue behavior while the app is open).
 - Service-worker cache name must be bumped when static app files change, else
   old JS can stick in browsers; bump and reload/refresh caches when testing.
 - Scanning in browsers needs page focus (HID keyboard-wedge bursts + Enter),
