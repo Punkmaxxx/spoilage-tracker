@@ -77,8 +77,10 @@ One Cloudflare Worker + D1 backend now serves both apps:
   online enrichment + category inference -> quantity, product details editor,
   category presets, inline category dropdown in each table row, **Audit
   catalog toggle** (ignore existing UPCs with no qty/lookup change; add new
-  UPCs once), database management (new/rename/copy/clear/delete), export.
-  Switching/creating databases never drops a lookup backlog; audit mode stays
+  UPCs once), **Audit inventory toggle** (per-item units-on-hand popup,
+  prefilled absolute stock, Enter or 5-second auto-save, scan next UPC to save
+  and advance), database management (new/rename/copy/clear/delete), export.
+  Switching/creating databases never drops a lookup backlog; audit modes stay
   active across database switches.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the

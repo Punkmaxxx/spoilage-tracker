@@ -47,6 +47,7 @@
       </div>
       <div class="toolbar-actions">
         <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup">Audit catalog</button>
+        <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="editBtn" class="btn" type="button" disabled>Edit product…</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
         <button id="addCatBtn" class="btn" type="button">+ Add category</button>
@@ -186,6 +187,21 @@
       <div id="manageDbError" class="error" role="alert"></div>
       <div class="modal-buttons">
         <button id="manageDbClose" type="button" class="btn primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audit inventory modal -->
+  <div id="inventoryAuditModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="inventoryAuditTitle">
+    <div class="modal-card card audit-inventory-card">
+      <h2 id="inventoryAuditTitle">Audit inventory</h2>
+      <div id="inventoryAuditMeta" class="audit-inventory-meta"></div>
+      <label for="inventoryAuditQty">Units on hand</label>
+      <input id="inventoryAuditQty" type="text" inputmode="numeric" autocomplete="off">
+      <div id="inventoryAuditError" class="error" role="alert"></div>
+      <p class="hint">Press Enter to save · auto-saves in 5 seconds · scanning next UPC saves &amp; advances</p>
+      <div class="modal-buttons">
+        <button id="inventoryAuditSave" type="button" class="btn primary">Save (Enter)</button>
       </div>
     </div>
   </div>

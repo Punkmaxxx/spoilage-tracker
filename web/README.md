@@ -6,7 +6,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
 | `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog toggle, online lookup, inline category picker in the main table |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog & Audit inventory modes, online lookup, inline category picker in the main table |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -93,7 +93,9 @@ write; if missing (or previously deleted) it takes the normal new-UPC path
 (placeholder qty 1 + queue lookup) and returns `audit:{ignored:false,
 added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
-existing ones, or queues the new scan with `audit:true`). **External scheduler (implemented):** the Worker exposes protected
+existing ones, or queues the new scan with `audit:true`).
+
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v5`. **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.

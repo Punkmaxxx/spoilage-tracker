@@ -47,12 +47,15 @@
     serverQueue: { total: 0, pending: [], counts: {} },
     queuedCurrent: false,
     auditMode: false,
+    inventoryAuditMode: false,
     offlineMode: false,
   };
   const el = {};
   let noticeTimer = null;
   let queuePollTimer = null;
   let queuePollBusy = false;
+  let inventoryAudit = null;
+  let auditKeyRun = { lastT: 0, digits: [], startValue: "", scanner: false, scannerDigits: [] };
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -503,7 +506,12 @@
   }
 
   function closeModal() {
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal]) {
+    if (inventoryAudit) {
+      clearTimeout(inventoryAudit.timer);
+      inventoryAudit = null;
+    }
+    resetAuditKeyRun();
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal]) {
       if (m) m.classList.add("hidden");
     }
     state.modal = null;
@@ -857,19 +865,144 @@
     }
   }
 
-  function setAuditMode(flag, announce = true) {
-    state.auditMode = Boolean(flag);
+  function updateAuditButtons() {
     if (el.auditBtn) {
       el.auditBtn.classList.toggle("audit-active", state.auditMode);
       el.auditBtn.setAttribute("aria-pressed", String(state.auditMode));
       el.auditBtn.textContent = state.auditMode ? "Audit catalog: ON" : "Audit catalog";
     }
+    if (el.inventoryAuditBtn) {
+      el.inventoryAuditBtn.classList.toggle("audit-inventory-active", state.inventoryAuditMode);
+      el.inventoryAuditBtn.setAttribute("aria-pressed", String(state.inventoryAuditMode));
+      el.inventoryAuditBtn.textContent = state.inventoryAuditMode ? "Audit inventory: ON" : "Audit inventory";
+    }
+  }
+
+  function setAuditMode(flag, announce = true) {
+    state.auditMode = Boolean(flag);
+    if (state.auditMode) state.inventoryAuditMode = false;
+    updateAuditButtons();
     if (announce && state.authed) {
       notice(state.auditMode
         ? "Audit catalog mode ON — UPCs already in the current database are ignored (qty unchanged); new UPCs are added once and queued for lookup."
         : "Audit catalog mode OFF — normal scanning (existing quantities increment).");
     }
     if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+  }
+
+  function setInventoryAuditMode(flag, announce = true) {
+    state.inventoryAuditMode = Boolean(flag);
+    if (state.inventoryAuditMode) state.auditMode = false;
+    updateAuditButtons();
+    if (announce && state.authed) {
+      notice(state.inventoryAuditMode
+        ? "Audit inventory mode ON — scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scan the next UPC to save and advance."
+        : "Audit inventory mode OFF — normal scanning.");
+    }
+    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+  }
+
+  function resetAuditKeyRun() {
+    auditKeyRun = { lastT: 0, digits: [], startValue: "", scanner: false, scannerDigits: [] };
+  }
+
+  function closeInventoryAuditPopup(focus = true) {
+    if (inventoryAudit) {
+      clearTimeout(inventoryAudit.timer);
+      inventoryAudit = null;
+    }
+    resetAuditKeyRun();
+    if (el.inventoryAuditModal) el.inventoryAuditModal.classList.add("hidden");
+    if (state.modal === "inventoryAudit") {
+      state.modal = null;
+      state.editing = null;
+      document.body.classList.remove("modal-open");
+    }
+    if (focus && state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+  }
+
+  function openInventoryAuditPopup(product) {
+    if (inventoryAudit) closeInventoryAuditPopup(false);
+    const parts = [product.upc];
+    for (const key of ["brand", "size", "category"]) {
+      if (product[key]) parts.push(product[key]);
+    }
+    el.inventoryAuditMeta.textContent = `${product.title || "(unknown product)"} · ${parts.join(" · ")}`;
+    el.inventoryAuditError.textContent = "";
+    el.inventoryAuditQty.value = String(product.quantity_on_hand ?? 0);
+    inventoryAudit = { upc: product.upc, dbSlug: state.dbSlug, timer: null };
+    resetAuditKeyRun();
+    state.modal = "inventoryAudit";
+    showModal(el.inventoryAuditModal);
+    el.inventoryAuditQty.focus();
+    el.inventoryAuditQty.select();
+    inventoryAudit.timer = setTimeout(() => { commitInventoryAudit("timeout"); }, 5000);
+  }
+
+  async function saveInventoryAuditStock(item, value, reason) {
+    const target = state.dbSlug === item.dbSlug
+      ? state.products.find((p) => p.upc === item.upc) : null;
+    const prevQty = target ? target.quantity_on_hand : null;
+    const label = (target && target.title) || item.upc;
+    if (target) {
+      target.quantity_on_hand = value;
+      recomputeStats();
+      render();
+      cacheState(state.dbSlug);
+    }
+    const path = `/api/inventory/products/${encodeURIComponent(item.upc)}?db=${encodeURIComponent(item.dbSlug)}`;
+    try {
+      const data = await api(path, {
+        method: "PATCH",
+        body: { quantity_on_hand: value, op_id: opId() },
+      });
+      if (state.dbSlug === item.dbSlug) {
+        const idx = state.products.findIndex((p) => p.upc === item.upc);
+        if (idx >= 0) state.products[idx] = data.product;
+        recomputeStats();
+        render();
+        cacheState(state.dbSlug);
+      }
+      const suffix = reason === "timeout" ? " (auto-saved after 5s)"
+        : (reason === "scan" ? " (saved before next scan)" : "");
+      notice(`Audit inventory: ${label} — stock saved as ${value} units${suffix}.`);
+    } catch (err) {
+      if (err && err.offline) {
+        queueOp("PATCH", path, { quantity_on_hand: value });
+        notice(`Offline — audit inventory: ${label} stock ${value} saved locally; will sync.`, true);
+      } else {
+        if (target && state.dbSlug === item.dbSlug) {
+          const cur = state.products.find((p) => p.upc === item.upc);
+          if (cur && prevQty !== null) cur.quantity_on_hand = prevQty;
+          recomputeStats();
+          render();
+          cacheState(state.dbSlug);
+        }
+        notice(`Audit inventory save failed for ${item.upc}: ${err.message}`, true);
+      }
+    }
+  }
+
+  function commitInventoryAudit(reason, nextCode = null) {
+    if (!inventoryAudit) return false;
+    const item = inventoryAudit;
+    const raw = el.inventoryAuditQty.value.trim();
+    const value = Number(raw);
+    const valid = /^\d+$/.test(raw) && Number.isSafeInteger(value) && value <= 100000000;
+    if (!valid) {
+      if (reason === "enter" || reason === "save" || reason === "button") {
+        el.inventoryAuditError.textContent = "Enter units on hand (0 or more).";
+        return false;
+      }
+      notice(`Audit inventory: ${item.upc} — no valid units entered; stock unchanged.`, true);
+      closeInventoryAuditPopup(!nextCode);
+      if (nextCode) enqueueScan(nextCode);
+      return false;
+    }
+    closeInventoryAuditPopup(!nextCode);
+    saveInventoryAuditStock(item, value, reason);
+    if (nextCode) enqueueScan(nextCode);
+    return true;
   }
 
   function enqueueScan(raw) {
@@ -884,6 +1017,16 @@
     state.lastScan = { code: upc, t: now };
     if (!state.dbSlug) {
       notice("Create or select a database first.", true);
+      return;
+    }
+    if (state.inventoryAuditMode) {
+      const dbLabel = ((state.databases.find((d) => d.slug === state.dbSlug) || {}).label) || state.dbSlug;
+      const product = state.products.find((p) => p.upc === upc);
+      if (!product) {
+        notice(`Audit inventory: ${upc} not in ${dbLabel} — add it with Audit catalog mode first.`, true);
+        return;
+      }
+      openInventoryAuditPopup(product);
       return;
     }
     state.scanQueue.push({ upc, db: state.dbSlug, audit: state.auditMode });
@@ -1062,6 +1205,7 @@
   function showLoginView() {
     state.authed = false;
     setAuditMode(false, false);
+    setInventoryAuditMode(false, false);
     clearTimeout(queuePollTimer);
     state.serverQueue = { total: 0, pending: [], counts: {} };
     state.queuedCurrent = false;
@@ -1142,6 +1286,58 @@
     el.manageDbBtn.addEventListener("click", openManageModal);
 
     el.auditBtn.addEventListener("click", () => setAuditMode(!state.auditMode));
+    el.inventoryAuditBtn.addEventListener("click", () => setInventoryAuditMode(!state.inventoryAuditMode));
+    el.inventoryAuditSave.addEventListener("click", () => commitInventoryAudit("button"));
+    el.inventoryAuditQty.addEventListener("keydown", (ev) => {
+      if (!inventoryAudit) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (auditKeyRun.scanner) {
+          const next = auditKeyRun.scannerDigits.join("");
+          resetAuditKeyRun();
+          commitInventoryAudit("scan", next);
+        } else {
+          commitInventoryAudit("enter");
+        }
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        commitInventoryAudit("escape");
+        return;
+      }
+      if (!/^[0-9]$/.test(ev.key)) {
+        resetAuditKeyRun();
+        return;
+      }
+      const now = performance.now();
+      if (auditKeyRun.scanner) {
+        ev.preventDefault();
+        auditKeyRun.scannerDigits.push(ev.key);
+        return;
+      }
+      if (auditKeyRun.lastT && now - auditKeyRun.lastT <= 80) {
+        auditKeyRun.digits.push(ev.key);
+        if (auditKeyRun.digits.length >= 8) {
+          ev.preventDefault();
+          el.inventoryAuditQty.value = auditKeyRun.startValue;
+          auditKeyRun.scanner = true;
+          auditKeyRun.scannerDigits = [...auditKeyRun.digits];
+          auditKeyRun.lastT = now;
+          return;
+        }
+        auditKeyRun.lastT = now;
+      } else {
+        auditKeyRun.startValue = el.inventoryAuditQty.value;
+        auditKeyRun.digits = [ev.key];
+        auditKeyRun.lastT = now;
+      }
+    });
+    el.inventoryAuditModal.addEventListener("click", (ev) => {
+      if (ev.target === el.inventoryAuditModal) commitInventoryAudit("escape");
+    });
     el.searchInput.addEventListener("input", () => { state.query = el.searchInput.value; render(); });
     el.scanBtn.addEventListener("click", onScanSubmit);
     el.scanInput.addEventListener("keydown", (ev) => {
@@ -1222,7 +1418,10 @@
     let keyTimes = [];
     document.addEventListener("keydown", (ev) => {
       if (state.modal) {
-        if (ev.key === "Escape") closeModal();
+        if (ev.key === "Escape") {
+          if (state.modal === "inventoryAudit") commitInventoryAudit("escape");
+          else closeModal();
+        }
         return;
       }
       const tgt = ev.target;
@@ -1268,7 +1467,7 @@
     const ids = [
       "loginView", "loginForm", "loginPassword", "loginError",
       "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn",
-      "auditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
       "headRow", "entriesBody", "emptyState",
       "productModal", "productModalTitle", "productModalUpc", "productModalMeta",
@@ -1280,6 +1479,8 @@
       "newDbModal", "newDbForm", "newDbLabel", "newDbError", "newDbCancel",
       "manageDbModal", "manageDbList", "manageDbError", "manageDbClose",
       "catModal", "catForm", "catName", "catError", "catCancel",
+      "inventoryAuditModal", "inventoryAuditMeta", "inventoryAuditQty",
+      "inventoryAuditError", "inventoryAuditSave",
       "offlineBanner",
     ];
     for (const id of ids) el[id] = $(id);
@@ -1294,6 +1495,7 @@
     buildHeader();
     bindEvents();
     setAuditMode(false, false);
+    setInventoryAuditMode(false, false);
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }

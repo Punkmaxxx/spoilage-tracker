@@ -63,13 +63,25 @@
     <db> — ignored (qty unchanged)` for ignored scans, updates/enqueues new
     ones normally, persists audit mode across DB switch/new DB, and handles
     offline audit via local cache check + outbox with `audit:true`.
+  - **Audit inventory mode toggle** (toolbar green `Audit inventory` button,
+    mutually exclusive with Audit catalog): scanning an existing product opens
+    `#inventoryAuditModal` asking only Units on hand (prefilled, selected).
+    Enter/Save commits absolute `quantity_on_hand` through
+    `PATCH /api/inventory/products/:upc?db=` with `op_id` (optimistic local
+    update + offline outbox fallback); a 5-second timer auto-saves and closes;
+    input keydown detects a rapid scanner burst (>=8 digits, 80ms gaps),
+    restores the user's figure, saves current value, and opens the next item's
+    popup (`commitInventoryAudit("scan", nextCode)` then `enqueueScan`);
+    unknown UPCs show add-via-Audit-catalog notice; mode persists across DB
+    switches; popup clears on `closeModal`/logout. Verified local browser +
+    live production temp-DB round trip; cache bumped to shell v5.
   - **Inline category dropdown in every table row** (change/clear saves
     immediately via `PATCH /api/inventory/products/:upc?db=`; stops row-click
     propagation so render doesn't destroy it; offline queued).
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v4`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v5`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
