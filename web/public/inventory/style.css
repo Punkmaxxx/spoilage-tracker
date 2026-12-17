@@ -338,3 +338,24 @@ td.status-cell.missing { color: #8a5a00; }
   top: 0;
   z-index: 40;
 }
+
+/* ---------- inline category select in table ---------- */
+td.cat-cell { padding-top: 4px; padding-bottom: 4px; overflow: visible; }
+select.inline-category {
+  width: 100%;
+  min-width: 130px;
+  max-width: 210px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 13px;
+  background: #fff;
+  color: var(--text);
+  min-height: 30px;
+  cursor: pointer;
+}
+select.inline-category:focus {
+  outline: 2px solid rgba(0, 122, 255, 0.35);
+  border-color: var(--accent);
+}

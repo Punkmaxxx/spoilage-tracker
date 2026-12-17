@@ -74,7 +74,8 @@ One Cloudflare Worker + D1 backend now serves both apps:
   reference lookup -> expiry popup (date + stock), status table, report, export.
 - **`/inventory/`** — Barcode Inventory web UI: labeled databases, scanner ->
   online lookup + category inference -> quantity, product details editor,
-  category presets, database management (new/rename/copy/clear/delete), export.
+  category presets, inline category dropdown in each table row, database
+  management (new/rename/copy/clear/delete), export.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the
   active inventory databases, so inventory additions are immediately available

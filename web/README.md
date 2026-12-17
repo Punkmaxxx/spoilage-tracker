@@ -6,7 +6,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
 | `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases with online lookup |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, online lookup, inline category picker in the main table |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1

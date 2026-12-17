@@ -313,32 +313,116 @@
     el.deleteBtn.disabled = !exists;
   }
 
+  function categoryOptionsFor(product) {
+    const cats = state.categories.slice();
+    if (product.category && !cats.includes(product.category)) cats.push(product.category);
+    return cats;
+  }
+
+  async function applyInlineCategory(product, selectEl) {
+    const newCategory = selectEl.value;
+    const oldCategory = product.category || "";
+    if (newCategory === oldCategory) return;
+    selectEl.disabled = true;
+    const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
+    const body = { category: newCategory, op_id: opId() };
+    try {
+      const data = await api(path, { method: "PATCH", body });
+      replaceProduct(data.product);
+      cacheState(state.dbSlug);
+      notice(`Category for ${product.title || product.upc}: ${data.product.category || "(none)"}`);
+    } catch (err) {
+      if (err && err.offline) {
+        queueOp("PATCH", path, body);
+        const updated = { ...product, category: newCategory, updated_at: new Date().toISOString() };
+        replaceProduct(updated);
+        cacheState(state.dbSlug);
+        notice(`Category saved offline for ${product.title || product.upc}; will sync.`);
+        return;
+      }
+      selectEl.disabled = false;
+      selectEl.value = oldCategory;
+      notice(`Category update failed: ${err.message}`, true);
+    }
+  }
+
   function renderTable(rows) {
     el.entriesBody.textContent = "";
     for (const p of rows) {
       const found = p.lookup_status === "found";
       const tr = document.createElement("tr");
       tr.dataset.upc = p.upc;
-      tr.className = (found ? "level-ok" : "level-notfound") +
-        (p.upc === state.selectedUpc ? " selected" : "");
-      const cells = [
-        { text: found ? "Found" : "Not found", className: "status-cell " + (found ? "found" : "missing") },
-        { text: p.upc },
-        { text: p.title || "(no title)", className: p.title ? "" : "empty-title" },
-        { text: p.brand || "" },
-        { text: p.category || "" },
-        { text: p.size || "" },
-        { text: String(p.quantity_on_hand ?? 0), className: "stock" },
-        { text: formatLogged(p.last_scanned_at) },
-      ];
-      for (const c of cells) {
-        const td = document.createElement("td");
-        if (c.className) td.className = c.className;
-        td.textContent = c.text;
-        tr.appendChild(td);
+      const selected = p.upc === state.selectedUpc;
+      tr.className = (found ? "level-ok" : "level-notfound") + (selected ? " selected" : "");
+      tr.addEventListener("click", () => {
+        if (state.selectedUpc !== p.upc) {
+          state.selectedUpc = p.upc;
+          render();
+        }
+      });
+      tr.addEventListener("dblclick", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("select")) return;
+        editProduct(p.upc);
+      });
+
+      const statusTd = document.createElement("td");
+      statusTd.className = "status-cell " + (found ? "found" : "missing");
+      statusTd.textContent = found ? "Found" : "Not found";
+      tr.appendChild(statusTd);
+
+      const upcTd = document.createElement("td");
+      upcTd.textContent = p.upc;
+      tr.appendChild(upcTd);
+
+      const titleTd = document.createElement("td");
+      if (!p.title) titleTd.className = "empty-title";
+      titleTd.textContent = p.title || "(no title)";
+      tr.appendChild(titleTd);
+
+      const brandTd = document.createElement("td");
+      brandTd.textContent = p.brand || "";
+      tr.appendChild(brandTd);
+
+      const catTd = document.createElement("td");
+      catTd.className = "cat-cell";
+      const sel = document.createElement("select");
+      sel.className = "inline-category";
+      sel.title = p.category || "";
+      sel.setAttribute("aria-label", `Category for ${p.title || p.upc}`);
+      const blankOpt = document.createElement("option");
+      blankOpt.value = "";
+      blankOpt.textContent = "—";
+      sel.appendChild(blankOpt);
+      for (const c of categoryOptionsFor(p)) {
+        const opt = document.createElement("option");
+        opt.value = c;
+        opt.textContent = c;
+        sel.appendChild(opt);
       }
-      tr.addEventListener("click", () => { state.selectedUpc = p.upc; render(); });
-      tr.addEventListener("dblclick", () => editProduct(p.upc));
+      sel.value = p.category || "";
+      sel.addEventListener("click", (ev) => ev.stopPropagation());
+      sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      sel.addEventListener("dblclick", (ev) => ev.stopPropagation());
+      sel.addEventListener("change", (ev) => {
+        ev.stopPropagation();
+        applyInlineCategory(p, sel);
+      });
+      catTd.appendChild(sel);
+      tr.appendChild(catTd);
+
+      const sizeTd = document.createElement("td");
+      sizeTd.textContent = p.size || "";
+      tr.appendChild(sizeTd);
+
+      const qtyTd = document.createElement("td");
+      qtyTd.className = "stock";
+      qtyTd.textContent = String(p.quantity_on_hand ?? 0);
+      tr.appendChild(qtyTd);
+
+      const lastTd = document.createElement("td");
+      lastTd.textContent = formatLogged(p.last_scanned_at);
+      tr.appendChild(lastTd);
+
       el.entriesBody.appendChild(tr);
     }
     el.emptyState.classList.toggle("hidden", rows.length > 0);
