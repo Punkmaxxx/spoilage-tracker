@@ -1,0 +1,229 @@
+// Shared utilities: JSON responses, dates, revisions, auth sessions.
+
+export const JSON_CT = "application/json; charset=utf-8";
+export const SESSION_COOKIE = "spoilage_session";
+export const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30;
+export const MAX_QTY = 10_000_000;
+
+export function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": JSON_CT, "cache-control": "no-store", ...headers },
+  });
+}
+
+export function apiError(code, message, status = 400, extra = {}) {
+  return json({ error: code, message, ...extra }, status);
+}
+
+export async function readJson(request) {
+  try {
+    return await request.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function slugify(label) {
+  const s = String(label || "").trim().toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return s || "database";
+}
+
+// ---------------------------------------------------------------------------
+// Dates / quantities
+// ---------------------------------------------------------------------------
+
+export function todayInTZ(tz) {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz || "America/New_York",
+      year: "numeric", month: "2-digit", day: "2-digit",
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(new Date()).map((p) => [p.type, p.value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  } catch (_) {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+export function makeIsoDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function isValidIsoDate(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
+  return !!m && makeIsoDate(Number(m[1]), Number(m[2]), Number(m[3])) === s;
+}
+
+export function isoToUtcMs(iso) {
+  const p = iso.split("-").map(Number);
+  return Date.UTC(p[0], p[1] - 1, p[2]);
+}
+
+export function daysFromTo(fromIso, toIso) {
+  return Math.round((isoToUtcMs(toIso) - isoToUtcMs(fromIso)) / 86400000);
+}
+
+export function addDaysIso(iso, n) {
+  const p = iso.split("-").map(Number);
+  const d = new Date(Date.UTC(p[0], p[1] - 1, p[2] + Number(n)));
+  return d.toISOString().slice(0, 10);
+}
+
+export function normalizeDateInput(value, todayIso) {
+  const s = String(value ?? "").trim();
+  if (!s) throw new Error("Enter the expiration date (YYYY-MM-DD).");
+  if (isValidIsoDate(s)) return s;
+  let m = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})$/.exec(s);
+  if (m) {
+    let year = Number(m[3]);
+    if (year < 100) year += 2000;
+    const iso = makeIsoDate(year, Number(m[1]), Number(m[2]));
+    if (iso) return iso;
+  }
+  m = /^(\d{1,2})[\/-](\d{1,2})$/.exec(s);
+  if (m) {
+    const today = todayIso || todayInTZ("America/New_York");
+    const year = Number(today.slice(0, 4));
+    let iso = makeIsoDate(year, Number(m[1]), Number(m[2]));
+    if (iso && daysFromTo(iso, today) > 183) {
+      iso = makeIsoDate(year + 1, Number(m[1]), Number(m[2]));
+    }
+    if (iso) return iso;
+  }
+  throw new Error("Use YYYY-MM-DD (or MM/DD/YYYY) for the expiration date.");
+}
+
+export function parseQuantity(value) {
+  const s = String(value ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error("Stock / inventory must be a whole number (0 or more).");
+  }
+  const q = Number(s);
+  if (!Number.isSafeInteger(q) || q > MAX_QTY) throw new Error("Stock / inventory is too large.");
+  return q;
+}
+
+// ---------------------------------------------------------------------------
+// Sync revision clock + idempotent operation cache
+// ---------------------------------------------------------------------------
+
+export async function nextRev(env) {
+  const row = await env.DB.prepare(
+    "UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'sync_rev' RETURNING value"
+  ).first();
+  if (row) return Number(row.value || 0);
+  await env.DB.prepare(
+    "INSERT INTO meta (key, value) VALUES ('sync_rev', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+  ).run();
+  const row2 = await env.DB.prepare("SELECT value FROM meta WHERE key = 'sync_rev'").first();
+  return Number(row2?.value || 1);
+}
+
+export async function getSyncRev(env) {
+  const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'sync_rev'").first();
+  return Number(row?.value || 0);
+}
+
+export function opIdFrom(request, body) {
+  const fromBody = body && typeof body === "object" ? body.op_id : "";
+  const raw = fromBody || request.headers.get("X-Op-Id") || "";
+  return String(raw || "").trim().slice(0, 200);
+}
+
+export async function findCachedOp(env, opId) {
+  if (!opId) return null;
+  const row = await env.DB.prepare("SELECT result_json FROM sync_ops WHERE op_id = ?")
+    .bind(opId).first();
+  if (!row) return null;
+  try { return JSON.parse(row.result_json); } catch (_) { return null; }
+}
+
+export async function rememberOp(env, opId, body) {
+  if (!opId) return;
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO sync_ops (op_id, result_json, created_at) VALUES (?, ?, ?)"
+  ).bind(opId, JSON.stringify(body), nowIso()).run();
+}
+
+// ---------------------------------------------------------------------------
+// Auth: password login -> signed HttpOnly cookie; machine Bearer token
+// ---------------------------------------------------------------------------
+
+export function timingSafeEqual(a, b) {
+  const A = new TextEncoder().encode(String(a ?? ""));
+  const B = new TextEncoder().encode(String(b ?? ""));
+  if (A.length !== B.length) return false;
+  let diff = 0;
+  for (let i = 0; i < A.length; i++) diff |= A[i] ^ B[i];
+  return diff === 0;
+}
+
+export async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function issueSession(env) {
+  if (!env.SESSION_SECRET) throw new Error("SESSION_SECRET secret is not set.");
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+  const payload = `v1.${exp}`;
+  const sig = await hmacHex(env.SESSION_SECRET, payload);
+  return `${payload}.${sig}`;
+}
+
+export async function verifySessionToken(env, token) {
+  if (!token || !env.SESSION_SECRET) return false;
+  const parts = String(token).split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const exp = Number(parts[1]);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+  const expected = await hmacHex(env.SESSION_SECRET, `v1.${parts[1]}`);
+  return timingSafeEqual(parts[2], expected);
+}
+
+export function getCookie(request, name) {
+  const raw = request.headers.get("Cookie") || "";
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()); }
+      catch (_) { return part.slice(idx + 1).trim(); }
+    }
+  }
+  return "";
+}
+
+export function sessionCookieHeader(request, token, maxAge) {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=${maxAge}`;
+}
+
+export function bearerToken(request) {
+  const h = request.headers.get("Authorization") || "";
+  const m = /^Bearer\s+(.+)$/i.exec(h.trim());
+  return m ? m[1].trim() : "";
+}
+
+export async function hasSession(request, env) {
+  return verifySessionToken(env, getCookie(request, SESSION_COOKIE));
+}
+
+export async function isAuthorized(request, env) {
+  if (await hasSession(request, env)) return true;
+  if (env.SYNC_TOKEN && timingSafeEqual(bearerToken(request), env.SYNC_TOKEN)) return true;
+  return false;
+}

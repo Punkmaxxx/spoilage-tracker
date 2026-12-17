@@ -64,32 +64,32 @@ Python GUI DB
 - **Offline unit tests** for reference loading, date/quantity validation,
   entry CRUD, status calculation, report window and export fields.
 
-## Web interface (Cloudflare Workers + D1) — live
+## Web interface + cloud apps (Cloudflare Workers + D1) — live
 
-**Live URL:** https://spoiled-rotten.date (also https://www.spoiled-rotten.date)
+**Live:** https://spoiled-rotten.date (also https://www.spoiled-rotten.date)
 
-The `web/` folder is a serverless web version of Spoilage Tracker running on
-Cloudflare Workers with a D1 (SQLite) database:
+One Cloudflare Worker + D1 backend now serves both apps:
 
-- Password login (the `APP_PASSWORD` Worker secret; session cookie) and logout.
-- **Scanner support in the browser:** HID bursts are detected by keystroke
-  timing while the page is focused; manual UPC entry works too.
-- Scan/enter a UPC → matched against the **533-product reference catalogue**
-  in D1 → automatic **Log expiration** modal with only **Expiration date** and
-  **Stock / inventory** → saved to D1.
-- Status table with the same columns/colored statuses as the desktop app,
-  sortable headings, live search, reference-database filter, edit, delete,
-  **Expiring report…** (today + next 2 days, copyable), CSV/JSON export, and
-  30-second auto-refresh.
-- Responsive layout for tablet/phone browsers (a Bluetooth HID scanner works
-  as an external keyboard on Android tablets/iPad).
-- API in `web/src/index.js`; UI in `web/public/`; schema in
-  `web/migrations/0001_init.sql`; config/routes in `web/wrangler.toml`.
-  See `web/README.md` for endpoints and deploy/update steps.
-- Desktop sync note: the web app currently reads a seeded reference
-  catalogue and its own D1 entries; desktop↔D1 two-way entry sync is the next
-  integration step. The daily email workflow continues to use the GitHub data
-  repo snapshot.
+- **`/spoilage/`** — Spoilage Tracker web UI: scanner-burst capture, scan ->
+  reference lookup -> expiry popup (date + stock), status table, report, export.
+- **`/inventory/`** — Barcode Inventory web UI: labeled databases, scanner ->
+  online lookup + category inference -> quantity, product details editor,
+  category presets, database management (new/rename/copy/clear/delete), export.
+- **`/`** — landing page linking both apps. Both share the same login session,
+  database, and reference catalogue (the `reference_products` view reads the
+  active inventory databases, so inventory additions are immediately available
+  to Spoilage Tracker).
+
+See `web/README.md` for the D1 schema, API endpoints, deploy/seed commands and
+the sync design.
+
+**Offline + local device backups:** both web apps are offline-capable (service
+worker shell cache plus `localStorage` state/catalogue snapshots). Offline
+writes queue in an outbox with idempotent `op_id`s and sync automatically when
+the connection returns. The desktop Python apps remain local-first SQLite
+copies; wiring them to the cloud change feed (`/api/sync/changes`) is the next
+sync adapter step. The daily email workflow still uses the GitHub data repo
+snapshot.
 
 ## Requirements
 
@@ -500,7 +500,7 @@ name in barcode-inventory shows up here automatically.
 | `spoilage-sync.example.json` | Template for git-ignored `spoilage-sync.json` |
 | `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
-| `web/` | Cloudflare Workers + D1 web app (API, static UI, migration, Wrangler config) — live at https://spoiled-rotten.date; see `web/README.md` |
+| `web/` | Unified Cloudflare Worker + D1 cloud apps (spoilage + inventory), offline PWA assets, sync API — live at https://spoiled-rotten.date; see `web/README.md` |
 
 ## Tests
 

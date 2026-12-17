@@ -1,0 +1,230 @@
+// Inventory product handlers: scan, edit, delete, re-lookup.
+
+import {
+  json, apiError, readJson, nowIso, nextRev, opIdFrom, findCachedOp, rememberOp,
+} from "./util.js";
+import { lookupProduct } from "./lookup.js";
+import { mapProduct, loadCategories } from "./inventory.js";
+
+const TEXT_FIELDS = [
+  "title", "brand", "manufacturer", "description", "category", "gpc_category",
+  "size", "model", "color", "image_url", "currency", "serving_size",
+  "allergens", "ingredients", "nutriments",
+];
+const EDITABLE_FIELDS = [
+  ...TEXT_FIELDS, "lowest_price", "highest_price", "quantity_on_hand",
+];
+
+function infoUpdateSets(info, source, now, rev) {
+  const sets = [];
+  const params = [];
+  for (const f of TEXT_FIELDS) {
+    const v = info ? info[f] : "";
+    if (v) { sets.push(`${f} = ?`); params.push(String(v)); }
+  }
+  for (const f of ["lowest_price", "highest_price"]) {
+    const v = info ? info[f] : null;
+    if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
+      sets.push(`${f} = ?`); params.push(Number(v));
+    }
+  }
+  sets.push("lookup_status = ?"); params.push("found");
+  sets.push("lookup_sources = ?"); params.push(source || "");
+  sets.push("updated_at = ?"); params.push(now);
+  sets.push("rev = ?"); params.push(rev);
+  return { sets, params };
+}
+
+async function getDatabase(env, slug) {
+  return env.DB.prepare(
+    "SELECT * FROM inventory_databases WHERE slug = ? AND deleted = 0"
+  ).bind(String(slug || "")).first();
+}
+
+async function getProductRow(env, dbSlug, upc) {
+  return env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
+  ).bind(dbSlug, upc).first();
+}
+
+export async function handleScan(request, env) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+
+  const dbSlug = String(body.db || "").trim();
+  const upc = String(body.upc || "").trim();
+  const db = await getDatabase(env, dbSlug);
+  if (!db) return apiError("not_found", "Database not found.", 404);
+  if (!/^\d{4,24}$/.test(upc)) {
+    return apiError("bad_upc", "UPC/EAN must be 4-24 digits.", 400);
+  }
+  let delta = 1;
+  if (body.quantity_delta !== undefined) {
+    delta = Number(body.quantity_delta);
+    if (!Number.isInteger(delta) || delta < 1 || delta > 100000) {
+      return apiError("bad_input", "Invalid quantity delta.", 400);
+    }
+  }
+  const existing = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const now = nowIso();
+  const rev = await nextRev(env);
+  if (existing) {
+    await env.DB.prepare(
+      `UPDATE inventory_products
+       SET quantity_on_hand = CASE WHEN deleted = 1 THEN ? ELSE quantity_on_hand + ? END,
+           last_scanned_at = ?, updated_at = ?, rev = ?, deleted = 0
+       WHERE db_slug = ? AND upc = ?`
+    ).bind(delta, delta, now, now, rev, dbSlug, upc).run();
+  } else {
+    const cols = ["db_slug", "upc", ...TEXT_FIELDS, "lookup_status", "lookup_sources",
+      "quantity_on_hand", "last_scanned_at", "created_at", "updated_at", "rev", "deleted"];
+    const placeholders = cols.map(() => "?").join(", ");
+    const values = [
+      dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""), "not_found", "",
+      delta, now, now, now, rev, 0,
+    ];
+    await env.DB.prepare(
+      `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})`
+    ).bind(...values).run();
+  }
+
+  const needLookup = !existing || existing.lookup_status !== "found" || Number(existing.deleted || 0) === 1;
+  const lookup = { attempted: false, found: false, source: "", had_error: false };
+  if (needLookup) {
+    const cats = await loadCategories(env);
+    const result = await lookupProduct(upc, cats);
+    lookup.attempted = true;
+    lookup.found = !!result.found;
+    lookup.source = result.source || "";
+    lookup.had_error = !!result.had_error;
+    if (result.found) {
+      const rev2 = await nextRev(env);
+      const u = infoUpdateSets(result.info, result.source, nowIso(), rev2);
+      await env.DB.prepare(
+        `UPDATE inventory_products SET ${u.sets.join(", ")} WHERE db_slug = ? AND upc = ?`
+      ).bind(...u.params, dbSlug, upc).run();
+    }
+  }
+  const finalRow = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const resp = { product: mapProduct(finalRow), lookup };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+export async function handleUpdateProduct(request, env, upc, url) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const dbSlug = url.searchParams.get("db") || body.db || "";
+  const existing = await getProductRow(env, dbSlug, upc);
+  if (!existing) return apiError("not_found", "Product not found.", 404);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+
+  const cats = await loadCategories(env);
+  const updates = {};
+  for (const key of EDITABLE_FIELDS) {
+    if (!(key in body)) continue;
+    if (key === "lowest_price" || key === "highest_price") {
+      const raw = body[key];
+      if (raw === null || raw === undefined || String(raw).trim() === "") {
+        updates[key] = null;
+      } else {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) {
+          return apiError("bad_input", `${key.replace(/_/g, " ")} must be a number.`, 400);
+        }
+        updates[key] = n;
+      }
+    } else if (key === "quantity_on_hand") {
+      const s = String(body[key] ?? "").trim();
+      if (!/^\d+$/.test(s)) {
+        return apiError("bad_input", "Quantity on hand must be a whole number (0 or more).", 400);
+      }
+      const q = Number(s);
+      if (!Number.isSafeInteger(q) || q > 100000000) {
+        return apiError("bad_input", "Quantity on hand is too large.", 400);
+      }
+      updates[key] = q;
+    } else {
+      let s = body[key] === null || body[key] === undefined ? "" : String(body[key]);
+      if (key === "category") {
+        if (s.trim()) {
+          const match = cats.find((c) => c.toLowerCase() === s.trim().toLowerCase());
+          if (!match) return apiError("bad_input", "Choose a category from the preset list.", 400);
+          s = match;
+        } else {
+          s = "";
+        }
+      }
+      updates[key] = s;
+    }
+  }
+  if (!Object.keys(updates).length) return apiError("bad_input", "Nothing to update.", 400);
+  updates.updated_at = nowIso();
+  updates.rev = await nextRev(env);
+  const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
+  await env.DB.prepare(
+    `UPDATE inventory_products SET ${sets} WHERE db_slug = ? AND upc = ? AND deleted = 0`
+  ).bind(...Object.values(updates), dbSlug, upc).run();
+  const finalRow = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const resp = { product: mapProduct(finalRow) };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+export async function handleDeleteProduct(request, env, upc, url) {
+  const body = (await readJson(request)) || {};
+  const dbSlug = url.searchParams.get("db") || body.db || "";
+  const existing = await getProductRow(env, dbSlug, upc);
+  if (!existing) return apiError("not_found", "Product not found.", 404);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const rev = await nextRev(env);
+  await env.DB.prepare(
+    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
+  ).bind(rev, nowIso(), dbSlug, upc).run();
+  const resp = { ok: true, db_slug: dbSlug, upc };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+export async function handleRelookup(request, env) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const dbSlug = String(body.db || "").trim();
+  const upc = String(body.upc || "").trim();
+  const existing = await getProductRow(env, dbSlug, upc);
+  if (!existing) return apiError("not_found", "Product not found.", 404);
+  const cats = await loadCategories(env);
+  const result = await lookupProduct(upc, cats);
+  if (result.found) {
+    const rev = await nextRev(env);
+    const u = infoUpdateSets(result.info, result.source, nowIso(), rev);
+    await env.DB.prepare(
+      `UPDATE inventory_products SET ${u.sets.join(", ")} WHERE db_slug = ? AND upc = ?`
+    ).bind(...u.params, dbSlug, upc).run();
+  }
+  const finalRow = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const resp = {
+    product: mapProduct(finalRow),
+    lookup: { attempted: true, found: !!result.found, source: result.source || "", had_error: !!result.had_error },
+  };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}

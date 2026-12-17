@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f5f7">
+  <title>Barcode Inventory — Spoiled Rotten</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- Login view -->
+  <div id="loginView" class="login-wrap hidden">
+    <form id="loginForm" class="login-card card">
+      <h1>Barcode Inventory</h1>
+      <p class="sub">Scan products into labeled aisle databases</p>
+      <p class="nav-links"><a href="/">Home</a> · <a href="/spoilage/">Spoilage Tracker →</a></p>
+      <label for="loginPassword">Password</label>
+      <input id="loginPassword" type="password" autocomplete="current-password"
+             placeholder="App password" required>
+      <div id="loginError" class="error" role="alert"></div>
+      <button type="submit" class="btn primary wide">Sign in</button>
+    </form>
+  </div>
+
+  <!-- App view -->
+  <div id="appView" class="app hidden">
+    <div id="offlineBanner" class="offline-banner hidden">Offline — using this device's local backup copy. Changes are saved locally and will sync when the connection returns.</div>
+    <header class="header">
+      <div>
+        <div class="app-nav"><a href="/">← Home</a><a href="/spoilage/">Spoilage Tracker →</a></div>
+        <h1>Barcode Inventory</h1>
+        <p class="sub">Scan products into labeled aisle databases</p>
+      </div>
+      <div class="header-right">
+        <div id="stats" class="stats">Loading…</div>
+        <button id="logoutBtn" class="link-btn" type="button">Log out</button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <label for="dbSelect">Database:</label>
+        <select id="dbSelect" aria-label="Inventory database"></select>
+        <button id="newDbBtn" class="btn" type="button">+ New database</button>
+        <button id="manageDbBtn" class="btn" type="button">Manage databases…</button>
+      </div>
+      <div class="toolbar-actions">
+        <button id="editBtn" class="btn" type="button" disabled>Edit product…</button>
+        <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
+        <button id="addCatBtn" class="btn" type="button">+ Add category</button>
+        <button id="refreshBtn" class="btn" type="button">↻ Refresh</button>
+        <div class="export-group">
+          <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
+          <button id="exportJsonBtn" class="btn" type="button">Export JSON</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="rule"></div>
+
+    <div class="scan-row">
+      <label for="scanInput">Scan product UPC/EAN:</label>
+      <input id="scanInput" type="text" inputmode="numeric" autocomplete="off"
+             autocapitalize="off" spellcheck="false" placeholder="Scan barcode or type digits + Enter" autofocus>
+      <button id="scanBtn" class="btn primary" type="button">Enter</button>
+      <span id="queueHint" class="hint">Scanner bursts work while this page is focused</span>
+    </div>
+
+    <div class="search-row">
+      <label for="searchInput">Search:</label>
+      <input id="searchInput" type="search" autocomplete="off"
+             placeholder="UPC, product, brand, category, size">
+    </div>
+    <div id="notice" class="notice" aria-live="polite"></div>
+
+    <div class="table-wrap card">
+      <table id="entriesTable">
+        <thead><tr id="headRow"></tr></thead>
+        <tbody id="entriesBody"></tbody>
+      </table>
+      <div id="emptyState" class="empty hidden">
+        No products in this database yet. Scan a product to add the first one.
+      </div>
+    </div>
+  </div>
+
+  <!-- Product details modal -->
+  <div id="productModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="productModalTitle">
+    <div class="modal-card card inventory-modal">
+      <h2 id="productModalTitle">Product details</h2>
+      <div id="productModalUpc" class="upc mono"></div>
+      <div id="productModalMeta" class="hint"></div>
+      <div class="rule"></div>
+      <form id="productForm" novalidate>
+        <div class="form-grid">
+          <label>Title
+            <input id="pfTitle" type="text" autocomplete="off">
+          </label>
+          <label>Brand
+            <input id="pfBrand" type="text" autocomplete="off">
+          </label>
+          <label>Manufacturer
+            <input id="pfManufacturer" type="text" autocomplete="off">
+          </label>
+          <label>Category
+            <select id="pfCategory"></select>
+          </label>
+          <label>GS1 category (GPC)
+            <input id="pfGpc" type="text" autocomplete="off">
+          </label>
+          <label>Size
+            <input id="pfSize" type="text" autocomplete="off">
+          </label>
+          <label>Model
+            <input id="pfModel" type="text" autocomplete="off">
+          </label>
+          <label>Color
+            <input id="pfColor" type="text" autocomplete="off">
+          </label>
+          <label>Image URL
+            <input id="pfImage" type="url" autocomplete="off">
+          </label>
+          <label>Serving size
+            <input id="pfServing" type="text" autocomplete="off">
+          </label>
+          <label>Currency
+            <input id="pfCurrency" type="text" autocomplete="off" placeholder="USD">
+          </label>
+          <label>Quantity on hand
+            <input id="pfQuantity" type="number" min="0" step="1" inputmode="numeric">
+          </label>
+          <label>Lowest price
+            <input id="pfLowest" type="number" step="0.01" inputmode="decimal">
+          </label>
+          <label>Highest price
+            <input id="pfHighest" type="number" step="0.01" inputmode="decimal">
+          </label>
+          <label class="span-2">Allergens
+            <input id="pfAllergens" type="text" autocomplete="off">
+          </label>
+          <label class="span-2">Description
+            <textarea id="pfDescription" rows="2"></textarea>
+          </label>
+          <label class="span-2">Ingredients
+            <textarea id="pfIngredients" rows="2"></textarea>
+          </label>
+          <label class="span-2">Nutriments (JSON)
+            <textarea id="pfNutriments" rows="2" class="mono"></textarea>
+          </label>
+        </div>
+        <div id="pfError" class="error" role="alert"></div>
+        <div class="modal-buttons">
+          <button id="pfRelookupBtn" class="btn" type="button">Re-lookup</button>
+          <button id="pfCancelBtn" class="btn" type="button">Cancel</button>
+          <button id="pfSaveBtn" class="btn primary" type="submit">Save changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New database modal -->
+  <div id="newDbModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="newDbTitle">
+    <div class="modal-card card">
+      <h2 id="newDbTitle">New database</h2>
+      <form id="newDbForm" novalidate>
+        <label for="newDbLabel">Database label</label>
+        <input id="newDbLabel" type="text" placeholder="e.g. Produce" autocomplete="off" required>
+        <div id="newDbError" class="error" role="alert"></div>
+        <div class="modal-buttons">
+          <button id="newDbCancel" type="button" class="btn">Cancel</button>
+          <button type="submit" class="btn primary">Create database</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Manage databases modal -->
+  <div id="manageDbModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="manageDbTitle">
+    <div class="modal-card card inventory-modal">
+      <h2 id="manageDbTitle">Manage databases</h2>
+      <p class="hint">Rename, copy, clear, or delete labeled databases. Default is protected from rename/delete.</p>
+      <div class="rule"></div>
+      <div id="manageDbList" class="manage-list"></div>
+      <div id="manageDbError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="manageDbClose" type="button" class="btn primary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add category modal -->
+  <div id="catModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="catTitle">
+    <div class="modal-card card">
+      <h2 id="catTitle">Add category</h2>
+      <form id="catForm" novalidate>
+        <label for="catName">Category name</label>
+        <input id="catName" type="text" autocomplete="off" required>
+        <div id="catError" class="error" role="alert"></div>
+        <div class="modal-buttons">
+          <button id="catCancel" type="button" class="btn">Cancel</button>
+          <button type="submit" class="btn primary">Add category</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

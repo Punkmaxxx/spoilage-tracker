@@ -1,0 +1,1136 @@
+(() => {
+  "use strict";
+
+  const COLUMNS = [
+    { key: "status", label: "Status" },
+    { key: "upc", label: "UPC/EAN" },
+    { key: "title", label: "Product" },
+    { key: "brand", label: "Brand" },
+    { key: "category", label: "Category" },
+    { key: "size", label: "Size" },
+    { key: "stock", label: "Qty", numeric: true },
+    { key: "last_scanned", label: "Last scanned" },
+  ];
+  const EXPORT_FIELDS = [
+    "db_slug", "upc", "title", "brand", "manufacturer", "description",
+    "category", "gpc_category", "size", "model", "color", "image_url",
+    "lowest_price", "highest_price", "currency", "serving_size",
+    "allergens", "ingredients", "nutriments", "lookup_status",
+    "lookup_sources", "quantity_on_hand", "last_scanned_at",
+    "created_at", "updated_at",
+  ];
+  const FORM_FIELDS = [
+    ["title", "pfTitle"], ["brand", "pfBrand"], ["manufacturer", "pfManufacturer"],
+    ["gpc_category", "pfGpc"], ["size", "pfSize"], ["model", "pfModel"],
+    ["color", "pfColor"], ["image_url", "pfImage"], ["serving_size", "pfServing"],
+    ["currency", "pfCurrency"], ["allergens", "pfAllergens"],
+    ["description", "pfDescription"], ["ingredients", "pfIngredients"],
+    ["nutriments", "pfNutriments"],
+  ];
+
+  const state = {
+    authed: false,
+    databases: [],
+    categories: [],
+    dbSlug: "",
+    products: [],
+    stats: { products: 0, identified: 0, units: 0 },
+    query: "",
+    sortCol: "last_scanned",
+    sortDesc: true,
+    selectedUpc: null,
+    modal: null,
+    editing: null,
+    scanQueue: [],
+    scanning: false,
+    lastScan: { code: "", t: 0 },
+    offlineMode: false,
+  };
+  const el = {};
+  let noticeTimer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function opId() {
+    return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  async function api(path, options = {}) {
+    const opts = { credentials: "same-origin", ...options };
+    opts.headers = { "content-type": "application/json", ...(options.headers || {}) };
+    if (opts.body && typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (_) {
+      const netErr = new Error("Offline — using local backup copy.");
+      netErr.offline = true;
+      throw netErr;
+    }
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-json */ }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error)) || `Request failed (${res.status})`;
+      const err = new Error(msg);
+      err.status = res.status;
+      if (res.status === 401 && path !== "/api/login") showLoginView();
+      throw err;
+    }
+    return data;
+  }
+
+  function notice(message, isError = false) {
+    el.notice.textContent = message || "";
+    el.notice.className = "notice" + (isError ? " error" : "");
+    clearTimeout(noticeTimer);
+    if (message) noticeTimer = setTimeout(() => {
+      el.notice.textContent = "";
+      el.notice.className = "notice";
+    }, 9000);
+  }
+
+  const CACHE_KEY = "inventory_local_cache_v1";
+  const OUTBOX_KEY = "inventory_outbox_v1";
+
+  function readLocal(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function writeLocal(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function outbox() {
+    return readLocal(OUTBOX_KEY, []);
+  }
+
+  function saveOutbox(q) {
+    writeLocal(OUTBOX_KEY, q);
+  }
+
+  function queueOp(method, path, body) {
+    const oid = (body && body.op_id) || opId();
+    const op = { op_id: oid, method, path, body: { ...(body || {}), op_id: oid } };
+    const q = outbox();
+    q.push(op);
+    saveOutbox(q);
+    return op;
+  }
+
+  function setOffline(flag) {
+    state.offlineMode = Boolean(flag);
+    if (el.offlineBanner) {
+      el.offlineBanner.classList.toggle("hidden", !(flag || !navigator.onLine));
+    }
+  }
+
+  function cacheState(slug) {
+    const map = readLocal(CACHE_KEY, {});
+    const key = slug || state.dbSlug;
+    if (!key) return;
+    const data = {
+      databases: state.databases,
+      categories: state.categories,
+      db_slug: state.dbSlug,
+      products: state.products,
+      stats: state.stats,
+      ts: Date.now(),
+    };
+    map[key] = data;
+    if (!writeLocal(CACHE_KEY, map)) {
+      const trimmed = {
+        ...data,
+        products: state.products.map((p) => {
+          const q = { ...p };
+          q.description = "";
+          q.ingredients = "";
+          q.nutriments = "";
+          return q;
+        }),
+      };
+      map[key] = trimmed;
+      writeLocal(CACHE_KEY, map);
+    }
+  }
+
+  async function flushOutbox() {
+    let q = outbox();
+    if (!q.length || flushOutbox.busy) return;
+    flushOutbox.busy = true;
+    let synced = 0;
+    try {
+      while (q.length) {
+        const op = q[0];
+        try {
+          await api(op.path, { method: op.method, body: op.body });
+          q.shift();
+          saveOutbox(q);
+          synced += 1;
+        } catch (err) {
+          if (err.offline || err.status === 401 || !err.status) break;
+          if (err.status >= 400 && err.status < 500) {
+            q.shift();
+            saveOutbox(q);
+            continue;
+          }
+          break;
+        }
+      }
+      if (synced) {
+        notice(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`);
+        await loadState(state.dbSlug);
+      }
+      if (!q.length) setOffline(false);
+    } finally {
+      flushOutbox.busy = false;
+    }
+  }
+
+  function gtinValid(code) {
+    const s = String(code || "").trim();
+    if (!/^\d{8,14}$/.test(s)) return false;
+    const digits = s.split("").map(Number);
+    const check = digits.pop();
+    let sum = 0;
+    for (let i = digits.length - 1, pos = 0; i >= 0; i--, pos++) {
+      sum += digits[i] * (pos % 2 === 0 ? 3 : 1);
+    }
+    return (10 - (sum % 10)) % 10 === check;
+  }
+
+  function formatLogged(ts) {
+    if (!ts) return "";
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts).slice(0, 16);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function recomputeStats() {
+    state.stats = {
+      products: state.products.length,
+      identified: state.products.filter((p) => p.lookup_status === "found").length,
+      units: state.products.reduce((a, p) => a + Number(p.quantity_on_hand || 0), 0),
+    };
+  }
+
+  const SORT_KEYS = {
+    status: (p) => p.lookup_status || "",
+    upc: (p) => (p.upc || "").toLowerCase(),
+    title: (p) => (p.title || "").toLowerCase(),
+    brand: (p) => (p.brand || "").toLowerCase(),
+    category: (p) => (p.category || "").toLowerCase(),
+    size: (p) => (p.size || "").toLowerCase(),
+    stock: (p) => Number(p.quantity_on_hand || 0),
+    last_scanned: (p) => p.last_scanned_at || "",
+  };
+
+  function filteredProducts() {
+    const q = state.query.trim().toLowerCase();
+    const rows = state.products.filter((p) => {
+      if (!q) return true;
+      return [p.upc, p.title, p.brand, p.category, p.size, p.gpc_category]
+        .some((v) => String(v || "").toLowerCase().includes(q));
+    });
+    const keyFn = SORT_KEYS[state.sortCol] || SORT_KEYS.last_scanned;
+    rows.sort((a, b) => {
+      const ka = keyFn(a);
+      const kb = keyFn(b);
+      let cmp = (typeof ka === "number" && typeof kb === "number")
+        ? ka - kb : String(ka).localeCompare(String(kb));
+      if (cmp !== 0) return state.sortDesc ? -cmp : cmp;
+      return (a.upc || "").localeCompare(b.upc || "");
+    });
+    return rows;
+  }
+
+  // -----------------------------------------------------------------------
+  // Rendering
+  // -----------------------------------------------------------------------
+  function buildHeader() {
+    el.headRow.textContent = "";
+    for (const col of COLUMNS) {
+      const th = document.createElement("th");
+      th.dataset.col = col.key;
+      if (col.numeric) th.classList.add("stock");
+      th.addEventListener("click", () => {
+        if (state.sortCol === col.key) state.sortDesc = !state.sortDesc;
+        else { state.sortCol = col.key; state.sortDesc = false; }
+        render();
+      });
+      el.headRow.appendChild(th);
+    }
+  }
+
+  function updateHeader() {
+    for (const th of el.headRow.children) {
+      const col = COLUMNS.find((c) => c.key === th.dataset.col);
+      th.textContent = col ? col.label : th.dataset.col;
+      if (th.dataset.col === state.sortCol) {
+        th.classList.add("sorted");
+        const arrow = document.createElement("span");
+        arrow.className = "arrow";
+        arrow.textContent = state.sortDesc ? "▼" : "▲";
+        th.appendChild(arrow);
+      } else {
+        th.classList.remove("sorted");
+      }
+    }
+  }
+
+  function updateDbSelect() {
+    el.dbSelect.textContent = "";
+    for (const d of state.databases) {
+      const opt = document.createElement("option");
+      opt.value = d.slug;
+      opt.textContent = `${d.label} (${d.count})`;
+      el.dbSelect.appendChild(opt);
+    }
+    if (state.databases.some((d) => d.slug === state.dbSlug)) {
+      el.dbSelect.value = state.dbSlug;
+    }
+  }
+
+  function updateStats() {
+    const label = (state.databases.find((d) => d.slug === state.dbSlug) || {}).label || "—";
+    el.stats.textContent =
+      `${label} · ${state.stats.products} products · ` +
+      `${state.stats.units} units · ${state.stats.identified} identified`;
+  }
+
+  function updateActionButtons() {
+    const exists = state.products.some((p) => p.upc === state.selectedUpc);
+    el.editBtn.disabled = !exists;
+    el.deleteBtn.disabled = !exists;
+  }
+
+  function renderTable(rows) {
+    el.entriesBody.textContent = "";
+    for (const p of rows) {
+      const found = p.lookup_status === "found";
+      const tr = document.createElement("tr");
+      tr.dataset.upc = p.upc;
+      tr.className = (found ? "level-ok" : "level-notfound") +
+        (p.upc === state.selectedUpc ? " selected" : "");
+      const cells = [
+        { text: found ? "Found" : "Not found", className: "status-cell " + (found ? "found" : "missing") },
+        { text: p.upc },
+        { text: p.title || "(no title)", className: p.title ? "" : "empty-title" },
+        { text: p.brand || "" },
+        { text: p.category || "" },
+        { text: p.size || "" },
+        { text: String(p.quantity_on_hand ?? 0), className: "stock" },
+        { text: formatLogged(p.last_scanned_at) },
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        if (c.className) td.className = c.className;
+        td.textContent = c.text;
+        tr.appendChild(td);
+      }
+      tr.addEventListener("click", () => { state.selectedUpc = p.upc; render(); });
+      tr.addEventListener("dblclick", () => editProduct(p.upc));
+      el.entriesBody.appendChild(tr);
+    }
+    el.emptyState.classList.toggle("hidden", rows.length > 0);
+  }
+
+  function render() {
+    updateHeader();
+    renderTable(filteredProducts());
+    updateStats();
+    updateActionButtons();
+  }
+
+  async function loadState(wantedSlug) {
+    const requested = wantedSlug !== undefined ? wantedSlug
+      : (state.dbSlug || localStorage.getItem("inv_db_slug") || "");
+    const q = requested ? `?db=${encodeURIComponent(requested)}` : "";
+    try {
+      const data = await api("/api/inventory/state" + q);
+      state.databases = data.databases || [];
+      state.categories = data.categories || [];
+      state.dbSlug = data.db_slug || "";
+      state.products = data.products || [];
+      state.stats = data.stats || { products: 0, identified: 0, units: 0 };
+      if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
+      if (!state.products.some((p) => p.upc === state.selectedUpc)) state.selectedUpc = null;
+      updateDbSelect();
+      render();
+      cacheState(state.dbSlug);
+      setOffline(false);
+      return true;
+    } catch (err) {
+      if (err && err.offline) {
+        setOffline(true);
+        const map = readLocal(CACHE_KEY, {});
+        let key = "";
+        if (requested && map[requested]) key = requested;
+        else if (map[state.dbSlug]) key = state.dbSlug;
+        else key = Object.keys(map)[0] || "";
+        const cached = key ? map[key] : null;
+        if (cached) {
+          state.databases = cached.databases || state.databases;
+          state.categories = cached.categories || state.categories;
+          state.dbSlug = cached.db_slug || key;
+          state.products = cached.products || [];
+          state.stats = cached.stats || { products: 0, identified: 0, units: 0 };
+          if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
+          if (!state.products.some((p) => p.upc === state.selectedUpc)) state.selectedUpc = null;
+          updateDbSelect();
+          render();
+          notice(`Offline — showing local backup for "${state.dbSlug}".`);
+          return true;
+        }
+        notice("Offline — no local backup for that database yet. Connect once to download it.", true);
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Modals
+  // -----------------------------------------------------------------------
+  function showModal(modalEl) {
+    modalEl.classList.remove("hidden");
+    document.body.classList.add("modal-open");
+  }
+
+  function closeModal() {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal]) {
+      if (m) m.classList.add("hidden");
+    }
+    state.modal = null;
+    state.editing = null;
+    document.body.classList.remove("modal-open");
+    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+  }
+
+  function categorySelectValue(category) {
+    const options = el.pfCategory;
+    options.textContent = "";
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "(no category)";
+    options.appendChild(blank);
+    for (const c of state.categories) {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = c;
+      options.appendChild(opt);
+    }
+    if (category && !state.categories.includes(category)) {
+      const opt = document.createElement("option");
+      opt.value = category;
+      opt.textContent = category;
+      options.appendChild(opt);
+    }
+    options.value = category || "";
+  }
+
+  function openProductModal(product) {
+    state.modal = "product";
+    state.editing = product;
+    el.productModalTitle.textContent = "Product details";
+    el.productModalUpc.textContent = `UPC/EAN  ${product.upc}`;
+    el.productModalMeta.textContent =
+      `Lookup: ${product.lookup_status || "not_found"}` +
+      (product.lookup_sources ? ` (${product.lookup_sources})` : "") +
+      ` · DB: ${product.db_slug}`;
+    for (const [key, id] of FORM_FIELDS) el[id].value = product[key] || "";
+    el.pfQuantity.value = String(product.quantity_on_hand ?? 0);
+    el.pfLowest.value = product.lowest_price === null || product.lowest_price === undefined
+      ? "" : String(product.lowest_price);
+    el.pfHighest.value = product.highest_price === null || product.highest_price === undefined
+      ? "" : String(product.highest_price);
+    categorySelectValue(product.category || "");
+    el.pfError.textContent = "";
+    showModal(el.productModal);
+    setTimeout(() => el.pfTitle.focus(), 30);
+  }
+
+  function editProduct(upc) {
+    const product = state.products.find((p) => p.upc === upc);
+    if (product) openProductModal(product);
+  }
+
+  function editSelected() {
+    if (!state.selectedUpc) {
+      notice("Select a product first (or double-click a row).", true);
+      return;
+    }
+    editProduct(state.selectedUpc);
+  }
+
+  function replaceProduct(updated) {
+    if (!updated) return;
+    const idx = state.products.findIndex((p) => p.upc === updated.upc);
+    if (idx >= 0) state.products[idx] = updated;
+    else if (updated.db_slug === state.dbSlug) state.products.unshift(updated);
+    recomputeStats();
+    render();
+  }
+
+  async function submitProductForm(ev) {
+    ev.preventDefault();
+    const product = state.editing;
+    if (!product) return;
+    const body = { op_id: opId() };
+    for (const [key, id] of FORM_FIELDS) body[key] = el[id].value;
+    body.category = el.pfCategory.value;
+    const qty = el.pfQuantity.value.trim();
+    if (!/^\d+$/.test(qty)) {
+      el.pfError.textContent = "Quantity on hand must be a whole number (0 or more).";
+      return;
+    }
+    body.quantity_on_hand = qty;
+    for (const [key, inputEl] of [["lowest_price", el.pfLowest], ["highest_price", el.pfHighest]]) {
+      const raw = inputEl.value.trim();
+      if (raw === "") {
+        body[key] = null;
+      } else {
+        const n = Number(raw);
+        if (!Number.isFinite(n)) {
+          el.pfError.textContent = `${key.replace(/_/g, " ")} must be a number.`;
+          return;
+        }
+        body[key] = n;
+      }
+    }
+    const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
+    el.pfSaveBtn.disabled = true;
+    try {
+      const data = await api(path, { method: "PATCH", body });
+      replaceProduct(data.product);
+      closeModal();
+      cacheState(state.dbSlug);
+      notice(`Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand}).`);
+    } catch (err) {
+      if (err && err.offline) {
+        queueOp("PATCH", path, body);
+        const updated = { ...product };
+        for (const [key] of FORM_FIELDS) updated[key] = body[key];
+        updated.category = body.category;
+        updated.quantity_on_hand = Number(body.quantity_on_hand);
+        updated.lowest_price = body.lowest_price;
+        updated.highest_price = body.highest_price;
+        updated.updated_at = new Date().toISOString();
+        replaceProduct(updated);
+        closeModal();
+        cacheState(state.dbSlug);
+        notice("Saved offline — product update queued for sync.");
+        return;
+      }
+      el.pfError.textContent = err.message || "Could not save the product.";
+    } finally {
+      el.pfSaveBtn.disabled = false;
+    }
+  }
+
+  async function relookupCurrent() {
+    const product = state.editing;
+    if (!product) return;
+    el.pfError.textContent = "";
+    el.pfRelookupBtn.disabled = true;
+    try {
+      const data = await api("/api/inventory/relookup", {
+        method: "POST",
+        body: { db: product.db_slug, upc: product.upc, op_id: opId() },
+      });
+      replaceProduct(data.product);
+      const updated = data.product;
+      for (const [key, id] of FORM_FIELDS) el[id].value = updated[key] || "";
+      el.pfQuantity.value = String(updated.quantity_on_hand ?? 0);
+      el.pfLowest.value = updated.lowest_price === null || updated.lowest_price === undefined ? "" : String(updated.lowest_price);
+      el.pfHighest.value = updated.highest_price === null || updated.highest_price === undefined ? "" : String(updated.highest_price);
+      categorySelectValue(updated.category || "");
+      el.productModalMeta.textContent =
+        `Lookup: ${updated.lookup_status || "not_found"}` +
+        (updated.lookup_sources ? ` (${updated.lookup_sources})` : "") +
+        ` · DB: ${updated.db_slug}`;
+      el.productModalTitle.textContent = "Product details";
+      state.editing = updated;
+      if (data.lookup && data.lookup.found) notice(`Re-lookup found via ${data.lookup.source}.`);
+      else if (data.lookup && data.lookup.had_error) el.pfError.textContent = "Lookup services unavailable — kept existing data.";
+      else el.pfError.textContent = "No online match found — kept existing data.";
+    } catch (err) {
+      el.pfError.textContent = (err && err.offline) ? "Re-lookup needs a connection." : (err.message || "Re-lookup failed.");
+    } finally {
+      el.pfRelookupBtn.disabled = false;
+    }
+  }
+
+  async function deleteSelected() {
+    if (!state.selectedUpc) {
+      notice("Select a product to delete.", true);
+      return;
+    }
+    const p = state.products.find((x) => x.upc === state.selectedUpc);
+    if (!p) return;
+    const label = `${p.title || "(no title)"} — UPC ${p.upc} (qty ${p.quantity_on_hand})`;
+    if (!window.confirm(`Delete this product from "${state.dbSlug}"?\n\n${label}`)) return;
+    const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(state.dbSlug)}`;
+    const body = { db: state.dbSlug, op_id: opId() };
+    try {
+      await api(path, { method: "DELETE", body });
+      state.products = state.products.filter((x) => x.upc !== p.upc);
+      state.selectedUpc = null;
+      recomputeStats();
+      render();
+      cacheState(state.dbSlug);
+      notice(`Deleted ${p.title || p.upc} from ${state.dbSlug}.`);
+    } catch (err) {
+      if (err && err.offline) {
+        queueOp("DELETE", path, body);
+        state.products = state.products.filter((x) => x.upc !== p.upc);
+        state.selectedUpc = null;
+        recomputeStats();
+        render();
+        cacheState(state.dbSlug);
+        notice(`Deleted ${p.title || p.upc} offline — will sync.`);
+        return;
+      }
+      notice(`Delete failed: ${err.message}`, true);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Database management modals
+  // -----------------------------------------------------------------------
+  function openManageModal() {
+    state.modal = "manage";
+    el.manageDbError.textContent = "";
+    renderManageList();
+    showModal(el.manageDbModal);
+  }
+
+  function renderManageList() {
+    el.manageDbList.textContent = "";
+    for (const d of state.databases) {
+      const row = document.createElement("div");
+      row.className = "db-row";
+      const info = document.createElement("div");
+      info.className = "db-info";
+      const name = document.createElement("strong");
+      name.textContent = d.label;
+      const meta = document.createElement("span");
+      meta.className = "hint";
+      meta.textContent = `${d.count} products · ${d.units} units · slug ${d.slug}`;
+      info.appendChild(name);
+      info.appendChild(meta);
+      row.appendChild(info);
+      const actions = document.createElement("div");
+      actions.className = "db-actions";
+      const addBtn = (text, action, disabled) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn";
+        b.textContent = text;
+        if (disabled) b.disabled = true;
+        b.addEventListener("click", () => databaseAction(action, d));
+        actions.appendChild(b);
+      };
+      addBtn("Rename", "rename", d.slug === "default");
+      addBtn("Copy", "copy", false);
+      addBtn("Clear", "clear", false);
+      addBtn("Delete", "delete", d.slug === "default");
+      row.appendChild(actions);
+      el.manageDbList.appendChild(row);
+    }
+  }
+
+  async function databaseAction(action, db) {
+    el.manageDbError.textContent = "";
+    try {
+      if (action === "rename") {
+        const label = window.prompt("Rename database", db.label);
+        if (label === null) return;
+        await api(`/api/inventory/databases/${encodeURIComponent(db.slug)}`, {
+          method: "PATCH", body: { label, op_id: opId() },
+        });
+        notice(`Renamed "${db.label}" to "${label.trim()}".`);
+      } else if (action === "copy") {
+        const label = window.prompt("Copy to new database label", `${db.label} Copy`);
+        if (label === null) return;
+        const res = await api(`/api/inventory/databases/${encodeURIComponent(db.slug)}/copy`, {
+          method: "POST", body: { label, op_id: opId() },
+        });
+        notice(`Copied "${db.label}" to "${res.database.label}".`);
+        await loadState(res.database.slug);
+        renderManageList();
+        return;
+      } else if (action === "clear") {
+        if (!window.confirm(`Clear all ${db.count} products from "${db.label}"?\nThe database stays; products are removed.`)) return;
+        const res = await api(`/api/inventory/databases/${encodeURIComponent(db.slug)}/clear`, {
+          method: "POST", body: { op_id: opId() },
+        });
+        notice(`Cleared ${res.cleared} products from "${db.label}".`);
+      } else if (action === "delete") {
+        if (!window.confirm(`Delete database "${db.label}" and its ${db.count} products?`)) return;
+        await api(`/api/inventory/databases/${encodeURIComponent(db.slug)}`, {
+          method: "DELETE", body: { op_id: opId() },
+        });
+        notice(`Deleted database "${db.label}".`);
+        if (state.dbSlug === db.slug) {
+          await loadState("");
+          state.selectedUpc = null;
+        }
+      }
+      await loadState(state.dbSlug);
+      renderManageList();
+    } catch (err) {
+      el.manageDbError.textContent = err.message || "Action failed.";
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Scan queue / scanner bursts
+  // -----------------------------------------------------------------------
+  function updateQueueHint() {
+    const count = state.scanQueue.length + (state.scanning ? 1 : 0);
+    if (count > 0) {
+      el.queueHint.textContent = `${count} scan${count === 1 ? "" : "s"} queued — looking up product info…`;
+      el.queueHint.classList.add("queue-busy");
+    } else {
+      el.queueHint.textContent = "Scanner bursts work while this page is focused";
+      el.queueHint.classList.remove("queue-busy");
+    }
+  }
+
+  function enqueueScan(raw) {
+    const upc = String(raw || "").trim();
+    if (!upc) return;
+    if (!/^\d+$/.test(upc)) {
+      notice("Ignored non-numeric input: " + JSON.stringify(upc), true);
+      return;
+    }
+    const now = performance.now();
+    if (state.lastScan.code === upc && now - state.lastScan.t < 500) return;
+    state.lastScan = { code: upc, t: now };
+    if (!state.dbSlug) {
+      notice("Create or select a database first.", true);
+      return;
+    }
+    state.scanQueue.push({ upc, db: state.dbSlug });
+    updateQueueHint();
+    if (!state.scanning) processQueue();
+  }
+
+  async function processQueue() {
+    if (state.scanning) return;
+    state.scanning = true;
+    try {
+      while (state.scanQueue.length) {
+        const item = state.scanQueue.shift();
+        updateQueueHint();
+        try {
+          const data = await api("/api/inventory/scan", {
+            method: "POST",
+            body: { db: item.db, upc: item.upc, op_id: opId() },
+          });
+          const product = data.product;
+          if (item.db === state.dbSlug) {
+            const idx = state.products.findIndex((p) => p.upc === item.upc);
+            if (idx >= 0) state.products[idx] = product;
+            else state.products.unshift(product);
+            state.selectedUpc = item.upc;
+            recomputeStats();
+            render();
+            cacheState(state.dbSlug);
+          }
+          let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
+          if (data.lookup && data.lookup.attempted) {
+            msg += data.lookup.found
+              ? ` · found via ${data.lookup.source}`
+              : (data.lookup.had_error
+                ? " · lookup unavailable — saved as not found"
+                : " · not found online — saved");
+          }
+          const warnCheck = !gtinValid(item.upc) && item.upc.length >= 8 && item.upc.length <= 14;
+          notice((warnCheck ? "⚠ check digit invalid — " : "") + msg,
+            Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
+        } catch (err) {
+          if (err && err.offline) {
+            const map = readLocal(CACHE_KEY, {});
+            const cachedData = map[item.db];
+            const now = new Date().toISOString();
+            let product = null;
+            if (item.db === state.dbSlug) {
+              product = state.products.find((p) => p.upc === item.upc) || null;
+            } else if (cachedData) {
+              product = (cachedData.products || []).find((p) => p.upc === item.upc) || null;
+            }
+            queueOp("POST", "/api/inventory/scan", { db: item.db, upc: item.upc, quantity_delta: 1 });
+            if (product) {
+              product.quantity_on_hand = Number(product.quantity_on_hand || 0) + 1;
+              product.last_scanned_at = now;
+              product.updated_at = now;
+            } else {
+              product = {
+                db_slug: item.db, upc: item.upc, title: "", brand: "", manufacturer: "",
+                description: "", category: "", gpc_category: "", size: "", model: "",
+                color: "", image_url: "", currency: "", serving_size: "", allergens: "",
+                ingredients: "", nutriments: "", lowest_price: null, highest_price: null,
+                lookup_status: "not_found", lookup_sources: "", quantity_on_hand: 1,
+                last_scanned_at: now, created_at: now, updated_at: now, rev: 0,
+              };
+              if (item.db === state.dbSlug) state.products.unshift(product);
+              else if (cachedData) {
+                cachedData.products = cachedData.products || [];
+                cachedData.products.unshift(product);
+              }
+            }
+            if (item.db === state.dbSlug) {
+              state.selectedUpc = item.upc;
+              recomputeStats();
+              cacheState(state.dbSlug);
+              render();
+            } else if (cachedData) {
+              map[item.db] = cachedData;
+              writeLocal(CACHE_KEY, map);
+            }
+            notice(`Offline — scanned ${item.upc} (${item.db}) saved locally; will sync.`, true);
+          } else {
+            notice(`Scan ${item.upc} failed: ${err.message}`, true);
+          }
+        }
+        updateQueueHint();
+      }
+    } finally {
+      state.scanning = false;
+      updateQueueHint();
+    }
+    if (state.dbSlug && navigator.onLine && !state.offlineMode) {
+      try { await loadState(state.dbSlug); } catch (_) { /* keep local */ }
+    }
+  }
+
+  function onScanSubmit() {
+    const raw = el.scanInput.value.trim();
+    el.scanInput.value = "";
+    if (raw) enqueueScan(raw);
+  }
+
+  function isRapid(times) {
+    if (times.length < 2) return false;
+    for (let i = 1; i < times.length; i++) {
+      if (times[i] - times[i - 1] > 80) return false;
+    }
+    return true;
+  }
+
+  // -----------------------------------------------------------------------
+  // Export
+  // -----------------------------------------------------------------------
+  function csvCell(value) {
+    let s = String(value ?? "");
+    if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function exportData(fmt) {
+    const rows = filteredProducts().slice().sort((a, b) =>
+      (a.last_scanned_at || "").localeCompare(b.last_scanned_at || "") || a.upc.localeCompare(b.upc));
+    if (!rows.length) {
+      notice("Nothing to export — no products match.", true);
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const base = `inventory-${state.dbSlug || "all"}-${stamp}`;
+    let content, filename, mime;
+    if (fmt === "json") {
+      content = JSON.stringify(rows, null, 2);
+      filename = base + ".json";
+      mime = "application/json";
+    } else {
+      const lines = [EXPORT_FIELDS.join(",")];
+      for (const r of rows) lines.push(EXPORT_FIELDS.map((f) => csvCell(r[f])).join(","));
+      content = lines.join("\n") + "\n";
+      filename = base + ".csv";
+      mime = "text/csv";
+    }
+    const blob = new Blob([content], { type: mime + ";charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    notice(`Exported ${rows.length} products to ${filename}`);
+  }
+
+  // -----------------------------------------------------------------------
+  // Views / events / init
+  // -----------------------------------------------------------------------
+  function showLoginView() {
+    state.authed = false;
+    closeModal();
+    el.appView.classList.add("hidden");
+    el.loginView.classList.remove("hidden");
+    el.loginError.textContent = "";
+    el.loginPassword.value = "";
+    setTimeout(() => el.loginPassword.focus(), 30);
+  }
+
+  async function enterApp() {
+    state.authed = true;
+    el.loginView.classList.add("hidden");
+    el.appView.classList.remove("hidden");
+    await loadState();
+       flushOutbox();
+    el.scanInput.focus();
+  }
+
+  function enterOfflineFromMap(map) {
+    state.authed = true;
+    el.loginView.classList.add("hidden");
+    el.appView.classList.remove("hidden");
+    let key = map[state.dbSlug] ? state.dbSlug : (localStorage.getItem("inv_db_slug") || "");
+    if (!key || !map[key]) key = Object.keys(map)[0] || "";
+    const cached = key ? map[key] : null;
+    if (cached) {
+      state.databases = cached.databases || [];
+      state.categories = cached.categories || [];
+      state.dbSlug = cached.db_slug || key;
+      state.products = cached.products || [];
+      state.stats = cached.stats || { products: 0, identified: 0, units: 0 };
+      if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
+      state.selectedUpc = state.products.some((p) => p.upc === state.selectedUpc) ? state.selectedUpc : null;
+      updateDbSelect();
+      render();
+    }
+    setOffline(true);
+    notice("Offline — using local backup copy.");
+  }
+
+  function bindEvents() {
+    el.loginForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      el.loginError.textContent = "";
+      try {
+        await api("/api/login", { method: "POST", body: { password: el.loginPassword.value } });
+        await enterApp();
+      } catch (err) {
+        el.loginError.textContent = err.message || "Login failed.";
+      }
+    });
+
+    el.logoutBtn.addEventListener("click", async () => {
+      try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+      localStorage.removeItem(CACHE_KEY);
+      localStorage.removeItem(OUTBOX_KEY);
+      showLoginView();
+    });
+
+    el.dbSelect.addEventListener("change", async () => {
+      state.dbSlug = el.dbSelect.value;
+      state.selectedUpc = null;
+      localStorage.setItem("inv_db_slug", state.dbSlug);
+      try { await loadState(state.dbSlug); el.scanInput.focus(); }
+      catch (err) { notice(`Could not load database: ${err.message}`, true); }
+    });
+
+    el.newDbBtn.addEventListener("click", () => {
+      state.modal = "newDb";
+      el.newDbLabel.value = "";
+      el.newDbError.textContent = "";
+      showModal(el.newDbModal);
+      setTimeout(() => el.newDbLabel.focus(), 30);
+    });
+    el.manageDbBtn.addEventListener("click", openManageModal);
+
+    el.searchInput.addEventListener("input", () => { state.query = el.searchInput.value; render(); });
+    el.scanBtn.addEventListener("click", onScanSubmit);
+    el.scanInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
+    });
+
+    el.editBtn.addEventListener("click", editSelected);
+    el.deleteBtn.addEventListener("click", deleteSelected);
+    el.refreshBtn.addEventListener("click", async () => {
+      try { await loadState(state.dbSlug); notice("Refreshed."); }
+      catch (err) { notice(`Refresh failed: ${err.message}`, true); }
+    });
+    el.exportCsvBtn.addEventListener("click", () => exportData("csv"));
+    el.exportJsonBtn.addEventListener("click", () => exportData("json"));
+
+    el.addCatBtn.addEventListener("click", () => {
+      state.modal = "cat";
+      el.catName.value = "";
+      el.catError.textContent = "";
+      showModal(el.catModal);
+      setTimeout(() => el.catName.focus(), 30);
+    });
+
+    el.newDbForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const label = el.newDbLabel.value.trim();
+      if (!label) { el.newDbError.textContent = "Enter a database label."; return; }
+      el.newDbError.textContent = "";
+      try {
+        const res = await api("/api/inventory/databases", {
+          method: "POST", body: { label, op_id: opId() },
+        });
+        closeModal();
+        await loadState(res.database.slug);
+        notice(`Created database "${res.database.label}".`);
+        el.scanInput.focus();
+      } catch (err) {
+        el.newDbError.textContent = (err && err.offline)
+          ? "Creating a database needs a connection."
+          : (err.message || "Could not create database.");
+      }
+    });
+    el.newDbCancel.addEventListener("click", closeModal);
+
+    el.catForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const name = el.catName.value.trim();
+      if (!name) { el.catError.textContent = "Enter a category name."; return; }
+      el.catError.textContent = "";
+      try {
+        const res = await api("/api/inventory/categories", {
+          method: "POST", body: { name, op_id: opId() },
+        });
+        if (!state.categories.some((c) => c.toLowerCase() === res.name.toLowerCase())) {
+          state.categories.push(res.name);
+          state.categories.sort((a, b) => a.localeCompare(b));
+        }
+        closeModal();
+        notice(`Added category "${res.name}".`);
+      } catch (err) {
+        el.catError.textContent = (err && err.offline)
+          ? "Adding a category needs a connection."
+          : (err.message || "Could not add category.");
+      }
+    });
+    el.catCancel.addEventListener("click", closeModal);
+
+    el.productForm.addEventListener("submit", submitProductForm);
+    el.pfCancelBtn.addEventListener("click", closeModal);
+    el.pfRelookupBtn.addEventListener("click", relookupCurrent);
+    el.manageDbClose.addEventListener("click", closeModal);
+
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal]) {
+      if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
+    }
+
+    let keyBuf = [];
+    let keyTimes = [];
+    document.addEventListener("keydown", (ev) => {
+      if (state.modal) {
+        if (ev.key === "Escape") closeModal();
+        return;
+      }
+      const tgt = ev.target;
+      if (tgt === el.scanInput) {
+        if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
+        return;
+      }
+      if (tgt === el.searchInput || tgt === el.dbSelect) return;
+      if (tgt && /^(INPUT|TEXTAREA|SELECT)$/.test(tgt.tagName)) return;
+      if (ev.key === "Enter") {
+        if (keyBuf.length >= 8 && isRapid(keyTimes)) {
+          const code = keyBuf.join("");
+          keyBuf = [];
+          keyTimes = [];
+          ev.preventDefault();
+          enqueueScan(code);
+        } else {
+          keyBuf = [];
+          keyTimes = [];
+        }
+        return;
+      }
+      if (/^[0-9]$/.test(ev.key)) {
+        const now = performance.now();
+        if (keyTimes.length && now - keyTimes[keyTimes.length - 1] > 1000) {
+          keyBuf = [];
+          keyTimes = [];
+        }
+        keyBuf.push(ev.key);
+        keyTimes.push(now);
+        if (keyBuf.length > 24) {
+          keyBuf = keyBuf.slice(-24);
+          keyTimes = keyTimes.slice(-24);
+        }
+      } else if (ev.key.length === 1 && /[a-zA-Z]/.test(ev.key)) {
+        keyBuf = [];
+        keyTimes = [];
+      }
+    });
+  }
+
+  function cacheElements() {
+    const ids = [
+      "loginView", "loginForm", "loginPassword", "loginError",
+      "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn",
+      "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
+      "headRow", "entriesBody", "emptyState",
+      "productModal", "productModalTitle", "productModalUpc", "productModalMeta",
+      "productForm", "pfTitle", "pfBrand", "pfManufacturer", "pfCategory",
+      "pfGpc", "pfSize", "pfModel", "pfColor", "pfImage", "pfServing",
+      "pfCurrency", "pfQuantity", "pfLowest", "pfHighest", "pfAllergens",
+      "pfDescription", "pfIngredients", "pfNutriments", "pfError",
+      "pfRelookupBtn", "pfCancelBtn", "pfSaveBtn",
+      "newDbModal", "newDbForm", "newDbLabel", "newDbError", "newDbCancel",
+      "manageDbModal", "manageDbList", "manageDbError", "manageDbClose",
+      "catModal", "catForm", "catName", "catError", "catCancel",
+      "offlineBanner",
+    ];
+    for (const id of ids) el[id] = $(id);
+    el.manageDbModal = $("manageDbModal");
+    el.productModal = $("productModal");
+    el.entriesBody = $("entriesBody");
+    el.headRow = $("headRow");
+  }
+
+  async function init() {
+    cacheElements();
+    buildHeader();
+    bindEvents();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    const map = readLocal(CACHE_KEY, {});
+    try {
+      const s = await api("/api/session");
+      if (s.authenticated) await enterApp();
+      else if (Object.keys(map).length) enterOfflineFromMap(map);
+      else showLoginView();
+    } catch (err) {
+      if (err && err.offline && Object.keys(map).length) {
+        enterOfflineFromMap(map);
+      } else {
+        setOffline(Boolean(navigator.onLine === false));
+        showLoginView();
+        el.loginError.textContent = err.message || "Could not reach the server.";
+      }
+    }
+    window.addEventListener("online", () => {
+      setOffline(false);
+      flushOutbox().then(() => loadState(state.dbSlug)).catch(() => {});
+    });
+    window.addEventListener("offline", () => setOffline(true));
+    setInterval(async () => {
+      if (!state.authed || state.modal || document.hidden || state.scanning || state.scanQueue.length) return;
+      try { await loadState(state.dbSlug); } catch (_) { /* keep local */ }
+    }, 30000);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+  else init();
+})();

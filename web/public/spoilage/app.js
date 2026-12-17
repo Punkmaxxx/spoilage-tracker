@@ -32,6 +32,7 @@
     lookingUp: false,
     lastScan: { code: "", t: 0 },
     reportText: "",
+    offlineMode: false,
   };
   const el = {};
   let noticeTimer = null;
@@ -46,7 +47,9 @@
     try {
       res = await fetch(path, opts);
     } catch (_) {
-      throw new Error("Network error — check your connection.");
+      const netErr = new Error("Offline — using local backup copy.");
+      netErr.offline = true;
+      throw netErr;
     }
     let data = null;
     try { data = await res.json(); } catch (_) { /* non-json */ }
@@ -68,6 +71,108 @@
       el.notice.textContent = "";
       el.notice.className = "notice";
     }, 8000);
+  }
+
+  const CACHE_KEY = "spoilage_local_cache_v1";
+  const CATALOG_KEY = "spoilage_catalog_v1";
+  const OUTBOX_KEY = "spoilage_outbox_v1";
+
+  function readLocal(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function writeLocal(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function opId() {
+    return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  function outbox() {
+    return readLocal(OUTBOX_KEY, []);
+  }
+
+  function saveOutbox(q) {
+    writeLocal(OUTBOX_KEY, q);
+  }
+
+  function queueOp(method, path, body) {
+    const oid = opId();
+    const op = { op_id: oid, method, path, body: { ...(body || {}), op_id: oid } };
+    const q = outbox();
+    q.push(op);
+    saveOutbox(q);
+    return op;
+  }
+
+  function setOffline(flag) {
+    state.offlineMode = Boolean(flag);
+    if (el.offlineBanner) {
+      el.offlineBanner.classList.toggle("hidden", !(flag || !navigator.onLine));
+    }
+  }
+
+  function cacheState() {
+    writeLocal(CACHE_KEY, {
+      meta: state.meta,
+      entries: state.entries,
+      today: state.today,
+      ts: Date.now(),
+    });
+  }
+
+  async function refreshCatalogCache() {
+    try {
+      const data = await api("/api/reference/catalog");
+      if (data && Array.isArray(data.products)) {
+        writeLocal(CATALOG_KEY, { products: data.products, ts: Date.now() });
+      }
+    } catch (_) { /* cache is best effort */ }
+  }
+
+  async function flushOutbox() {
+    let q = outbox();
+    if (!q.length || flushOutbox.busy) return;
+    flushOutbox.busy = true;
+    let synced = 0;
+    try {
+      while (q.length) {
+        const op = q[0];
+        try {
+          await api(op.path, { method: op.method, body: op.body });
+          q.shift();
+          saveOutbox(q);
+          synced += 1;
+        } catch (err) {
+          if (err.offline || err.status === 401 || !err.status) break;
+          if (err.status >= 400 && err.status < 500) {
+            q.shift();
+            saveOutbox(q);
+            continue;
+          }
+          break;
+        }
+      }
+      if (synced) {
+        notice(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`);
+        await loadData({ quiet: true });
+        refreshCatalogCache();
+      }
+      if (!q.length) setOffline(false);
+    } finally {
+      flushOutbox.busy = false;
+    }
   }
 
   function daysUntil(exp, today) {
@@ -253,14 +358,36 @@
     el.sourceFilter.value = state.source;
   }
 
-  async function loadData() {
-    const [meta, list] = await Promise.all([api("/api/meta"), api("/api/expirations")]);
-    state.meta = meta;
-    state.entries = list.entries || [];
-    state.today = list.today || meta.today || "";
-    if (!state.entries.some((e) => e.id === state.selectedId)) state.selectedId = null;
-    updateSourceOptions();
-    render();
+  async function loadData(opts = {}) {
+    try {
+      const [meta, list] = await Promise.all([api("/api/meta"), api("/api/expirations")]);
+      state.meta = meta;
+      state.entries = list.entries || [];
+      state.today = list.today || meta.today || "";
+      if (!state.entries.some((e) => e.id === state.selectedId)) state.selectedId = null;
+      updateSourceOptions();
+      render();
+      cacheState();
+      setOffline(false);
+      return true;
+    } catch (err) {
+      if (err && err.offline) {
+        const cached = readLocal(CACHE_KEY, null);
+        setOffline(true);
+        if (cached) {
+          state.meta = cached.meta || state.meta;
+          state.entries = cached.entries || [];
+          state.today = cached.today || state.today || "";
+          if (!state.entries.some((e) => e.id === state.selectedId)) state.selectedId = null;
+          updateSourceOptions();
+          render();
+          if (!opts.quiet) notice("Offline — showing local backup copy.");
+          return true;
+        }
+        throw err;
+      }
+      throw err;
+    }
   }
 
   // -----------------------------------------------------------------------
@@ -280,8 +407,27 @@
     state.authed = true;
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
-    await loadData();
+    const ok = await loadData().then(() => true).catch(() => false);
+    if (ok) {
+      refreshCatalogCache();
+      flushOutbox();
+    }
     el.scanInput.focus();
+  }
+
+  function enterOfflineFromCache(cached) {
+    state.authed = true;
+    el.loginView.classList.add("hidden");
+    el.appView.classList.remove("hidden");
+    if (cached) {
+      state.meta = cached.meta || state.meta;
+      state.entries = cached.entries || [];
+      state.today = cached.today || "";
+    }
+    updateSourceOptions();
+    render();
+    setOffline(true);
+    notice("Offline — using local backup copy.");
   }
 
   // -----------------------------------------------------------------------
@@ -335,6 +481,58 @@
     editEntry(state.selectedId);
   }
 
+  function offlineEntrySave(date, qty) {
+    const now = new Date().toISOString();
+    if (state.editing) {
+      const id = state.editing.id;
+      const entry = state.entries.find((x) => x.id === id);
+      if (id < 0) {
+        const q = outbox();
+        const pending = q.find((op) => op.method === "POST" && op.path === "/api/expirations" &&
+          op.body && op.body.temp_id === id);
+        if (pending) {
+          pending.body.expiration_date = date;
+          pending.body.quantity = qty;
+          saveOutbox(q);
+        } else {
+          queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty });
+        }
+      } else {
+        queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty });
+      }
+      if (entry) {
+        entry.expiration_date = date;
+        entry.quantity = qty;
+        entry.updated_at = now;
+      }
+      state.selectedId = id;
+      closeModal();
+      cacheState();
+      render();
+      notice(`Saved offline — entry #${id} queued for sync.`);
+      return;
+    }
+    const product = state.product;
+    const tempId = -(Math.floor(Math.random() * 900000000) + 1000);
+    const entry = {
+      id: tempId, upc: product.upc,
+      title: product.title || "", brand: product.brand || "",
+      category: product.category || "", size: product.size || "",
+      source_db: product.source || "",
+      expiration_date: date, quantity: qty,
+      recorded_at: now, updated_at: now,
+    };
+    queueOp("POST", "/api/expirations", {
+      upc: product.upc, expiration_date: date, quantity: qty, temp_id: tempId,
+    });
+    state.entries.push(entry);
+    state.selectedId = tempId;
+    closeModal();
+    cacheState();
+    render();
+    notice(`Saved offline — ${product.title || product.upc} queued for sync.`);
+  }
+
   async function onSubmitEntry(ev) {
     ev.preventDefault();
     const date = el.entryDate.value;
@@ -371,6 +569,10 @@
       await loadData();
       notice(message);
     } catch (err) {
+      if (err && err.offline) {
+        offlineEntrySave(date, qty);
+        return;
+      }
       el.entryError.textContent = err.message || "Could not save the entry.";
     } finally {
       el.entrySaveBtn.disabled = false;
@@ -391,6 +593,23 @@
       await loadData();
       notice(`Deleted entry #${e.id}: ${title} — expires ${e.expiration_date} · stock ${e.quantity}`);
     } catch (err) {
+      if (err && err.offline) {
+        if (e.id < 0) {
+          let q = outbox();
+          const before = q.length;
+          q = q.filter((op) => !(op.method === "POST" && op.path === "/api/expirations" && op.body && op.body.temp_id === e.id));
+          if (q.length === before) queueOp("DELETE", `/api/expirations/${e.id}`, {});
+          saveOutbox(q);
+        } else {
+          queueOp("DELETE", `/api/expirations/${e.id}`, {});
+        }
+        state.entries = state.entries.filter((x) => x.id !== e.id);
+        state.selectedId = null;
+        cacheState();
+        render();
+        notice(`Deleted entry #${e.id} offline — will sync.`);
+        return;
+      }
       notice(`Delete failed: ${err.message}`, true);
     }
   }
@@ -418,6 +637,15 @@
       if (err.status === 404) {
         notice(`${upc}: not found in reference databases — no expiration logged`, true);
         try { if (navigator.vibrate) navigator.vibrate(80); } catch (_) {}
+      } else if (err.offline) {
+        const cat = readLocal(CATALOG_KEY, { products: [] });
+        const product = (cat.products || []).find((p) => p.upc === upc);
+        if (product) {
+          openEntryModal(product, null);
+          notice(`Offline — ${product.title || upc} [${product.source || ""}] — enter date + stock (local backup)`);
+        } else {
+          notice(`${upc}: not in local backup catalogue — connect once to refresh it`, true);
+        }
       } else {
         notice(`Lookup failed: ${err.message}`, true);
       }
@@ -481,6 +709,21 @@
       showModal(el.reportModal);
       el.reportCopyBtn.focus();
     } catch (err) {
+      if (err && err.offline) {
+        const days = state.meta.report_days ?? 2;
+        const entries = state.entries.filter((e) => {
+          const d = daysUntil(e.expiration_date, state.today);
+          return d >= 0 && d <= days;
+        });
+        state.reportText = buildReportText(entries, state.today, days);
+        el.reportSubtitle.textContent =
+          `${entries.length} item(s) expiring today, tomorrow and in ${days} days — ${state.today} (local backup)`;
+        el.reportText.textContent = state.reportText;
+        state.modal = "report";
+        showModal(el.reportModal);
+        el.reportCopyBtn.focus();
+        return;
+      }
       notice(`Report failed: ${err.message}`, true);
     }
   }
@@ -569,6 +812,9 @@
 
     el.logoutBtn.addEventListener("click", async () => {
       try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+      localStorage.removeItem(CACHE_KEY);
+      localStorage.removeItem(CATALOG_KEY);
+      localStorage.removeItem(OUTBOX_KEY);
       showLoginView();
     });
 
@@ -660,7 +906,7 @@
       "entryProduct", "entryUpc", "entryForm", "entryDate", "entryQty",
       "entryError", "entryCancelBtn", "entrySaveBtn", "reportModal",
       "reportTitle", "reportSubtitle", "reportText", "reportCopyBtn",
-      "reportCloseBtn",
+      "reportCloseBtn", "offlineBanner",
     ];
     for (const id of ids) el[id] = $(id);
     el.headRow = $("headRow");
@@ -673,17 +919,32 @@
     cacheElements();
     buildHeader();
     bindEvents();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+    const cached = readLocal(CACHE_KEY, null);
     try {
       const s = await api("/api/session");
       if (s.authenticated) await enterApp();
+      else if (cached) enterOfflineFromCache(cached);
       else showLoginView();
     } catch (err) {
-      showLoginView();
-      el.loginError.textContent = err.message || "Could not reach the server.";
+      if (err && err.offline && cached) {
+        enterOfflineFromCache(cached);
+      } else {
+        setOffline(Boolean(navigator.onLine === false));
+        showLoginView();
+        el.loginError.textContent = err.message || "Could not reach the server.";
+      }
     }
+    window.addEventListener("online", () => {
+      setOffline(false);
+      flushOutbox().then(() => loadData({ quiet: true })).catch(() => {});
+    });
+    window.addEventListener("offline", () => setOffline(true));
     setInterval(async () => {
       if (!state.authed || state.modal || document.hidden) return;
-      try { await loadData(); } catch (_) { /* keep old data */ }
+      try { await loadData({ quiet: true }); } catch (_) { /* keep old data */ }
     }, 30000);
   }
 

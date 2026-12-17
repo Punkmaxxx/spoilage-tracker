@@ -290,3 +290,22 @@ body.modal-open { overflow: hidden; }
   .hint { width: 100%; }
   .export-group { flex-wrap: wrap; }
 }
+
+/* ---------- app navigation ---------- */
+.app-nav { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; margin-bottom: 4px; }
+.app-nav a, .nav-links a { color: var(--accent); text-decoration: none; }
+.app-nav a:hover, .nav-links a:hover { text-decoration: underline; }
+.nav-links { font-size: 12px; margin: 4px 0 10px; color: var(--secondary); }
+
+/* ---------- offline banner ---------- */
+.offline-banner {
+  background: #fff1cc;
+  color: #6b4a00;
+  border-bottom: 1px solid #f0d48a;
+  padding: 8px 14px;
+  font-size: 13px;
+  text-align: center;
+  position: sticky;
+  top: 0;
+  z-index: 40;
+}
