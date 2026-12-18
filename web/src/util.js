@@ -176,22 +176,26 @@ export async function hmacHex(secret, message) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export async function issueSession(env) {
+export async function issueSession(env, user) {
   if (!env.SESSION_SECRET) throw new Error("SESSION_SECRET secret is not set.");
+  const uid = Number(user && user.id ? user.id : 0);
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const payload = `v1.${exp}`;
+  const payload = `v2.${uid}.${exp}`;
   const sig = await hmacHex(env.SESSION_SECRET, payload);
   return `${payload}.${sig}`;
 }
 
 export async function verifySessionToken(env, token) {
-  if (!token || !env.SESSION_SECRET) return false;
+  if (!token || !env.SESSION_SECRET) return null;
   const parts = String(token).split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return false;
-  const exp = Number(parts[1]);
-  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
-  const expected = await hmacHex(env.SESSION_SECRET, `v1.${parts[1]}`);
-  return timingSafeEqual(parts[2], expected);
+  if (parts.length !== 4 || parts[0] !== "v2") return null;
+  const uid = Number(parts[1]);
+  const exp = Number(parts[2]);
+  if (!Number.isFinite(uid) || !Number.isFinite(exp) ||
+      exp < Math.floor(Date.now() / 1000)) return null;
+  const expected = await hmacHex(env.SESSION_SECRET, `v2.${parts[1]}.${parts[2]}`);
+  if (!timingSafeEqual(parts[3], expected)) return null;
+  return { uid, exp };
 }
 
 export function getCookie(request, name) {
@@ -219,11 +223,71 @@ export function bearerToken(request) {
 }
 
 export async function hasSession(request, env) {
-  return verifySessionToken(env, getCookie(request, SESSION_COOKIE));
+  return !!(await verifySessionToken(env, getCookie(request, SESSION_COOKIE)));
+}
+
+export function permissionsFor(role) {
+  const r = ["admin", "staff", "readonly"].includes(role) ? role : "readonly";
+  return {
+    role: r,
+    canRead: true,
+    canExport: true,
+    canManageDatabases: r === "admin",
+    canAddCategory: r === "admin",
+    canEditProductMetadata: r === "admin",
+    canDeleteInventory: r === "admin",
+    canRelookup: r === "admin",
+    canSyncWrite: r === "admin",
+    canManageUsers: r === "admin",
+    canWriteInventory: r === "admin" || r === "staff",
+    canAmendInventory: r === "admin" || r === "staff",
+    canAuditCatalog: true,                  // read-only exception: catalog shelf audit
+    canAuditInventory: r === "admin" || r === "staff",
+    canWriteSpoilage: r === "admin" || r === "staff",
+    canDeleteSpoilage: r === "admin",
+  };
+}
+
+// Resolve the authenticated identity for a request: signed session cookie
+// (a users-table row) or the machine SYNC_TOKEN (full admin, optional X-Actor).
+export async function getAuth(request, env) {
+  const token = getCookie(request, SESSION_COOKIE);
+  const session = await verifySessionToken(env, token);
+  if (session && env && env.DB) {
+    try {
+      const row = await env.DB.prepare(
+        "SELECT id, username, display_name, role, must_change_password, active FROM users WHERE id = ?"
+      ).bind(session.uid).first();
+      if (row && Number(row.active || 0) === 1) {
+        const role = ["admin", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
+        return {
+          id: row.id,
+          username: row.username,
+          display_name: row.display_name || row.username,
+          role,
+          must_change_password: Number(row.must_change_password || 0) === 1,
+          via: "session",
+          permissions: permissionsFor(role),
+        };
+      }
+    } catch (_) { /* fall through to token */ }
+  }
+  if (env && env.SYNC_TOKEN && timingSafeEqual(bearerToken(request), env.SYNC_TOKEN)) {
+    const rawActor = (request.headers.get("X-Actor") || "").trim();
+    const actor = /^[A-Za-z0-9 _.()\-]{1,40}$/.test(rawActor) ? rawActor : "desktop-sync";
+    return {
+      id: 0,
+      username: actor,
+      display_name: actor,
+      role: "admin",
+      must_change_password: false,
+      via: "token",
+      permissions: permissionsFor("admin"),
+    };
+  }
+  return null;
 }
 
 export async function isAuthorized(request, env) {
-  if (await hasSession(request, env)) return true;
-  if (env.SYNC_TOKEN && timingSafeEqual(bearerToken(request), env.SYNC_TOKEN)) return true;
-  return false;
+  return !!(await getAuth(request, env));
 }

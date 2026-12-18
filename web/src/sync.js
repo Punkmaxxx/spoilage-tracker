@@ -1,6 +1,7 @@
 // Sync endpoints: change feed + bulk inventory import (backup restore / seeding).
 
 import { json, apiError, readJson, nowIso, slugify, nextRev, getSyncRev } from "./util.js";
+import { logActivity, actorLabel } from "./users.js";
 
 export async function handleSyncChanges(env, url) {
   const since = Math.max(0, Number.parseInt(url.searchParams.get("since") || "0", 10) || 0);
@@ -35,7 +36,7 @@ async function runBatch(env, stmts, size = 80) {
   }
 }
 
-export async function handleSyncInventory(request, env) {
+export async function handleSyncInventory(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const databases = Array.isArray(body.databases) ? body.databases : [];
@@ -174,7 +175,7 @@ export async function handleSyncInventoryExport(env) {
   });
 }
 
-export async function handleSyncInventoryAdd(request, env) {
+export async function handleSyncInventoryAdd(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const databases = Array.isArray(body.databases) ? body.databases : [];
@@ -276,5 +277,8 @@ export async function handleSyncInventoryAdd(request, env) {
   }
   out.products_added = added;
   out.products_skipped += clean.length - added;
+  await logActivity(env, auth, "sync-add", {
+    detail: `additive sync by ${actorLabel(auth)}: +${out.databases_added} db, +${out.categories_added} categories, +${out.products_added} products (${out.products_skipped} skipped)`,
+  });
   return json(out);
 }

@@ -33,9 +33,14 @@
     lastScan: { code: "", t: 0 },
     reportText: "",
     offlineMode: false,
+    user: null,
+    permissions: null,
+    role: "readonly",
   };
   const el = {};
   let noticeTimer = null;
+  let pendingConflict = null;
+  let activityTimer = null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -57,10 +62,144 @@
       const msg = (data && (data.message || data.error)) || `Request failed (${res.status})`;
       const err = new Error(msg);
       err.status = res.status;
+      err.data = data;
+      if (data && data.error === "conflict") err.conflict = data;
       if (res.status === 401 && path !== "/api/login") showLoginView();
+      if (res.status === 403 && data && data.error === "must_change_password" && path !== "/api/login") {
+        showChangePasswordView({ must_change_password: true, user: state.user || {}, permissions: state.permissions });
+      }
       throw err;
     }
     return data;
+  }
+
+  function defaultPermissions(role) {
+    const r = role || "readonly";
+    return {
+      role: r, canRead: true, canExport: true,
+      canManageDatabases: r === "admin", canAddCategory: r === "admin",
+      canEditProductMetadata: r === "admin", canDeleteInventory: r === "admin",
+      canRelookup: r === "admin", canSyncWrite: r === "admin", canManageUsers: r === "admin",
+      canWriteInventory: r === "admin" || r === "staff",
+      canAmendInventory: r === "admin" || r === "staff",
+      canAuditCatalog: true, canAuditInventory: r === "admin" || r === "staff",
+      canWriteSpoilage: r === "admin" || r === "staff", canDeleteSpoilage: r === "admin",
+    };
+  }
+
+  function roleLabel(role) {
+    return role === "admin" ? "Admin (read/write)" : (role === "staff" ? "Staff (stock)" : "Read-only");
+  }
+
+  function applyIdentity(data) {
+    const u = (data && data.user) || {};
+    state.user = u;
+    state.role = u.role || (data && data.permissions && data.permissions.role) || "readonly";
+    state.permissions = (data && data.permissions) || defaultPermissions(state.role);
+    try {
+      localStorage.setItem("spoilage_identity_v1", JSON.stringify({ user: state.user, permissions: state.permissions }));
+    } catch (_) {}
+    if (el.userBadge) el.userBadge.textContent = `${u.display_name || u.username || "User"} · ${roleLabel(state.role)}`;
+    applyPermissions();
+  }
+
+  function applyPermissions() {
+    const p = state.permissions || defaultPermissions(state.role);
+    if (el.scanInput) {
+      el.scanInput.disabled = !p.canWriteSpoilage;
+      el.scanInput.placeholder = p.canWriteSpoilage
+        ? "Scan barcode or type digits + Enter"
+        : "Read-only account — export/read only";
+    }
+    if (el.scanBtn) el.scanBtn.disabled = !p.canWriteSpoilage;
+    if (el.editBtn) el.editBtn.disabled = !p.canWriteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
+    if (el.deleteBtn) el.deleteBtn.disabled = !p.canDeleteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
+    if (el.reportBtn) el.reportBtn.disabled = false;
+    if (el.refreshBtn) el.refreshBtn.disabled = false;
+  }
+
+  async function loadActivity() {
+    if (!state.authed || !el.activityList) return;
+    try {
+      const data = await api("/api/activity?limit=30");
+      const entries = data.entries || [];
+      el.activityList.textContent = "";
+      if (!entries.length) {
+        const d = document.createElement("div"); d.className = "hint"; d.textContent = "No activity recorded yet.";
+        el.activityList.appendChild(d); return;
+      }
+      for (const e of entries) {
+        const div = document.createElement("div");
+        div.className = "activity-entry";
+        const when = e.at ? new Date(e.at).toLocaleString() : "";
+        const where = e.db_slug ? ` [${e.db_slug}]` : "";
+        const target = e.target ? ` ${e.target}` : "";
+        div.textContent = `${when} · ${e.actor || "unknown"} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
+        el.activityList.appendChild(div);
+      }
+    } catch (_) {}
+  }
+
+  function scheduleActivityRefresh() {
+    clearTimeout(activityTimer);
+    activityTimer = setTimeout(loadActivity, 1000);
+  }
+
+  function renderConflictPrompt(data) {
+    const c = data.conflict || {};
+    const ent = data.entry || {};
+    el.conflictMessage.textContent = data.message || "This entry is being edited elsewhere.";
+    const bits = [];
+    if (ent.title) bits.push(ent.title);
+    if (ent.upc) bits.push(`UPC ${ent.upc}`);
+    if (ent.id) bits.push(`entry #${ent.id}`);
+    if (ent.expiration_date) bits.push(`expires ${ent.expiration_date} · qty ${ent.quantity}`);
+    if (c.updated_by) bits.push(`last changed by ${c.updated_by}`);
+    if (c.current_rev !== undefined && c.expected_rev !== undefined) bits.push(`rev ${c.expected_rev} → ${c.current_rev}`);
+    el.conflictMeta.textContent = bits.join(" · ");
+    el.conflictError.textContent = "";
+  }
+
+  function resolveConflict(data, handlers) {
+    pendingConflict = { data, onForce: handlers.onForce, onKeep: handlers.onKeep };
+    state.modal = "conflict";
+    renderConflictPrompt(data);
+    el.conflictKeepBtn.disabled = false;
+    el.conflictForceBtn.disabled = false;
+    el.conflictForceBtn.classList.toggle("hidden", state.role === "readonly");
+    showModal(el.conflictModal);
+  }
+
+  async function chooseConflict(choice) {
+    if (!pendingConflict) return;
+    const ctx = pendingConflict;
+    el.conflictError.textContent = "";
+    el.conflictKeepBtn.disabled = true;
+    el.conflictForceBtn.disabled = true;
+    try {
+      if (choice === "force") await ctx.onForce(ctx.data);
+      else await ctx.onKeep(ctx.data);
+      pendingConflict = null;
+      el.conflictModal.classList.add("hidden");
+      if (state.modal === "conflict") {
+        state.modal = null; state.editing = null; state.product = null;
+        document.body.classList.remove("modal-open");
+      }
+      if (state.authed && el.scanInput && state.permissions && state.permissions.canWriteSpoilage) {
+        setTimeout(() => el.scanInput.focus(), 20);
+      }
+      scheduleActivityRefresh();
+    } catch (err) {
+      if (err && err.status === 409 && err.conflict) {
+        ctx.data = err.conflict;
+        renderConflictPrompt(err.conflict);
+        el.conflictError.textContent = "Changed again on another device — choose again.";
+      } else {
+        el.conflictError.textContent = (err && err.message) || "Conflict action failed.";
+      }
+      el.conflictKeepBtn.disabled = false;
+      el.conflictForceBtn.disabled = false;
+    }
   }
 
   function notice(message, isError = false) {
@@ -331,8 +470,11 @@
 
   function updateActionButtons() {
     const exists = state.entries.some((e) => e.id === state.selectedId);
-    el.editBtn.disabled = !exists;
-    el.deleteBtn.disabled = !exists;
+    const p = state.permissions || defaultPermissions(state.role);
+    el.editBtn.disabled = !exists || !p.canWriteSpoilage;
+    el.deleteBtn.disabled = !exists || !p.canDeleteSpoilage;
+    el.editBtn.title = p.canWriteSpoilage ? "" : "Your permission level cannot edit entries";
+    el.deleteBtn.title = p.canDeleteSpoilage ? "" : "Admin permission required to delete";
   }
 
   function render() {
@@ -340,6 +482,7 @@
     renderTable(filteredRows());
     updateStats();
     updateActionButtons();
+    if (state.authed) scheduleActivityRefresh();
   }
 
   function updateSourceOptions() {
@@ -395,28 +538,85 @@
   // -----------------------------------------------------------------------
   function showLoginView() {
     state.authed = false;
+    pendingConflict = null;
     closeModal();
     el.appView.classList.add("hidden");
     el.loginView.classList.remove("hidden");
+    el.loginForm.classList.remove("hidden");
+    el.changePwForm.classList.add("hidden");
     el.loginError.textContent = "";
     el.loginPassword.value = "";
-    setTimeout(() => el.loginPassword.focus(), 30);
+    setTimeout(() => (el.loginUsername.value ? el.loginPassword : el.loginUsername).focus(), 30);
+  }
+
+  function showChangePasswordView(data) {
+    state.authed = false;
+    closeModal();
+    el.appView.classList.add("hidden");
+    el.loginView.classList.remove("hidden");
+    el.loginForm.classList.add("hidden");
+    el.changePwForm.classList.remove("hidden");
+    el.loginUsername.value = (data && data.user && data.user.username) || el.loginUsername.value || "";
+    el.newPassword.value = "";
+    el.newPasswordConfirm.value = "";
+    el.changePwError.textContent = "";
+    el.changePwSub.textContent = (data && data.user && data.user.display_name)
+      ? `${data.user.display_name}, set a new password before using the tools.`
+      : "Temporary password accepted. Choose your own password to continue.";
+    setTimeout(() => el.newPassword.focus(), 30);
+  }
+
+  function openPasswordModal() {
+    state.modal = "password";
+    el.passwordWho.textContent = state.user
+      ? `${state.user.display_name || state.user.username} (username: ${state.user.username}; passwords are case-sensitive)`
+      : "";
+    el.pmNewPassword.value = "";
+    el.pmConfirmPassword.value = "";
+    el.pmError.textContent = "";
+    showModal(el.passwordModal);
+    setTimeout(() => el.pmNewPassword.focus(), 30);
+  }
+
+  async function savePasswordModal() {
+    const np = el.pmNewPassword.value;
+    const confirm = el.pmConfirmPassword.value;
+    if (np.length < 6) { el.pmError.textContent = "Password must be at least 6 characters."; return; }
+    if (np !== confirm) { el.pmError.textContent = "Passwords do not match."; return; }
+    el.pmSave.disabled = true;
+    el.pmError.textContent = "";
+    try {
+      const res = await api("/api/change-password", { method: "POST", body: { new_password: np, confirm_password: confirm } });
+      applyIdentity(res);
+      closeModal();
+      notice("Password updated.");
+    } catch (err) {
+      el.pmError.textContent = err.message || "Could not update password.";
+    } finally {
+      el.pmSave.disabled = false;
+    }
   }
 
   async function enterApp() {
     state.authed = true;
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
+    applyPermissions();
     const ok = await loadData().then(() => true).catch(() => false);
     if (ok) {
       refreshCatalogCache();
       flushOutbox();
+      loadActivity();
     }
-    el.scanInput.focus();
+    if (state.permissions && state.permissions.canWriteSpoilage) el.scanInput.focus();
   }
 
   function enterOfflineFromCache(cached) {
     state.authed = true;
+    let ident = null;
+    try { ident = JSON.parse(localStorage.getItem("spoilage_identity_v1") || "null"); } catch (_) {}
+    if (ident && ident.user) applyIdentity({ user: ident.user, permissions: ident.permissions });
+    else applyIdentity({ user: { username: "offline", display_name: "Offline user", role: "readonly" }, permissions: defaultPermissions("readonly") });
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
     if (cached) {
@@ -439,7 +639,7 @@
   }
 
   function closeModal() {
-    [el.entryModal, el.reportModal].forEach((modal) => {
+    [el.entryModal, el.reportModal, el.passwordModal].forEach((modal) => {
       if (modal) modal.classList.add("hidden");
     });
     state.modal = null;
@@ -449,9 +649,15 @@
   }
 
   function openEntryModal(product, entry) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot add or edit spoilage entries.", true);
+      return;
+    }
     state.modal = "entry";
     state.product = product;
     state.editing = entry || null;
+    el.entrySaveBtn.disabled = false;
     el.entryModalTitle.textContent = entry ? "Edit expiration" : "Log expiration";
     const bits = [product.title || "(no title)"];
     for (const k of ["brand", "category", "size", "source"]) {
@@ -467,6 +673,11 @@
   }
 
   function editEntry(id) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot edit entries.", true);
+      return;
+    }
     const e = state.entries.find((x) => x.id === id);
     if (!e) return;
     const product = {
@@ -535,6 +746,11 @@
 
   async function onSubmitEntry(ev) {
     ev.preventDefault();
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      el.entryError.textContent = "Read-only accounts cannot save entries.";
+      return;
+    }
     const date = el.entryDate.value;
     const qtyStr = el.entryQty.value.trim();
     if (!date) { el.entryError.textContent = "Enter the expiration date."; return; }
@@ -545,29 +761,55 @@
     const qty = Number(qtyStr);
     if (!Number.isSafeInteger(qty)) { el.entryError.textContent = "Stock / inventory is too large."; return; }
     el.entrySaveBtn.disabled = true;
-    try {
-      let res;
-      let message;
-      if (state.editing) {
-        const id = state.editing.id;
-        res = await api(`/api/expirations/${id}`, {
-          method: "PATCH",
-          body: { expiration_date: date, quantity: qty },
-        });
-        message = `Updated entry #${id} — expires ${date} · stock ${qty}`;
-      } else {
-        const product = state.product;
-        res = await api("/api/expirations", {
-          method: "POST",
-          body: { upc: product.upc, expiration_date: date, quantity: qty },
-        });
-        const title = product.title || product.upc;
-        message = `Logged: ${title} — expires ${date} · stock ${qty} [${product.source || ""}]`;
-      }
-      state.selectedId = res.entry ? res.entry.id : null;
+    const applySaved = async (entry, message) => {
+      state.selectedId = entry ? entry.id : null;
       closeModal();
       await loadData();
       notice(message);
+    };
+    try {
+      if (state.editing) {
+        const id = state.editing.id;
+        const body = {
+          expiration_date: date, quantity: qty, op_id: opId(),
+          base_rev: Number(state.editing.rev || 0),
+        };
+        try {
+          const res = await api(`/api/expirations/${id}`, { method: "PATCH", body });
+          await applySaved(res.entry, `Updated entry #${id} — expires ${date} · stock ${qty}`);
+        } catch (err) {
+          if (err && err.offline) { offlineEntrySave(date, qty); return; }
+          if (err && err.status === 409 && err.conflict) {
+            const conflict = err.conflict;
+            resolveConflict(conflict, {
+              onForce: async (cd) => {
+                const retry = await api(`/api/expirations/${id}`, { method: "PATCH", body: {
+                  expiration_date: date, quantity: qty, op_id: opId(),
+                  base_rev: Number(cd.conflict.current_rev || 0), force: true,
+                }});
+                await applySaved(retry.entry, `Updated entry #${id} (forced) — expires ${date} · stock ${qty}`);
+              },
+              onKeep: async (cd) => {
+                state.selectedId = cd.entry ? cd.entry.id : id;
+                closeModal();
+                await loadData();
+                notice(`Kept existing entry #${id} (changed by ${cd.conflict.updated_by || "another device"}).`, true);
+              },
+            });
+            return;
+          }
+          el.entryError.textContent = err.message || "Could not save the entry.";
+          return;
+        }
+      } else {
+        const product = state.product;
+        const res = await api("/api/expirations", {
+          method: "POST",
+          body: { upc: product.upc, expiration_date: date, quantity: qty, op_id: opId() },
+        });
+        const title = product.title || product.upc;
+        await applySaved(res.entry, `Logged: ${title} — expires ${date} · stock ${qty} [${product.source || ""}]`);
+      }
     } catch (err) {
       if (err && err.offline) {
         offlineEntrySave(date, qty);
@@ -580,6 +822,11 @@
   }
 
   async function deleteSelected() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canDeleteSpoilage) {
+      notice("Admin permission is required to delete expiration entries.", true);
+      return;
+    }
     if (state.selectedId == null) { notice("Select an expiration entry to delete.", true); return; }
     const e = state.entries.find((x) => x.id === state.selectedId);
     if (!e) { render(); return; }
@@ -588,7 +835,9 @@
       return;
     }
     try {
-      await api(`/api/expirations/${e.id}`, { method: "DELETE" });
+      await api(`/api/expirations/${e.id}`, { method: "DELETE", body: {
+        op_id: opId(), base_rev: Number(e.rev || 0),
+      }});
       state.selectedId = null;
       await loadData();
       notice(`Deleted entry #${e.id}: ${title} — expires ${e.expiration_date} · stock ${e.quantity}`);
@@ -610,6 +859,23 @@
         notice(`Deleted entry #${e.id} offline — will sync.`);
         return;
       }
+      if (err && err.status === 409 && err.conflict) {
+        resolveConflict(err.conflict, {
+          onForce: async (cd) => {
+            await api(`/api/expirations/${e.id}`, { method: "DELETE", body: {
+              op_id: opId(), base_rev: Number(cd.conflict.current_rev || 0), force: true,
+            }});
+            state.selectedId = null;
+            await loadData();
+            notice(`Deleted entry #${e.id} (forced): ${title}.`);
+          },
+          onKeep: async (cd) => {
+            await loadData();
+            notice(`Delete cancelled — kept existing entry #${e.id} changed by ${cd.conflict.updated_by || "another device"}.`, true);
+          },
+        });
+        return;
+      }
       notice(`Delete failed: ${err.message}`, true);
     }
   }
@@ -618,6 +884,11 @@
   // Scanner / manual code entry
   // -----------------------------------------------------------------------
   async function handleCode(raw) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot add spoilage entries.", true);
+      return;
+    }
     const upc = String(raw || "").trim();
     if (!upc) return;
     if (!/^\d+$/.test(upc)) {
@@ -803,10 +1074,40 @@
       ev.preventDefault();
       el.loginError.textContent = "";
       try {
-        await api("/api/login", { method: "POST", body: { password: el.loginPassword.value } });
+        const res = await api("/api/login", { method: "POST", body: {
+          username: el.loginUsername.value.trim(),
+          password: el.loginPassword.value,
+        }});
+        el.loginPassword.value = "";
+        if (res.must_change_password) {
+          applyIdentity(res);
+          showChangePasswordView(res);
+          return;
+        }
+        applyIdentity(res);
         await enterApp();
       } catch (err) {
         el.loginError.textContent = err.message || "Login failed.";
+      }
+    });
+
+    el.changePwForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      el.changePwError.textContent = "";
+      const np = el.newPassword.value;
+      const confirm = el.newPasswordConfirm.value;
+      if (np.length < 6) { el.changePwError.textContent = "Password must be at least 6 characters."; return; }
+      if (np !== confirm) { el.changePwError.textContent = "Passwords do not match."; return; }
+      try {
+        const res = await api("/api/change-password", { method: "POST", body: {
+          new_password: np, confirm_password: confirm,
+        }});
+        applyIdentity(res);
+        el.newPassword.value = "";
+        el.newPasswordConfirm.value = "";
+        await enterApp();
+      } catch (err) {
+        el.changePwError.textContent = err.message || "Could not set password.";
       }
     });
 
@@ -815,8 +1116,18 @@
       localStorage.removeItem(CACHE_KEY);
       localStorage.removeItem(CATALOG_KEY);
       localStorage.removeItem(OUTBOX_KEY);
+      localStorage.removeItem("spoilage_identity_v1");
+      state.user = null;
+      state.permissions = null;
+      state.role = "readonly";
       showLoginView();
     });
+
+    el.changePwBtn.addEventListener("click", openPasswordModal);
+    el.pmCancel.addEventListener("click", closeModal);
+    el.pmSave.addEventListener("click", savePasswordModal);
+    el.conflictKeepBtn.addEventListener("click", () => chooseConflict("keep"));
+    el.conflictForceBtn.addEventListener("click", () => chooseConflict("force"));
 
     el.sourceFilter.addEventListener("change", () => {
       state.source = el.sourceFilter.value;
@@ -846,7 +1157,7 @@
     el.reportCloseBtn.addEventListener("click", closeModal);
     el.reportCopyBtn.addEventListener("click", copyReport);
 
-    for (const m of [el.entryModal, el.reportModal]) {
+    for (const m of [el.entryModal, el.reportModal, el.passwordModal]) {
       m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -854,7 +1165,10 @@
     let keyTimes = [];
     document.addEventListener("keydown", (ev) => {
       if (state.modal) {
-        if (ev.key === "Escape") closeModal();
+        if (ev.key === "Escape") {
+          if (state.modal === "conflict") { /* must choose keep or force */ }
+          else closeModal();
+        }
         return;
       }
       const tgt = ev.target;
@@ -897,8 +1211,12 @@
 
   function cacheElements() {
     const ids = [
-      "loginView", "loginForm", "loginPassword", "loginError",
+      "loginView", "loginForm", "loginUsername", "loginPassword", "loginError",
+      "changePwForm", "newPassword", "newPasswordConfirm", "changePwError", "changePwSub",
       "appView", "stats", "logoutBtn", "sourceFilter",
+      "userBadge", "changePwBtn", "activityPanel", "activityList",
+      "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
+      "conflictModal", "conflictMessage", "conflictMeta", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "editBtn", "deleteBtn", "reportBtn", "refreshBtn",
       "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
       "searchInput", "notice", "entriesTable", "headRow",
@@ -925,7 +1243,15 @@
     const cached = readLocal(CACHE_KEY, null);
     try {
       const s = await api("/api/session");
-      if (s.authenticated) await enterApp();
+      if (s.authenticated) {
+        if (s.must_change_password) {
+          applyIdentity(s);
+          showChangePasswordView(s);
+        } else {
+          applyIdentity(s);
+          await enterApp();
+        }
+      }
       else if (cached) enterOfflineFromCache(cached);
       else showLoginView();
     } catch (err) {
@@ -945,6 +1271,7 @@
     setInterval(async () => {
       if (!state.authed || state.modal || document.hidden) return;
       try { await loadData({ quiet: true }); } catch (_) { /* keep old data */ }
+      loadActivity();
     }, 30000);
   }
 

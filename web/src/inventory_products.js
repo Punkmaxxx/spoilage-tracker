@@ -5,6 +5,7 @@ import {
 } from "./util.js";
 import { lookupProduct } from "./lookup.js";
 import { mapProduct, loadCategories } from "./inventory.js";
+import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
   "title", "brand", "manufacturer", "description", "category", "gpc_category",
@@ -47,9 +48,29 @@ async function getProductRow(env, dbSlug, upc) {
   ).bind(dbSlug, upc).first();
 }
 
-export async function handleScan(request, env) {
+function scanConflict(message, row, dbSlug, upc, baseRev) {
+  return json({
+    error: "conflict",
+    message,
+    product: mapProduct(row),
+    conflict: {
+      db_slug: dbSlug, upc, expected_rev: baseRev,
+      current_rev: Number(row.rev || 0),
+      updated_by: row.updated_by || "",
+      updated_at: row.updated_at || "",
+    },
+  }, 409);
+}
+
+export async function handleScan(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const role = auth ? auth.role : "admin";
+  const auditMode = body.audit === true;
+  const force = body.force === true;
+  if (role === "readonly" && (!auditMode || force)) {
+    return apiError("forbidden", "Read-only users can only read/export (audit catalog mode is the sole write exception).", 403);
+  }
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
   if (cached) return json(cached, 200);
@@ -68,11 +89,32 @@ export async function handleScan(request, env) {
       return apiError("bad_input", "Invalid quantity delta.", 400);
     }
   }
-  const auditMode = body.audit === true;
+  const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
+  let baseRev = 0;
+  if (hasBaseRev) {
+    baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) {
+      return apiError("bad_input", "Invalid base revision.", 400);
+    }
+  }
   const existing = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
-  if (auditMode && existing && Number(existing.deleted || 0) === 0) {
+
+  // Optimistic concurrency: clients send the rev they last saw (0 for a UPC
+  // they don't know yet). If another employee added/edited the row in the
+  // meantime, return 409 with the current product so the client can prompt:
+  // "edited/added elsewhere" -> force this add/edit or keep existing data.
+  if (hasBaseRev && !force && existing && Number(existing.deleted || 0) === 0) {
+    const currentRev = Number(existing.rev || 0);
+    if (currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return scanConflict(
+        `${upc} was already added/edited${who} on another device.`, existing,
+        dbSlug, upc, baseRev);
+    }
+  }
+  if (auditMode && !force && existing && Number(existing.deleted || 0) === 0) {
     // Audit catalog mode: existing active UPCs are ignored completely (no
     // quantity change, no timestamp bump, no lookup).
     const resp = {
@@ -84,19 +126,19 @@ export async function handleScan(request, env) {
     return json(resp);
   }
 
-  // Multi-user-safe write: one atomic upsert instead of SELECT-then-INSERT,
-  // so two employees scanning/creating the same UPC concurrently cannot hit
-  // a UNIQUE constraint error or lose an increment.
+  const actor = actorLabel(auth);
   const now = nowIso();
   const rev = await nextRev(env);
   const cols = ["db_slug", "upc", ...TEXT_FIELDS, "lookup_status", "lookup_sources",
-    "quantity_on_hand", "last_scanned_at", "created_at", "updated_at", "rev", "deleted"];
+    "quantity_on_hand", "last_scanned_at", "created_at", "updated_at",
+    "created_by", "updated_by", "rev", "deleted"];
   const placeholders = cols.map(() => "?").join(", ");
   const values = [
     dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""), "not_found", "",
-    delta, now, now, now, rev, 0,
+    delta, now, now, now, actor, actor, rev, 0,
   ];
-  if (auditMode) {
+  const auditConditional = auditMode && !force;
+  if (auditConditional) {
     // Add only when absent or previously deleted; an active row appearing
     // concurrently leaves it untouched and reports audit-ignored.
     const up = await env.DB.prepare(
@@ -105,6 +147,8 @@ export async function handleScan(request, env) {
          quantity_on_hand = excluded.quantity_on_hand,
          last_scanned_at = excluded.last_scanned_at,
          updated_at = excluded.updated_at,
+         created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
+         updated_by = excluded.updated_by,
          rev = excluded.rev,
          deleted = 0
        WHERE inventory_products.deleted = 1`
@@ -128,6 +172,8 @@ export async function handleScan(request, env) {
          quantity_on_hand = CASE WHEN inventory_products.deleted = 1 THEN excluded.quantity_on_hand ELSE inventory_products.quantity_on_hand + excluded.quantity_on_hand END,
          last_scanned_at = excluded.last_scanned_at,
          updated_at = excluded.updated_at,
+         created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
+         updated_by = excluded.updated_by,
          rev = excluded.rev,
          deleted = 0`
     ).bind(...values).run();
@@ -139,10 +185,6 @@ export async function handleScan(request, env) {
   const needLookup = !finalRow || finalRow.lookup_status !== "found";
   const lookup = { queued: false, attempted: false, found: false, source: "", had_error: false };
   if (needLookup) {
-    // Persist a per-database pending marker and return immediately; the
-    // lookup is enriched asynchronously by drainLookupQueue (request
-    // waitUntil, scheduled cron, and the UI's queue poll). The UPC + qty
-    // placeholder was already written above, so nothing can be lost.
     const qres = await env.DB.prepare(
       `INSERT OR IGNORE INTO inventory_lookup_queue
          (db_slug, upc, state, queued_at) VALUES (?, ?, 'queued', ?)`
@@ -150,21 +192,58 @@ export async function handleScan(request, env) {
     lookup.queued = true;
     if (Number(qres.meta?.changes || 0) > 0) lookup.enqueued = true;
   }
+  await logActivity(env, auth, auditMode && !force ? "audit-scan" : (force ? "scan-forced" : "scan"), {
+    db_slug: dbSlug, target: upc,
+    detail: `scanned ${upc} (qty ${finalRow ? finalRow.quantity_on_hand : delta})`,
+  });
   const resp = { product: mapProduct(finalRow), lookup };
-  if (auditMode) resp.audit = { ignored: false, added: true };
+  if (auditMode) resp.audit = { ignored: false, added: true, forced: force };
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleUpdateProduct(request, env, upc, url) {
+export async function handleUpdateProduct(request, env, upc, url, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const role = auth ? auth.role : "admin";
+  if (role === "readonly") {
+    return apiError("forbidden", "Read-only users cannot edit.", 403);
+  }
+  const suppliedEditable = EDITABLE_FIELDS.filter((key) => key in body);
+  if (role === "staff" && suppliedEditable.some((key) => key !== "quantity_on_hand")) {
+    return apiError("forbidden", "Staff can amend inventory quantities only, not product metadata.", 403);
+  }
   const dbSlug = url.searchParams.get("db") || body.db || "";
   const existing = await getProductRow(env, dbSlug, upc);
   if (!existing) return apiError("not_found", "Product not found.", 404);
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
   if (cached) return json(cached, 200);
+
+  const force = body.force === true;
+  const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
+  let baseRev = 0;
+  if (hasBaseRev) {
+    baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) {
+      return apiError("bad_input", "Invalid base revision.", 400);
+    }
+  }
+  if (hasBaseRev && !force) {
+    const currentRev = Number(existing.rev || 0);
+    if (currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return json({
+        error: "conflict",
+        message: `${upc} was edited${who} on another device.`,
+        product: mapProduct(existing),
+        conflict: {
+          db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
+          updated_by: existing.updated_by || "", updated_at: existing.updated_at || "",
+        },
+      }, 409);
+    }
+  }
 
   const cats = await loadCategories(env);
   const updates = {};
@@ -182,31 +261,32 @@ export async function handleUpdateProduct(request, env, upc, url) {
         updates[key] = n;
       }
     } else if (key === "quantity_on_hand") {
-      const s = String(body[key] ?? "").trim();
-      if (!/^\d+$/.test(s)) {
+      const qraw = String(body[key] ?? "").trim();
+      if (!/^\d+$/.test(qraw)) {
         return apiError("bad_input", "Quantity on hand must be a whole number (0 or more).", 400);
       }
-      const q = Number(s);
+      const q = Number(qraw);
       if (!Number.isSafeInteger(q) || q > 100000000) {
         return apiError("bad_input", "Quantity on hand is too large.", 400);
       }
       updates[key] = q;
     } else {
-      let s = body[key] === null || body[key] === undefined ? "" : String(body[key]);
+      let sv = body[key] === null || body[key] === undefined ? "" : String(body[key]);
       if (key === "category") {
-        if (s.trim()) {
-          const match = cats.find((c) => c.toLowerCase() === s.trim().toLowerCase());
+        if (sv.trim()) {
+          const match = cats.find((c) => c.toLowerCase() === sv.trim().toLowerCase());
           if (!match) return apiError("bad_input", "Choose a category from the preset list.", 400);
-          s = match;
+          sv = match;
         } else {
-          s = "";
+          sv = "";
         }
       }
-      updates[key] = s;
+      updates[key] = sv;
     }
   }
   if (!Object.keys(updates).length) return apiError("bad_input", "Nothing to update.", 400);
   updates.updated_at = nowIso();
+  updates.updated_by = actorLabel(auth);
   updates.rev = await nextRev(env);
   const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
   await env.DB.prepare(
@@ -215,12 +295,18 @@ export async function handleUpdateProduct(request, env, upc, url) {
   const finalRow = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
+  const action = suppliedEditable.length === 1 && suppliedEditable[0] === "quantity_on_hand"
+    ? "amend-quantity" : "edit-product";
+  await logActivity(env, auth, action, {
+    db_slug: dbSlug, target: upc,
+    detail: `${action === "amend-quantity" ? "quantity → " + updates.quantity_on_hand : "edited fields: " + suppliedEditable.join(", ")}${force ? " (forced)" : ""}`,
+  });
   const resp = { product: mapProduct(finalRow) };
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleDeleteProduct(request, env, upc, url) {
+export async function handleDeleteProduct(request, env, upc, url, auth = null) {
   const body = (await readJson(request)) || {};
   const dbSlug = url.searchParams.get("db") || body.db || "";
   const existing = await getProductRow(env, dbSlug, upc);
@@ -228,19 +314,43 @@ export async function handleDeleteProduct(request, env, upc, url) {
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
   if (cached) return json(cached, 200);
+  const force = body.force === true;
+  const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
+  if (hasBaseRev && !force) {
+    const baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) {
+      return apiError("bad_input", "Invalid base revision.", 400);
+    }
+    const currentRev = Number(existing.rev || 0);
+    if (currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return json({
+        error: "conflict",
+        message: `${upc} was edited${who} on another device.`,
+        product: mapProduct(existing),
+        conflict: {
+          db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
+          updated_by: existing.updated_by || "", updated_at: existing.updated_at || "",
+        },
+      }, 409);
+    }
+  }
   const rev = await nextRev(env);
   await env.DB.prepare(
-    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
-  ).bind(rev, nowIso(), dbSlug, upc).run();
+    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
+  ).bind(rev, nowIso(), actorLabel(auth), dbSlug, upc).run();
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).run();
+  await logActivity(env, auth, "delete-product", {
+    db_slug: dbSlug, target: upc, detail: `deleted product ${existing.title || upc}${force ? " (forced)" : ""}`,
+  });
   const resp = { ok: true, db_slug: dbSlug, upc };
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleRelookup(request, env) {
+export async function handleRelookup(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const opId = opIdFrom(request, body);

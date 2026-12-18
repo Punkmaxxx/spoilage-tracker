@@ -4,6 +4,7 @@ import {
   json, apiError, readJson, nowIso, todayInTZ, normalizeDateInput, parseQuantity,
   addDaysIso, nextRev, opIdFrom, findCachedOp, rememberOp,
 } from "./util.js";
+import { logActivity, actorLabel } from "./users.js";
 
 const ENTRY_SELECT = `
   SELECT e.*, p.title, p.brand, p.category, p.size, p.source AS product_source
@@ -24,6 +25,8 @@ export function mapEntry(row) {
     recorded_at: row.recorded_at || "",
     updated_at: row.updated_at || "",
     rev: Number(row.rev || 0),
+    created_by: row.created_by || "",
+    updated_by: row.updated_by || "",
   };
 }
 
@@ -83,7 +86,7 @@ export async function handleProductLookup(env, upc) {
   return json({ product: row });
 }
 
-export async function handleCreateEntry(request, env) {
+export async function handleCreateEntry(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const opId = opIdFrom(request, body);
@@ -110,19 +113,24 @@ export async function handleCreateEntry(request, env) {
   }
   const now = nowIso();
   const rev = await nextRev(env);
+  const actor = actorLabel(auth);
   const result = await env.DB.prepare(
     `INSERT INTO expirations (upc, expiration_date, quantity, source_db,
-                              recorded_at, updated_at, client_key, rev, deleted)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0)`)
-    .bind(upc, expDate, qty, product.source || "", now, now, rev).run();
+                              recorded_at, updated_at, client_key, rev, deleted,
+                              created_by, updated_by)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`)
+    .bind(upc, expDate, qty, product.source || "", now, now, rev, actor, actor).run();
   const id = result.meta?.last_row_id;
   const entry = await getEntry(env, id);
+  await logActivity(env, auth, "add-checkin", {
+    target: upc, detail: `checked in ${product.title || upc} · qty ${qty} · expires ${expDate}`,
+  });
   const resp = { entry };
   await rememberOp(env, opId, resp);
   return json(resp, 201);
 }
 
-export async function handleUpdateEntry(request, env, id) {
+export async function handleUpdateEntry(request, env, id, auth = null) {
   const existing = await getEntry(env, id);
   if (!existing) return apiError("not_found", "Entry not found.", 404);
   const body = await readJson(request);
@@ -130,6 +138,23 @@ export async function handleUpdateEntry(request, env, id) {
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
   if (cached) return json(cached, 200);
+  const force = body.force === true;
+  const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
+  if (hasBaseRev && !force) {
+    const baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) return apiError("bad_input", "Invalid base revision.", 400);
+    const currentRev = Number(existing.rev || 0);
+    if (currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return json({
+        error: "conflict",
+        message: `Entry #${id} was edited${who} on another device.`,
+        entry: existing,
+        conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
+                    updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
+      }, 409);
+    }
+  }
 
   const updates = {};
   const today = todayInTZ(env.STORE_TZ);
@@ -144,29 +169,53 @@ export async function handleUpdateEntry(request, env, id) {
   const keys = Object.keys(updates);
   if (!keys.length) return apiError("bad_input", "Nothing to update.", 400);
   updates.updated_at = nowIso();
+  updates.updated_by = actorLabel(auth);
   updates.rev = await nextRev(env);
   const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
   await env.DB.prepare(`UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0`)
     .bind(...Object.values(updates), Number(id)).run();
   const entry = await getEntry(env, id);
+  await logActivity(env, auth, "edit-checkin", {
+    target: entry.upc, detail: `edited entry #${id}${force ? " (forced)" : ""}: ${Object.keys(updates).filter(k => !["updated_at","updated_by","rev"].includes(k)).join(", ")}`,
+  });
   const resp = { entry };
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleDeleteEntry(request, env, id) {
+export async function handleDeleteEntry(request, env, id, auth = null) {
   const existing = await getEntry(env, id);
   if (!existing) return apiError("not_found", "Entry not found.", 404);
   const body = await readJson(request) || {};
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
   if (cached) return json(cached, 200);
+  const force = body.force === true;
+  const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
+  if (hasBaseRev && !force) {
+    const baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) return apiError("bad_input", "Invalid base revision.", 400);
+    const currentRev = Number(existing.rev || 0);
+    if (currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return json({
+        error: "conflict",
+        message: `Entry #${id} was edited${who} on another device.`,
+        entry: existing,
+        conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
+                    updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
+      }, 409);
+    }
+  }
 
   const rev = await nextRev(env);
   const now = nowIso();
   await env.DB.prepare(
-    "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ? WHERE id = ?"
-  ).bind(rev, now, Number(id)).run();
+    "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE id = ?"
+  ).bind(rev, now, actorLabel(auth), Number(id)).run();
+  await logActivity(env, auth, "delete-checkin", {
+    target: existing.upc, detail: `deleted entry #${id}${force ? " (forced)" : ""}`,
+  });
   const resp = { ok: true, id: Number(id) };
   await rememberOp(env, opId, resp);
   return json(resp);

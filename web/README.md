@@ -97,7 +97,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v6`. **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v7`. **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -125,6 +125,56 @@ POST /api/sync/inventory             bulk upsert snapshot {databases, categories
 `scripts/push_inventory.py` pushes local `barcode-inventory/databases/*.db`
 files into `/api/sync/inventory` (used to seed production; also usable as a
 local backup uploader).
+
+## Accounts, roles, attribution, activity log
+
+- **Login:** `POST /api/login {username, password}`. Usernames are matched
+  case-insensitively (`lower(username)`), passwords are case-sensitive
+  PBKDF2-SHA256 (100,000 iterations, per-user salt, constant-time compare).
+  The legacy shared admin password remains valid as username `admin`
+  (`users.legacy = 1`, compared to `APP_PASSWORD`). New/temporary-password
+  accounts return `must_change_password:true`; all API routes except
+  `/api/change-password` (and logout) are blocked with 403 until
+  `POST /api/change-password {new_password, confirm_password}` succeeds.
+  `POST /api/logout` clears the session cookie; `GET /api/session` returns
+  `{authenticated,user:{username,display_name,role,must_change_password},
+  permissions}`.
+- **Roles (`users.role` / `permissionsFor`):**
+  - `admin` — full read/write: metadata edits, deletes, DB/category management,
+    Sync Data additive push, spoilage delete, users; all scan/audit modes.
+  - `staff` — read/export + normal inventory scans, Audit catalog/Inventory,
+    spoilage check-ins and edits (no deletes, metadata edits, DB/category
+    management, relookup, Sync Data push).
+  - `readonly` — read/export only; sole write exception is inventory
+    `audit:true` (Audit catalog shelf checks); no spoilage/quantity/metadata/
+    delete/Sync Data writes. Server enforces permissions; UI disables buttons
+    and marks controls accordingly (`#userBadge` shows name + role; change
+    password via header button).
+- **Attribution:** `inventory_products` and `expirations` gained
+  `created_by`/`updated_by`; mutations write display-name actor and responses
+  include it. `activity_log` records timestamp/actor/role/action/db/target/
+  detail; `GET /api/activity?limit=N` (default 100, max 500) feeds the
+  collapsible “Recent activity / changes by user” panel in both apps.
+- **Conflicts (409):** schema already had `rev`; product/expiration update and
+  delete, and inventory scan, accept optional `base_rev`. If the current row
+  rev differs (and `force` is not true) server returns
+  `{error:"conflict", message, product|entry, conflict:{expected_rev,
+  current_rev,updated_by,updated_at}}` with status 409 and no mutation/cache
+  write. Scan also conflicts when a new UPC with `base_rev:0` was just
+  added/edited by another user. `force:true` retries at latest revision.
+  Clients show a modal “This item is being edited/added elsewhere” with
+  **Keep existing data** (default/adopt server row) and **Force this
+  add/edit**. Offline queued product PATCH strips `base_rev` so replay cannot
+  be silently dropped as a 4xx. Activity/log panels refresh on mutations and
+  every 30s.
+- **Migration:** `migrations/0004_users_attribution_conflict.sql` adds user
+  table, activity log, attribution columns, legacy `admin` row. Production D1
+  had no `d1_migrations` table; apply the file with `wrangler d1 execute
+  spoilage-tracker-db --remote --file=migrations/0004...` (local too if dev
+  schema pre-exists). User seed rows are inserted separately (never commit
+  password hashes/temp passwords).
+- **API additions:** `POST /api/change-password`, `GET /api/activity`,
+  `GET /api/users` (admin). Protected `/api/users` returns public fields only.
 
 ## Sync Data and multi-user operation
 
@@ -171,9 +221,12 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 - Logging out clears that device's cached data and outbox.
 - `Export JSON` gives a manual full snapshot; the desktop Python apps remain
   local-first SQLite copies (local backups are their own files). Desktop
-  `barcode-inventory` now has **Sync Data** manual additive push/pull/merge and
-  backed-up wipe-refresh via the endpoints above (`cloud_sync.py`, git-ignored
-  `cloud-sync.json`), but does not yet auto-poll cloud changes every 30s.
+  `barcode-inventory` has **Sync Data** manual additive push/pull/merge,
+  backed-up wipe-refresh, and a **Live Mode** toggle that turns the desktop
+  into a cloud client (disposable mirror, direct cloud scans/edits with
+  conflict Keep/Force prompts, 30s background refresh; operator/device label
+  via `cloud-sync.json` `"operator"`/`BARCODE_SYNC_ACTOR` sent as `X-Actor`).
+  Default local mode still merges additively on app exit when configured.
 
 ## Layout
 

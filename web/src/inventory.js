@@ -5,6 +5,7 @@ import {
   opIdFrom, findCachedOp, rememberOp,
 } from "./util.js";
 import { lookupProduct, normalizeBrand } from "./lookup.js";
+import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
   "title", "brand", "manufacturer", "description", "category", "gpc_category",
@@ -29,6 +30,8 @@ export function mapProduct(row) {
     created_at: row.created_at || "",
     updated_at: row.updated_at || "",
     rev: Number(row.rev || 0),
+    created_by: row.created_by || "",
+    updated_by: row.updated_by || "",
   };
   for (const f of TEXT_FIELDS) out[f] = row[f] || "";
   return out;
@@ -109,7 +112,7 @@ export async function handleInventoryState(env, url) {
   });
 }
 
-export async function handleCreateDatabase(request, env) {
+export async function handleCreateDatabase(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const opId = opIdFrom(request, body);
@@ -148,11 +151,12 @@ export async function handleCreateDatabase(request, env) {
        VALUES (?, ?, ?, ?, ?, ?, 0)`).bind(slug, label, sortOrder, now, now, rev).run();
   }
   const resp = { ok: true, database: { slug, label, sort_order: sortOrder } };
+  await logActivity(env, auth, "create-database", { db_slug: slug, target: label, detail: `created database "${label}"` });
   await rememberOp(env, opId, resp);
   return json(resp, 201);
 }
 
-export async function handleRenameDatabase(request, env, slug) {
+export async function handleRenameDatabase(request, env, slug, auth = null) {
   const db = await getDatabase(env, slug);
   if (!db) return apiError("not_found", "Database not found.", 404);
   if (slug === "default") return apiError("protected", "Default cannot be renamed.", 400);
@@ -173,11 +177,12 @@ export async function handleRenameDatabase(request, env, slug) {
     "UPDATE inventory_databases SET label = ?, updated_at = ?, rev = ? WHERE slug = ?"
   ).bind(label, nowIso(), rev, slug).run();
   const resp = { ok: true, database: { slug, label } };
+  await logActivity(env, auth, "rename-database", { db_slug: slug, target: label, detail: `renamed database to "${label}"` });
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleClearDatabase(request, env, slug) {
+export async function handleClearDatabase(request, env, slug, auth = null) {
   const db = await getDatabase(env, slug);
   if (!db) return apiError("not_found", "Database not found.", 404);
   const body = await readJson(request) || {};
@@ -187,17 +192,18 @@ export async function handleClearDatabase(request, env, slug) {
   const rev = await nextRev(env);
   const now = nowIso();
   const res = await env.DB.prepare(
-    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND deleted = 0"
-  ).bind(rev, now, slug).run();
+    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND deleted = 0"
+  ).bind(rev, now, actorLabel(auth), slug).run();
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
   ).bind(slug).run();
   const resp = { ok: true, cleared: Number(res.meta?.changes || 0) };
+  await logActivity(env, auth, "clear-database", { db_slug: slug, target: db.label, detail: `cleared ${resp.cleared} product(s)` });
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleDeleteDatabase(request, env, slug) {
+export async function handleDeleteDatabase(request, env, slug, auth = null) {
   const db = await getDatabase(env, slug);
   if (!db) return apiError("not_found", "Database not found.", 404);
   if (slug === "default") return apiError("protected", "Default cannot be deleted.", 400);
@@ -211,17 +217,18 @@ export async function handleDeleteDatabase(request, env, slug) {
     "UPDATE inventory_databases SET deleted = 1, rev = ?, updated_at = ? WHERE slug = ?"
   ).bind(rev, now, slug).run();
   await env.DB.prepare(
-    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ? WHERE db_slug = ? AND deleted = 0"
-  ).bind(rev, now, slug).run();
+    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND deleted = 0"
+  ).bind(rev, now, actorLabel(auth), slug).run();
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
   ).bind(slug).run();
   const resp = { ok: true, deleted: slug };
+  await logActivity(env, auth, "delete-database", { db_slug: slug, target: db.label, detail: `deleted database "${db.label}"` });
   await rememberOp(env, opId, resp);
   return json(resp);
 }
 
-export async function handleCopyDatabase(request, env, slug) {
+export async function handleCopyDatabase(request, env, slug, auth = null) {
   const source = await getDatabase(env, slug);
   if (!source) return apiError("not_found", "Source database not found.", 404);
   const body = await readJson(request);
@@ -251,18 +258,19 @@ export async function handleCopyDatabase(request, env, slug) {
     "gpc_category", "size", "model", "color", "image_url", "lowest_price",
     "highest_price", "currency", "serving_size", "allergens", "ingredients",
     "nutriments", "lookup_status", "lookup_sources", "quantity_on_hand",
-    "last_scanned_at", "created_at", "updated_at"];
+    "last_scanned_at", "created_at", "updated_at", "created_by", "updated_by"];
   const selectCols = cols.join(", ");
   await env.DB.prepare(
     `INSERT INTO inventory_products (db_slug, ${selectCols}, rev, deleted)
      SELECT ?, ${selectCols}, ?, 0 FROM inventory_products
      WHERE db_slug = ? AND deleted = 0`).bind(newSlug, prodRev, slug).run();
   const resp = { ok: true, database: { slug: newSlug, label, sort_order: sortOrder } };
+  await logActivity(env, auth, "copy-database", { db_slug: newSlug, target: label, detail: `copied "${source.label}" to "${label}"` });
   await rememberOp(env, opId, resp);
   return json(resp, 201);
 }
 
-export async function handleAddCategory(request, env) {
+export async function handleAddCategory(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const opId = opIdFrom(request, body);
@@ -282,6 +290,7 @@ export async function handleAddCategory(request, env) {
     "INSERT INTO inventory_categories (name, created_at, rev, deleted) VALUES (?, ?, ?, 0)"
   ).bind(name, nowIso(), rev).run();
   const resp = { ok: true, name };
+  await logActivity(env, auth, "add-category", { target: name, detail: `added category "${name}"` });
   await rememberOp(env, opId, resp);
   return json(resp, 201);
 }

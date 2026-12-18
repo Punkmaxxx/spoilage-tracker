@@ -15,11 +15,24 @@
       <h1>Barcode Inventory</h1>
       <p class="sub">Scan products into labeled aisle databases</p>
       <p class="nav-links"><a href="/">Home</a> · <a href="/spoilage/">Spoilage Tracker →</a></p>
+      <label for="loginUsername">Username</label>
+      <input id="loginUsername" type="text" autocomplete="username"
+             autocapitalize="none" spellcheck="false" placeholder="Username (e.g. Zack)" required>
       <label for="loginPassword">Password</label>
       <input id="loginPassword" type="password" autocomplete="current-password"
-             placeholder="App password" required>
+             placeholder="Password" required>
       <div id="loginError" class="error" role="alert"></div>
       <button type="submit" class="btn primary wide">Sign in</button>
+    </form>
+    <form id="changePwForm" class="login-card card hidden">
+      <h1>Set your password</h1>
+      <p id="changePwSub" class="sub">Temporary password accepted. Choose your own password to continue.</p>
+      <label for="newPassword">New password</label>
+      <input id="newPassword" type="password" autocomplete="new-password" minlength="6" required>
+      <label for="newPasswordConfirm">Confirm new password</label>
+      <input id="newPasswordConfirm" type="password" autocomplete="new-password" minlength="6" required>
+      <div id="changePwError" class="error" role="alert"></div>
+      <button type="submit" class="btn primary wide">Save password &amp; continue</button>
     </form>
   </div>
 
@@ -34,6 +47,10 @@
       </div>
       <div class="header-right">
         <div id="stats" class="stats">Loading…</div>
+        <div class="user-chip">
+          <span id="userBadge" class="user-badge"></span>
+          <button id="changePwBtn" class="link-btn" type="button">Change password</button>
+        </div>
         <button id="logoutBtn" class="link-btn" type="button">Log out</button>
       </div>
     </header>
@@ -82,6 +99,10 @@
              placeholder="UPC, product, brand, category, size">
     </div>
     <div id="notice" class="notice" aria-live="polite"></div>
+    <details id="activityPanel" class="activity-panel">
+      <summary>Recent activity / changes by user</summary>
+      <div id="activityList" class="activity-list">Loading…</div>
+    </details>
 
     <div class="table-wrap card">
       <table id="entriesTable">
@@ -251,6 +272,37 @@
           <button type="submit" class="btn primary">Add category</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Change password modal -->
+  <div id="passwordModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="passwordTitle">
+    <div class="modal-card card password-card">
+      <h2 id="passwordTitle">Change password</h2>
+      <p id="passwordWho" class="hint"></p>
+      <label for="pmNewPassword">New password</label>
+      <input id="pmNewPassword" type="password" autocomplete="new-password" minlength="6">
+      <label for="pmConfirmPassword">Confirm new password</label>
+      <input id="pmConfirmPassword" type="password" autocomplete="new-password" minlength="6">
+      <div id="pmError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="pmCancel" type="button" class="btn">Close</button>
+        <button id="pmSave" type="button" class="btn primary">Save password</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Changed-elsewhere conflict modal -->
+  <div id="conflictModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="conflictTitle">
+    <div class="modal-card card conflict-card">
+      <h2 id="conflictTitle">Changed on another device</h2>
+      <p id="conflictMessage" class="conflict-message"></p>
+      <div id="conflictMeta" class="hint"></div>
+      <div id="conflictError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="conflictKeepBtn" type="button" class="btn">Keep existing data</button>
+        <button id="conflictForceBtn" type="button" class="btn primary">Force this add/edit</button>
+      </div>
     </div>
   </div>
 

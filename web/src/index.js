@@ -1,30 +1,14 @@
 // Spoiled Rotten — unified Cloudflare Worker router (spoilage + inventory + sync).
 
 import {
-  json, apiError, readJson, SESSION_COOKIE, SESSION_TTL_SECONDS,
-  issueSession, getCookie, sessionCookieHeader,
-  hasSession, isAuthorized, timingSafeEqual, bearerToken,
+  json, apiError, readJson, SESSION_TTL_SECONDS,
+  sessionCookieHeader, timingSafeEqual, bearerToken, getAuth, permissionsFor,
 } from "./util.js";
 import * as spoilage from "./spoilage.js";
 import * as inv from "./inventory.js";
 import * as invprod from "./inventory_products.js";
 import * as sync from "./sync.js";
-
-async function handleLogin(request, env) {
-  if (!env.APP_PASSWORD || !env.SESSION_SECRET) {
-    return apiError("server_not_configured",
-      "Login is not configured yet (APP_PASSWORD / SESSION_SECRET secrets missing).", 503);
-  }
-  const body = await readJson(request);
-  if (!body || typeof body.password !== "string" ||
-      !timingSafeEqual(body.password, env.APP_PASSWORD)) {
-    return apiError("invalid_password", "Incorrect password.", 401);
-  }
-  const token = await issueSession(env);
-  return json({ ok: true }, 200, {
-    "Set-Cookie": sessionCookieHeader(request, token, SESSION_TTL_SECONDS),
-  });
-}
+import * as users from "./users.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -54,13 +38,15 @@ async function handleRunCron(request, env, ctx) {
 async function handleApi(request, env, url, ctx) {
   const method = request.method.toUpperCase();
   const path = url.pathname.replace(/\/+$/, "") || "/";
+  const forbid = (msg = "Your permission level does not allow this action.") =>
+    apiError("forbidden", msg, 403);
 
   // --- public routes -------------------------------------------------------
   if (path === "/api/health" && method === "GET") {
     return json({ ok: true, service: "spoiled-rotten", time: new Date().toISOString() });
   }
   if (path === "/api/login" && method === "POST") {
-    return handleLogin(request, env);
+    return users.handleLogin(request, env);
   }
   if (path === "/api/logout" && method === "POST") {
     return json({ ok: true }, 200, {
@@ -68,17 +54,33 @@ async function handleApi(request, env, url, ctx) {
     });
   }
   if (path === "/api/session" && method === "GET") {
-    const authed = await hasSession(request, env) ||
-      (!!env.SYNC_TOKEN && timingSafeEqual(bearerToken(request), env.SYNC_TOKEN));
-    return json({ authenticated: authed });
+    return users.handleSession(request, env);
   }
   if (path === "/api/run-cron" && (method === "GET" || method === "POST")) {
     return handleRunCron(request, env, ctx);
   }
 
   // --- everything below needs a session cookie or the machine SYNC_TOKEN ----
-  if (!(await isAuthorized(request, env))) {
+  const auth = await getAuth(request, env);
+  if (!auth) {
     return apiError("unauthorized", "Login required.", 401);
+  }
+  if (auth.must_change_password) {
+    if (path === "/api/change-password" && method === "POST") {
+      return users.handleChangePassword(request, env, auth);
+    }
+    return apiError("must_change_password",
+      "Set a new password before using the tools.", 403);
+  }
+  if (path === "/api/change-password" && method === "POST") {
+    return users.handleChangePassword(request, env, auth);
+  }
+  if (path === "/api/activity" && method === "GET") {
+    return users.handleActivityList(env, url);
+  }
+  if (path === "/api/users" && method === "GET") {
+    if (!auth.permissions.canManageUsers) return forbid();
+    return users.handleListUsers(env);
   }
 
   // --- spoilage -------------------------------------------------------------
@@ -88,13 +90,20 @@ async function handleApi(request, env, url, ctx) {
     return spoilage.handleListEntries(env, url);
   }
   if (path === "/api/expirations" && method === "POST") {
-    return spoilage.handleCreateEntry(request, env);
+    if (!auth.permissions.canWriteSpoilage) return forbid();
+    return spoilage.handleCreateEntry(request, env, auth);
   }
   const expMatch = /^\/api\/expirations\/(\d+)$/.exec(path);
   if (expMatch) {
     const id = Number(expMatch[1]);
-    if (method === "PATCH") return spoilage.handleUpdateEntry(request, env, id);
-    if (method === "DELETE") return spoilage.handleDeleteEntry(request, env, id);
+    if (method === "PATCH") {
+      if (!auth.permissions.canWriteSpoilage) return forbid();
+      return spoilage.handleUpdateEntry(request, env, id, auth);
+    }
+    if (method === "DELETE") {
+      if (!auth.permissions.canDeleteSpoilage) return forbid();
+      return spoilage.handleDeleteEntry(request, env, id, auth);
+    }
     return apiError("method_not_allowed", "Method not allowed.", 405);
   }
   if (path.startsWith("/api/products/") && method === "GET") {
@@ -108,21 +117,23 @@ async function handleApi(request, env, url, ctx) {
     return inv.handleInventoryState(env, url);
   }
   if (path === "/api/inventory/databases" && method === "POST") {
-    return inv.handleCreateDatabase(request, env);
+    if (!auth.permissions.canManageDatabases) return forbid();
+    return inv.handleCreateDatabase(request, env, auth);
   }
   if (path === "/api/inventory/categories" && method === "POST") {
-    return inv.handleAddCategory(request, env);
+    if (!auth.permissions.canAddCategory) return forbid();
+    return inv.handleAddCategory(request, env, auth);
   }
   if (path === "/api/inventory/scan" && method === "POST") {
-    const resp = await invprod.handleScan(request, env);
+    const resp = await invprod.handleScan(request, env, auth);
     if (resp.ok && ctx && typeof ctx.waitUntil === "function") {
-      // Start draining the per-database lookup queue right after replying.
       ctx.waitUntil(invprod.drainLookupQueue(env, { limit: 1 }));
     }
     return resp;
   }
   if (path === "/api/inventory/relookup" && method === "POST") {
-    return invprod.handleRelookup(request, env);
+    if (!auth.permissions.canRelookup) return forbid();
+    return invprod.handleRelookup(request, env, auth);
   }
   if (path === "/api/inventory/queue" && method === "GET") {
     return invprod.handleQueueStatus(env);
@@ -134,17 +145,26 @@ async function handleApi(request, env, url, ctx) {
   if (dbMatch) {
     const slug = decodeURIComponent(dbMatch[1]);
     const action = dbMatch[2] || "";
-    if (action === "clear" && method === "POST") return inv.handleClearDatabase(request, env, slug);
-    if (action === "copy" && method === "POST") return inv.handleCopyDatabase(request, env, slug);
-    if (!action && method === "PATCH") return inv.handleRenameDatabase(request, env, slug);
-    if (!action && method === "DELETE") return inv.handleDeleteDatabase(request, env, slug);
+    if ((action === "clear" && method === "POST") ||
+        (action === "copy" && method === "POST") ||
+        (!action && method === "PATCH") ||
+        (!action && method === "DELETE")) {
+      if (!auth.permissions.canManageDatabases) return forbid();
+    }
+    if (action === "clear" && method === "POST") return inv.handleClearDatabase(request, env, slug, auth);
+    if (action === "copy" && method === "POST") return inv.handleCopyDatabase(request, env, slug, auth);
+    if (!action && method === "PATCH") return inv.handleRenameDatabase(request, env, slug, auth);
+    if (!action && method === "DELETE") return inv.handleDeleteDatabase(request, env, slug, auth);
     return apiError("method_not_allowed", "Method not allowed.", 405);
   }
   const prodMatch = /^\/api\/inventory\/products\/([^/]+)$/.exec(path);
   if (prodMatch) {
     const upc = decodeURIComponent(prodMatch[1]);
-    if (method === "PATCH") return invprod.handleUpdateProduct(request, env, upc, url);
-    if (method === "DELETE") return invprod.handleDeleteProduct(request, env, upc, url);
+    if (method === "PATCH") return invprod.handleUpdateProduct(request, env, upc, url, auth);
+    if (method === "DELETE") {
+      if (!auth.permissions.canDeleteInventory) return forbid();
+      return invprod.handleDeleteProduct(request, env, upc, url, auth);
+    }
     return apiError("method_not_allowed", "Method not allowed.", 405);
   }
 
@@ -153,13 +173,15 @@ async function handleApi(request, env, url, ctx) {
     return sync.handleSyncChanges(env, url);
   }
   if (path === "/api/sync/inventory" && method === "POST") {
-    return sync.handleSyncInventory(request, env);
+    if (!auth.permissions.canSyncWrite) return forbid();
+    return sync.handleSyncInventory(request, env, auth);
   }
   if (path === "/api/sync/inventory/export" && method === "GET") {
     return sync.handleSyncInventoryExport(env);
   }
   if (path === "/api/sync/inventory/add" && method === "POST") {
-    return sync.handleSyncInventoryAdd(request, env);
+    if (!auth.permissions.canSyncWrite) return forbid();
+    return sync.handleSyncInventoryAdd(request, env, auth);
   }
 
   return apiError("not_found", "API route not found.", 404);

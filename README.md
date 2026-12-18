@@ -88,7 +88,17 @@ One Cloudflare Worker + D1 backend now serves both apps:
   **Multi-user rule:** the whole system (inventory + spoilage + D1) is meant
   for multiple employees at once; web apps auto-refresh cloud state every 30s
   and cloud scans use atomic upserts/additive sync so concurrent writes do not
-  collide or overwrite each other.
+  collide or overwrite each other. **Named accounts:** login uses
+  username (case-insensitive) + password (case-sensitive); three roles —
+  Admin (full read/write/manage), Staff (read + inventory scans/count
+  amendments + catalog audit + spoilage check-ins/edits, no metadata/delete/
+  DB management), Read-only (read/export only; sole write exception is Audit
+  catalog mode shelf scans). New accounts use a temporary password and must set
+  their own password at first login; Change password is in the header.
+  Product/expiration edits use optimistic `base_rev` checks and show a
+  “This item is being edited/added elsewhere” prompt with **Keep existing
+  data** (default) or **Force this add/edit**; activity log shows who changed
+  what.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the
   active inventory databases, so inventory additions are immediately available

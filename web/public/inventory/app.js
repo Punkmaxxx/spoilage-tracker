@@ -49,6 +49,9 @@
     auditMode: false,
     inventoryAuditMode: false,
     offlineMode: false,
+    user: null,
+    permissions: null,
+    role: "readonly",
   };
   const el = {};
   let noticeTimer = null;
@@ -57,6 +60,11 @@
   let inventoryAudit = null;
   let auditKeyRun = { lastT: 0, digits: [], startValue: "", scanner: false, scannerDigits: [] };
   let syncBusy = false;
+  let pendingConflict = null;
+  let activityTimer = null;
+  const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfManufacturer", "pfCategory",
+    "pfGpc", "pfSize", "pfModel", "pfColor", "pfImage", "pfServing", "pfCurrency",
+    "pfLowest", "pfHighest", "pfAllergens", "pfDescription", "pfIngredients", "pfNutriments"];
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -81,11 +89,170 @@
       const msg = (data && (data.message || data.error)) || `Request failed (${res.status})`;
       const err = new Error(msg);
       err.status = res.status;
+      err.data = data;
+      if (data && data.error === "conflict") err.conflict = data;
       if (res.status === 401 && path !== "/api/login") showLoginView();
+      if (res.status === 403 && data && data.error === "must_change_password" && path !== "/api/login") {
+        showChangePasswordView({ must_change_password: true, user: state.user || {}, permissions: state.permissions });
+      }
       throw err;
     }
     return data;
   }
+
+  function defaultPermissions(role) {
+    const r = role || "readonly";
+    return {
+      role: r, canRead: true, canExport: true,
+      canManageDatabases: r === "admin", canAddCategory: r === "admin",
+      canEditProductMetadata: r === "admin", canDeleteInventory: r === "admin",
+      canRelookup: r === "admin", canSyncWrite: r === "admin", canManageUsers: r === "admin",
+      canWriteInventory: r === "admin" || r === "staff",
+      canAmendInventory: r === "admin" || r === "staff",
+      canAuditCatalog: true, canAuditInventory: r === "admin" || r === "staff",
+      canWriteSpoilage: r === "admin" || r === "staff", canDeleteSpoilage: r === "admin",
+    };
+  }
+
+  function roleLabel(role) {
+    return role === "admin" ? "Admin (read/write)" : (role === "staff" ? "Staff (stock)" : "Read-only");
+  }
+
+  function applyIdentity(data) {
+    const u = (data && data.user) || {};
+    state.user = u;
+    state.role = u.role || (data && data.permissions && data.permissions.role) || "readonly";
+    state.permissions = (data && data.permissions) || defaultPermissions(state.role);
+    try {
+      localStorage.setItem("spoilage_identity_v1", JSON.stringify({ user: state.user, permissions: state.permissions }));
+    } catch (_) {}
+    if (el.userBadge) {
+      el.userBadge.textContent = `${u.display_name || u.username || "User"} · ${roleLabel(state.role)}`;
+    }
+    applyPermissions();
+  }
+
+  function applyPermissions() {
+    const p = state.permissions || defaultPermissions(state.role);
+    if (el.newDbBtn) el.newDbBtn.disabled = !p.canManageDatabases;
+    if (el.manageDbBtn) el.manageDbBtn.disabled = !p.canManageDatabases;
+    if (el.addCatBtn) el.addCatBtn.disabled = !p.canAddCategory;
+    if (el.syncDataBtn) {
+      el.syncDataBtn.disabled = !p.canSyncWrite;
+      el.syncDataBtn.title = p.canSyncWrite ? "Sync local catalog copy with the cloud catalog" : "Admin permission required";
+    }
+    if (el.inventoryAuditBtn) el.inventoryAuditBtn.disabled = !p.canAuditInventory;
+    if (el.auditBtn) el.auditBtn.disabled = !p.canAuditCatalog;
+    if (el.scanInput) {
+      el.scanInput.placeholder = p.canWriteInventory
+        ? "Scan barcode or type digits + Enter"
+        : "Read-only: enable Audit catalog mode to scan a shelf";
+    }
+    updateActionButtons();
+  }
+
+  function upsertLocalProduct(product, select = false) {
+    if (!product) return;
+    if (product.db_slug && product.db_slug !== state.dbSlug) return;
+    const idx = state.products.findIndex((p) => p.upc === product.upc);
+    if (idx >= 0) state.products[idx] = product;
+    else state.products.unshift(product);
+    if (select) state.selectedUpc = product.upc;
+    recomputeStats();
+    render();
+    cacheState(state.dbSlug);
+  }
+
+  async function loadActivity() {
+    if (!state.authed || !el.activityList) return;
+    try {
+      const data = await api("/api/activity?limit=30");
+      const entries = data.entries || [];
+      el.activityList.textContent = "";
+      if (!entries.length) {
+        const div = document.createElement("div");
+        div.className = "hint";
+        div.textContent = "No activity recorded yet.";
+        el.activityList.appendChild(div);
+        return;
+      }
+      for (const e of entries) {
+        const div = document.createElement("div");
+        div.className = "activity-entry";
+        const when = e.at ? new Date(e.at).toLocaleString() : "";
+        const where = e.db_slug ? ` [${e.db_slug}]` : "";
+        const target = e.target ? ` ${e.target}` : "";
+        div.textContent = `${when} · ${e.actor || "unknown"} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
+        el.activityList.appendChild(div);
+      }
+    } catch (_) { /* activity log is non-critical */ }
+  }
+
+  function scheduleActivityRefresh() {
+    clearTimeout(activityTimer);
+    activityTimer = setTimeout(loadActivity, 1000);
+  }
+
+  function renderConflictPrompt(data) {
+    const c = data.conflict || {};
+    const prod = data.product || data.entry || {};
+    el.conflictMessage.textContent = data.message || "This item is being edited/added elsewhere.";
+    const bits = [];
+    if (prod.title) bits.push(prod.title);
+    if (prod.upc || c.upc) bits.push(`UPC ${prod.upc || c.upc}`);
+    if (c.updated_by) bits.push(`last changed by ${c.updated_by}`);
+    if (c.current_rev !== undefined && c.expected_rev !== undefined) {
+      bits.push(`rev ${c.expected_rev} → ${c.current_rev}`);
+    }
+    el.conflictMeta.textContent = bits.join(" · ");
+    el.conflictError.textContent = "";
+  }
+
+  function resolveConflict(data, handlers) {
+    pendingConflict = { data, onForce: handlers.onForce, onKeep: handlers.onKeep };
+    state.modal = "conflict";
+    renderConflictPrompt(data);
+    el.conflictKeepBtn.disabled = false;
+    el.conflictForceBtn.disabled = false;
+    showModal(el.conflictModal);
+  }
+
+  async function chooseConflict(choice) {
+    if (!pendingConflict) return;
+    const ctx = pendingConflict;
+    el.conflictError.textContent = "";
+    el.conflictKeepBtn.disabled = true;
+    el.conflictForceBtn.disabled = true;
+    try {
+      if (choice === "force") await ctx.onForce(ctx.data);
+      else await ctx.onKeep(ctx.data);
+      pendingConflict = null;
+      el.conflictModal.classList.add("hidden");
+      if (state.modal === "conflict") {
+        state.modal = null;
+        state.editing = null;
+        document.body.classList.remove("modal-open");
+      }
+      if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+      scheduleActivityRefresh();
+      if (state.scanQueue.length && !state.scanning) processQueue();
+      else if (state.authed && navigator.onLine && !state.offlineMode && !state.modal) {
+        loadState(state.dbSlug).catch(() => {});
+      }
+    } catch (err) {
+      if (err && err.status === 409 && err.conflict) {
+        ctx.data = err.conflict;
+        renderConflictPrompt(err.conflict);
+        el.conflictError.textContent = "Changed again on another device — choose again.";
+      } else {
+        el.conflictError.textContent = (err && err.message) || "Conflict action failed.";
+      }
+      el.conflictKeepBtn.disabled = false;
+      el.conflictForceBtn.disabled = false;
+    }
+  }
+
+  function renderActivityEntry(entry) { return entry || ""; }
 
   function notice(message, isError = false) {
     el.notice.textContent = message || "";
@@ -325,8 +492,12 @@
 
   function updateActionButtons() {
     const exists = state.products.some((p) => p.upc === state.selectedUpc);
-    el.editBtn.disabled = !exists;
-    el.deleteBtn.disabled = !exists;
+    const p = state.permissions || defaultPermissions(state.role);
+    const canEdit = p.canEditProductMetadata || p.canAmendInventory;
+    el.editBtn.disabled = !exists || !canEdit;
+    el.deleteBtn.disabled = !exists || !p.canDeleteInventory;
+    el.editBtn.title = canEdit ? "" : "Your permission level cannot edit products";
+    el.deleteBtn.title = p.canDeleteInventory ? "" : "Admin permission required to delete";
   }
 
   function categoryOptionsFor(product) {
@@ -336,12 +507,18 @@
   }
 
   async function applyInlineCategory(product, selectEl) {
+    const p = state.permissions || defaultPermissions(state.role);
     const newCategory = selectEl.value;
     const oldCategory = product.category || "";
     if (newCategory === oldCategory) return;
+    if (!p.canEditProductMetadata) {
+      selectEl.value = oldCategory;
+      notice("Your permission level cannot edit product categories.", true);
+      return;
+    }
     selectEl.disabled = true;
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
-    const body = { category: newCategory, op_id: opId() };
+    const body = { category: newCategory, op_id: opId(), base_rev: Number(product.rev || 0) };
     try {
       const data = await api(path, { method: "PATCH", body });
       replaceProduct(data.product);
@@ -349,11 +526,33 @@
       notice(`Category for ${product.title || product.upc}: ${data.product.category || "(none)"}`);
     } catch (err) {
       if (err && err.offline) {
-        queueOp("PATCH", path, body);
+        queueOp("PATCH", path, { category: newCategory, op_id: opId() });
         const updated = { ...product, category: newCategory, updated_at: new Date().toISOString() };
         replaceProduct(updated);
         cacheState(state.dbSlug);
         notice(`Category saved offline for ${product.title || product.upc}; will sync.`);
+        return;
+      }
+      if (err && err.status === 409 && err.conflict) {
+        const conflict = err.conflict;
+        resolveConflict(conflict, {
+          onForce: async (cd) => {
+            const retry = await api(path, { method: "PATCH", body: {
+              category: newCategory, op_id: opId(),
+              base_rev: cd.conflict.current_rev, force: true,
+            }});
+            replaceProduct(retry.product);
+            cacheState(state.dbSlug);
+            notice(`Category updated (forced) for ${product.title || product.upc}: ${retry.product.category || "(none)"}`);
+          },
+          onKeep: async (cd) => {
+            replaceProduct(cd.product);
+            cacheState(state.dbSlug);
+            notice(`Kept existing data for ${product.upc} — category “${cd.product.category || "(none)"}” kept.`, true);
+          },
+        });
+        selectEl.disabled = false;
+        selectEl.value = (conflict.product && conflict.product.category) || oldCategory;
         return;
       }
       selectEl.disabled = false;
@@ -416,6 +615,9 @@
         sel.appendChild(opt);
       }
       sel.value = p.category || "";
+      const perms = state.permissions || defaultPermissions(state.role);
+      sel.disabled = !perms.canEditProductMetadata;
+      if (sel.disabled) sel.title = "Admin permission required to edit categories";
       sel.addEventListener("click", (ev) => ev.stopPropagation());
       sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
       sel.addEventListener("dblclick", (ev) => ev.stopPropagation());
@@ -449,6 +651,7 @@
     renderTable(filteredProducts());
     updateStats();
     updateActionButtons();
+    if (state.authed) scheduleActivityRefresh();
   }
 
   async function loadState(wantedSlug) {
@@ -512,7 +715,7 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal]) {
       if (m) m.classList.add("hidden");
     }
     state.modal = null;
@@ -545,14 +748,21 @@
   }
 
   function openProductModal(product) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
+      notice("Your permission level cannot edit products.", true);
+      return;
+    }
     state.modal = "product";
     state.editing = product;
-    el.productModalTitle.textContent = "Product details";
+    el.productModalTitle.textContent = perms.canEditProductMetadata ? "Product details" : "Amend quantity";
     el.productModalUpc.textContent = `UPC/EAN  ${product.upc}`;
     el.productModalMeta.textContent =
       `Lookup: ${product.lookup_status || "not_found"}` +
       (product.lookup_sources ? ` (${product.lookup_sources})` : "") +
-      ` · DB: ${product.db_slug}`;
+      ` · DB: ${product.db_slug}` +
+      (product.updated_by ? ` · last edited by ${product.updated_by}` : "") +
+      ` · rev ${product.rev ?? 0}`;
     for (const [key, id] of FORM_FIELDS) el[id].value = product[key] || "";
     el.pfQuantity.value = String(product.quantity_on_hand ?? 0);
     el.pfLowest.value = product.lowest_price === null || product.lowest_price === undefined
@@ -560,9 +770,13 @@
     el.pfHighest.value = product.highest_price === null || product.highest_price === undefined
       ? "" : String(product.highest_price);
     categorySelectValue(product.category || "");
+    for (const id of METADATA_FIELD_IDS) el[id].disabled = !perms.canEditProductMetadata;
+    el.pfQuantity.disabled = !perms.canAmendInventory;
+    el.pfRelookupBtn.classList.toggle("hidden", !perms.canRelookup);
+    el.pfSaveBtn.disabled = !(perms.canEditProductMetadata || perms.canAmendInventory);
     el.pfError.textContent = "";
     showModal(el.productModal);
-    setTimeout(() => el.pfTitle.focus(), 30);
+    setTimeout(() => (perms.canEditProductMetadata ? el.pfTitle : el.pfQuantity).focus(), 30);
   }
 
   function editProduct(upc) {
@@ -591,50 +805,85 @@
     ev.preventDefault();
     const product = state.editing;
     if (!product) return;
-    const body = { op_id: opId() };
-    for (const [key, id] of FORM_FIELDS) body[key] = el[id].value;
-    body.category = el.pfCategory.value;
-    const qty = el.pfQuantity.value.trim();
-    if (!/^\d+$/.test(qty)) {
-      el.pfError.textContent = "Quantity on hand must be a whole number (0 or more).";
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
+      el.pfError.textContent = "Your permission level cannot edit products.";
       return;
     }
-    body.quantity_on_hand = qty;
-    for (const [key, inputEl] of [["lowest_price", el.pfLowest], ["highest_price", el.pfHighest]]) {
-      const raw = inputEl.value.trim();
-      if (raw === "") {
-        body[key] = null;
-      } else {
-        const n = Number(raw);
-        if (!Number.isFinite(n)) {
-          el.pfError.textContent = `${key.replace(/_/g, " ")} must be a number.`;
-          return;
+    const body = { op_id: opId(), base_rev: Number(product.rev || 0) };
+    if (perms.canEditProductMetadata) {
+      for (const [key, id] of FORM_FIELDS) body[key] = el[id].value;
+      body.category = el.pfCategory.value;
+      for (const [key, inputEl] of [["lowest_price", el.pfLowest], ["highest_price", el.pfHighest]]) {
+        const raw = inputEl.value.trim();
+        if (raw === "") {
+          body[key] = null;
+        } else {
+          const n = Number(raw);
+          if (!Number.isFinite(n)) {
+            el.pfError.textContent = `${key.replace(/_/g, " ")} must be a number.`;
+            return;
+          }
+          body[key] = n;
         }
-        body[key] = n;
       }
     }
+    if (perms.canAmendInventory) {
+      const qty = el.pfQuantity.value.trim();
+      if (!/^\d+$/.test(qty)) {
+        el.pfError.textContent = "Quantity on hand must be a whole number (0 or more).";
+        return;
+      }
+      body.quantity_on_hand = qty;
+    }
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
+    const applySaved = (data) => {
+      replaceProduct(data.product);
+      cacheState(state.dbSlug);
+      closeModal();
+      notice(`Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand})` +
+        (data.product.updated_by ? ` by ${data.product.updated_by}.` : "."));
+    };
     el.pfSaveBtn.disabled = true;
     try {
       const data = await api(path, { method: "PATCH", body });
-      replaceProduct(data.product);
-      closeModal();
-      cacheState(state.dbSlug);
-      notice(`Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand}).`);
+      applySaved(data);
     } catch (err) {
       if (err && err.offline) {
-        queueOp("PATCH", path, body);
+        const offlineBody = { ...body, op_id: opId() };
+        delete offlineBody.base_rev;
+        delete offlineBody.force;
+        queueOp("PATCH", path, offlineBody);
         const updated = { ...product };
-        for (const [key] of FORM_FIELDS) updated[key] = body[key];
-        updated.category = body.category;
-        updated.quantity_on_hand = Number(body.quantity_on_hand);
-        updated.lowest_price = body.lowest_price;
-        updated.highest_price = body.highest_price;
+        if (perms.canEditProductMetadata) {
+          for (const [key] of FORM_FIELDS) updated[key] = body[key];
+          updated.category = body.category;
+          updated.lowest_price = body.lowest_price;
+          updated.highest_price = body.highest_price;
+        }
+        if (perms.canAmendInventory) updated.quantity_on_hand = Number(body.quantity_on_hand);
         updated.updated_at = new Date().toISOString();
         replaceProduct(updated);
         closeModal();
         cacheState(state.dbSlug);
         notice("Saved offline — product update queued for sync.");
+        return;
+      }
+      if (err && err.status === 409 && err.conflict) {
+        const conflict = err.conflict;
+        resolveConflict(conflict, {
+          onForce: async (cd) => {
+            const retryBody = { ...body, op_id: opId(), base_rev: Number(cd.conflict.current_rev || 0), force: true };
+            const retry = await api(path, { method: "PATCH", body: retryBody });
+            applySaved(retry);
+          },
+          onKeep: async (cd) => {
+            replaceProduct(cd.product);
+            cacheState(state.dbSlug);
+            closeModal();
+            notice(`Kept existing data for ${product.upc} (last edited by ${cd.conflict.updated_by || "another device"}).`, true);
+          },
+        });
         return;
       }
       el.pfError.textContent = err.message || "Could not save the product.";
@@ -646,6 +895,11 @@
   async function relookupCurrent() {
     const product = state.editing;
     if (!product) return;
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canRelookup) {
+      el.pfError.textContent = "Admin permission required for re-lookup.";
+      return;
+    }
     el.pfError.textContent = "";
     el.pfRelookupBtn.disabled = true;
     try {
@@ -677,6 +931,11 @@
   }
 
   async function deleteSelected() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canDeleteInventory) {
+      notice("Admin permission is required to delete products.", true);
+      return;
+    }
     if (!state.selectedUpc) {
       notice("Select a product to delete.", true);
       return;
@@ -686,24 +945,41 @@
     const label = `${p.title || "(no title)"} — UPC ${p.upc} (qty ${p.quantity_on_hand})`;
     if (!window.confirm(`Delete this product from "${state.dbSlug}"?\n\n${label}`)) return;
     const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(state.dbSlug)}`;
-    const body = { db: state.dbSlug, op_id: opId() };
-    try {
-      await api(path, { method: "DELETE", body });
+    const body = { db: state.dbSlug, op_id: opId(), base_rev: Number(p.rev || 0) };
+    const applyDeleted = () => {
       state.products = state.products.filter((x) => x.upc !== p.upc);
       state.selectedUpc = null;
       recomputeStats();
       render();
       cacheState(state.dbSlug);
       notice(`Deleted ${p.title || p.upc} from ${state.dbSlug}.`);
+    };
+    try {
+      await api(path, { method: "DELETE", body });
+      applyDeleted();
     } catch (err) {
       if (err && err.offline) {
-        queueOp("DELETE", path, body);
-        state.products = state.products.filter((x) => x.upc !== p.upc);
-        state.selectedUpc = null;
-        recomputeStats();
-        render();
-        cacheState(state.dbSlug);
+        queueOp("DELETE", path, { db: state.dbSlug, op_id: opId() });
+        applyDeleted();
         notice(`Deleted ${p.title || p.upc} offline — will sync.`);
+        return;
+      }
+      if (err && err.status === 409 && err.conflict) {
+        const conflict = err.conflict;
+        resolveConflict(conflict, {
+          onForce: async (cd) => {
+            await api(path, { method: "DELETE", body: {
+              db: state.dbSlug, op_id: opId(),
+              base_rev: Number(cd.conflict.current_rev || 0), force: true,
+            }});
+            applyDeleted();
+          },
+          onKeep: async (cd) => {
+            replaceProduct(cd.product);
+            cacheState(state.dbSlug);
+            notice(`Delete cancelled — kept data edited by ${cd.conflict.updated_by || "another device"}.`, true);
+          },
+        });
         return;
       }
       notice(`Delete failed: ${err.message}`, true);
@@ -931,7 +1207,8 @@
     el.inventoryAuditMeta.textContent = `${product.title || "(unknown product)"} · ${parts.join(" · ")}`;
     el.inventoryAuditError.textContent = "";
     el.inventoryAuditQty.value = String(product.quantity_on_hand ?? 0);
-    inventoryAudit = { upc: product.upc, dbSlug: state.dbSlug, timer: null };
+    inventoryAudit = { upc: product.upc, dbSlug: state.dbSlug,
+      base_rev: Number(product.rev || 0), timer: null };
     resetAuditKeyRun();
     state.modal = "inventoryAudit";
     showModal(el.inventoryAuditModal);
@@ -955,7 +1232,7 @@
     try {
       const data = await api(path, {
         method: "PATCH",
-        body: { quantity_on_hand: value, op_id: opId() },
+        body: { quantity_on_hand: value, op_id: opId(), base_rev: Number(item.base_rev || 0) },
       });
       if (state.dbSlug === item.dbSlug) {
         const idx = state.products.findIndex((p) => p.upc === item.upc);
@@ -969,8 +1246,35 @@
       notice(`Audit inventory: ${label} — stock saved as ${value} units${suffix}.`);
     } catch (err) {
       if (err && err.offline) {
-        queueOp("PATCH", path, { quantity_on_hand: value });
+        queueOp("PATCH", path, { quantity_on_hand: value, op_id: opId() });
         notice(`Offline — audit inventory: ${label} stock ${value} saved locally; will sync.`, true);
+      } else if (err && err.status === 409 && err.conflict) {
+        const conflict = err.conflict;
+        resolveConflict(conflict, {
+          onForce: async (cd) => {
+            const retry = await api(path, { method: "PATCH", body: {
+              quantity_on_hand: value, op_id: opId(),
+              base_rev: Number(cd.conflict.current_rev || 0), force: true,
+            }});
+            if (state.dbSlug === item.dbSlug) {
+              const idx = state.products.findIndex((p) => p.upc === item.upc);
+              if (idx >= 0) state.products[idx] = retry.product;
+              recomputeStats();
+              render();
+              cacheState(state.dbSlug);
+            }
+            const suffix = reason === "timeout" ? " (auto-saved after 5s)"
+              : (reason === "scan" ? " (saved before next scan)" : "");
+            notice(`Audit inventory (forced): ${label} — stock saved as ${value} units${suffix}.`);
+          },
+          onKeep: async (cd) => {
+            if (cd.product && state.dbSlug === item.dbSlug) {
+              replaceProduct(cd.product);
+              cacheState(state.dbSlug);
+            }
+            notice(`Kept existing stock for ${item.upc}: ${cd.product ? cd.product.quantity_on_hand : prevQty} units (changed by ${cd.conflict.updated_by || "another device"}).`, true);
+          },
+        });
       } else {
         if (target && state.dbSlug === item.dbSlug) {
           const cur = state.products.find((p) => p.upc === item.upc);
@@ -1020,19 +1324,67 @@
       notice("Create or select a database first.", true);
       return;
     }
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (state.role === "readonly" && !state.auditMode) {
+      notice("Read-only accounts can only scan in Audit catalog mode (shelf audit).", true);
+      return;
+    }
+    const dbLabel = ((state.databases.find((d) => d.slug === state.dbSlug) || {}).label) || state.dbSlug;
+    const known = state.products.find((p) => p.upc === upc);
     if (state.inventoryAuditMode) {
-      const dbLabel = ((state.databases.find((d) => d.slug === state.dbSlug) || {}).label) || state.dbSlug;
-      const product = state.products.find((p) => p.upc === upc);
-      if (!product) {
+      if (!perms.canAuditInventory) {
+        notice("Your permission level cannot use Audit inventory mode.", true);
+        return;
+      }
+      if (!known) {
         notice(`Audit inventory: ${upc} not in ${dbLabel} — add it with Audit catalog mode first.`, true);
         return;
       }
-      openInventoryAuditPopup(product);
+      openInventoryAuditPopup(known);
       return;
     }
-    state.scanQueue.push({ upc, db: state.dbSlug, audit: state.auditMode });
+    state.scanQueue.push({
+      upc, db: state.dbSlug, audit: state.auditMode,
+      base_rev: known ? Number(known.rev || 0) : 0,
+    });
     updateQueueHint();
     if (!state.scanning) processQueue();
+  }
+
+  function applyScanSuccess(item, data) {
+    const product = data.product;
+    const auditIgnored = Boolean(data.audit && data.audit.ignored);
+    if (auditIgnored) {
+      if (product) upsertLocalProduct(product, false);
+      notice(`Audit: ${item.upc} already in ${item.db} — ignored (qty unchanged).`);
+      return;
+    }
+    if (item.db === state.dbSlug) {
+      const idx = state.products.findIndex((p) => p.upc === item.upc);
+      if (idx >= 0) state.products[idx] = product;
+      else state.products.unshift(product);
+      state.selectedUpc = item.upc;
+      recomputeStats();
+      render();
+      cacheState(state.dbSlug);
+    }
+    let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
+    if (data.audit && data.audit.added) msg = "Audit: new UPC added — " + msg;
+    if (data.audit && data.audit.forced) msg += " (forced)";
+    if (data.lookup && data.lookup.queued) {
+      if (item.db === state.dbSlug) state.queuedCurrent = true;
+      msg += " · lookup queued";
+      scheduleQueuePoll(250);
+    } else if (data.lookup && data.lookup.attempted) {
+      msg += data.lookup.found
+        ? ` · found via ${data.lookup.source}`
+        : (data.lookup.had_error
+          ? " · lookup unavailable — saved as not found"
+          : " · not found online — saved");
+    }
+    const warnCheck = !gtinValid(item.upc) && item.upc.length >= 8 && item.upc.length <= 14;
+    notice((warnCheck ? "⚠ check digit invalid — " : "") + msg,
+      Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
   }
 
   async function processQueue() {
@@ -1043,42 +1395,32 @@
         const item = state.scanQueue.shift();
         updateQueueHint();
         try {
-          const data = await api("/api/inventory/scan", {
-            method: "POST",
-            body: { db: item.db, upc: item.upc, op_id: opId(), audit: Boolean(item.audit) },
-          });
-          const product = data.product;
-          const auditIgnored = Boolean(data.audit && data.audit.ignored);
-          if (auditIgnored) {
-            notice(`Audit: ${item.upc} already in ${item.db} — ignored (qty unchanged).`);
-          } else {
-            if (item.db === state.dbSlug) {
-              const idx = state.products.findIndex((p) => p.upc === item.upc);
-              if (idx >= 0) state.products[idx] = product;
-              else state.products.unshift(product);
-              state.selectedUpc = item.upc;
-              recomputeStats();
-              render();
-              cacheState(state.dbSlug);
-            }
-            let msg = `${item.upc} — ${product.title || "(unknown)"} · qty ${product.quantity_on_hand}`;
-            if (data.audit && data.audit.added) msg = "Audit: new UPC added — " + msg;
-            if (data.lookup && data.lookup.queued) {
-              if (item.db === state.dbSlug) state.queuedCurrent = true;
-              msg += " · lookup queued";
-              scheduleQueuePoll(250);
-            } else if (data.lookup && data.lookup.attempted) {
-              msg += data.lookup.found
-                ? ` · found via ${data.lookup.source}`
-                : (data.lookup.had_error
-                  ? " · lookup unavailable — saved as not found"
-                  : " · not found online — saved");
-            }
-            const warnCheck = !gtinValid(item.upc) && item.upc.length >= 8 && item.upc.length <= 14;
-            notice((warnCheck ? "⚠ check digit invalid — " : "") + msg,
-              Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
-          }
+          const body = {
+            db: item.db, upc: item.upc, op_id: opId(),
+            audit: Boolean(item.audit),
+            base_rev: Number(item.base_rev || 0),
+          };
+          const data = await api("/api/inventory/scan", { method: "POST", body });
+          applyScanSuccess(item, data);
         } catch (err) {
+          if (err && err.status === 409 && err.conflict) {
+            const conflict = err.conflict;
+            resolveConflict(conflict, {
+              onForce: async (cd) => {
+                const retry = await api("/api/inventory/scan", { method: "POST", body: {
+                  db: item.db, upc: item.upc, op_id: opId(),
+                  audit: Boolean(item.audit),
+                  base_rev: Number(cd.conflict.current_rev || 0), force: true,
+                }});
+                applyScanSuccess(item, retry);
+              },
+              onKeep: async (cd) => {
+                if (cd.product) upsertLocalProduct(cd.product, true);
+                notice(`Kept existing data for ${item.upc} (changed by ${cd.conflict.updated_by || "another device"}); your scan was not applied.`, true);
+              },
+            });
+            return;
+          }
           if (err && err.offline) {
             const map = readLocal(CACHE_KEY, {});
             const cachedData = map[item.db];
@@ -1210,26 +1552,85 @@
     clearTimeout(queuePollTimer);
     state.serverQueue = { total: 0, pending: [], counts: {} };
     state.queuedCurrent = false;
+    pendingConflict = null;
     closeModal();
     el.appView.classList.add("hidden");
     el.loginView.classList.remove("hidden");
+    el.loginForm.classList.remove("hidden");
+    el.changePwForm.classList.add("hidden");
     el.loginError.textContent = "";
     el.loginPassword.value = "";
-    setTimeout(() => el.loginPassword.focus(), 30);
+    setTimeout(() => (el.loginUsername.value ? el.loginPassword : el.loginUsername).focus(), 30);
+  }
+
+  function showChangePasswordView(data) {
+    state.authed = false;
+    closeModal();
+    el.appView.classList.add("hidden");
+    el.loginView.classList.remove("hidden");
+    el.loginForm.classList.add("hidden");
+    el.changePwForm.classList.remove("hidden");
+    el.loginUsername.value = (data && data.user && data.user.username) || el.loginUsername.value || "";
+    el.newPassword.value = "";
+    el.newPasswordConfirm.value = "";
+    el.changePwError.textContent = "";
+    if (data && data.user && data.user.display_name) {
+      el.changePwSub.textContent = `${data.user.display_name}, set a new password before using the tools.`;
+    } else {
+      el.changePwSub.textContent = "Temporary password accepted. Choose your own password to continue.";
+    }
+    setTimeout(() => el.newPassword.focus(), 30);
+  }
+
+  function openPasswordModal() {
+    state.modal = "password";
+    el.passwordWho.textContent = state.user
+      ? `${state.user.display_name || state.user.username} (username: ${state.user.username}; passwords are case-sensitive)`
+      : "";
+    el.pmNewPassword.value = "";
+    el.pmConfirmPassword.value = "";
+    el.pmError.textContent = "";
+    showModal(el.passwordModal);
+    setTimeout(() => el.pmNewPassword.focus(), 30);
+  }
+
+  async function savePasswordModal() {
+    const np = el.pmNewPassword.value;
+    const confirm = el.pmConfirmPassword.value;
+    if (np.length < 6) { el.pmError.textContent = "Password must be at least 6 characters."; return; }
+    if (np !== confirm) { el.pmError.textContent = "Passwords do not match."; return; }
+    el.pmSave.disabled = true;
+    el.pmError.textContent = "";
+    try {
+      const res = await api("/api/change-password", { method: "POST", body: { new_password: np, confirm_password: confirm } });
+      applyIdentity(res);
+      closeModal();
+      notice("Password updated.");
+    } catch (err) {
+      el.pmError.textContent = err.message || "Could not update password.";
+    } finally {
+      el.pmSave.disabled = false;
+    }
   }
 
   async function enterApp() {
     state.authed = true;
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
+    applyPermissions();
     await loadState();
     flushOutbox();
+    loadActivity();
     el.scanInput.focus();
     scheduleQueuePoll(80);
   }
 
   function enterOfflineFromMap(map) {
     state.authed = true;
+    let ident = null;
+    try { ident = JSON.parse(localStorage.getItem("spoilage_identity_v1") || "null"); } catch (_) {}
+    if (ident && ident.user) applyIdentity({ user: ident.user, permissions: ident.permissions });
+    else applyIdentity({ user: { username: "offline", display_name: "Offline user", role: "readonly" }, permissions: defaultPermissions("readonly") });
     el.loginView.classList.add("hidden");
     el.appView.classList.remove("hidden");
     let key = map[state.dbSlug] ? state.dbSlug : (localStorage.getItem("inv_db_slug") || "");
@@ -1572,10 +1973,40 @@
       ev.preventDefault();
       el.loginError.textContent = "";
       try {
-        await api("/api/login", { method: "POST", body: { password: el.loginPassword.value } });
+        const res = await api("/api/login", { method: "POST", body: {
+          username: el.loginUsername.value.trim(),
+          password: el.loginPassword.value,
+        }});
+        el.loginPassword.value = "";
+        if (res.must_change_password) {
+          applyIdentity(res);
+          showChangePasswordView(res);
+          return;
+        }
+        applyIdentity(res);
         await enterApp();
       } catch (err) {
         el.loginError.textContent = err.message || "Login failed.";
+      }
+    });
+
+    el.changePwForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      el.changePwError.textContent = "";
+      const np = el.newPassword.value;
+      const confirm = el.newPasswordConfirm.value;
+      if (np.length < 6) { el.changePwError.textContent = "Password must be at least 6 characters."; return; }
+      if (np !== confirm) { el.changePwError.textContent = "Passwords do not match."; return; }
+      try {
+        const res = await api("/api/change-password", { method: "POST", body: {
+          new_password: np, confirm_password: confirm,
+        }});
+        applyIdentity(res);
+        el.newPassword.value = "";
+        el.newPasswordConfirm.value = "";
+        await enterApp();
+      } catch (err) {
+        el.changePwError.textContent = err.message || "Could not set password.";
       }
     });
 
@@ -1583,8 +2014,18 @@
       try { await api("/api/logout", { method: "POST" }); } catch (_) {}
       localStorage.removeItem(CACHE_KEY);
       localStorage.removeItem(OUTBOX_KEY);
+      localStorage.removeItem("spoilage_identity_v1");
+      state.user = null;
+      state.permissions = null;
+      state.role = "readonly";
       showLoginView();
     });
+
+    el.changePwBtn.addEventListener("click", openPasswordModal);
+    el.pmCancel.addEventListener("click", closeModal);
+    el.pmSave.addEventListener("click", savePasswordModal);
+    el.conflictKeepBtn.addEventListener("click", () => chooseConflict("keep"));
+    el.conflictForceBtn.addEventListener("click", () => chooseConflict("force"));
 
     el.dbSelect.addEventListener("change", async () => {
       state.dbSlug = el.dbSelect.value;
@@ -1731,7 +2172,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -1741,6 +2182,7 @@
       if (state.modal) {
         if (ev.key === "Escape") {
           if (state.modal === "inventoryAudit") commitInventoryAudit("escape");
+          else if (state.modal === "conflict") { /* must choose keep or force */ }
           else closeModal();
         }
         return;
@@ -1786,8 +2228,12 @@
 
   function cacheElements() {
     const ids = [
-      "loginView", "loginForm", "loginPassword", "loginError",
+      "loginView", "loginForm", "loginUsername", "loginPassword", "loginError",
+      "changePwForm", "newPassword", "newPasswordConfirm", "changePwError", "changePwSub",
       "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn", "syncDataBtn",
+      "userBadge", "changePwBtn", "activityPanel", "activityList",
+      "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
+      "conflictModal", "conflictMessage", "conflictMeta", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
@@ -1824,7 +2270,15 @@
     const map = readLocal(CACHE_KEY, {});
     try {
       const s = await api("/api/session");
-      if (s.authenticated) await enterApp();
+      if (s.authenticated) {
+        if (s.must_change_password) {
+          applyIdentity(s);
+          showChangePasswordView(s);
+        } else {
+          applyIdentity(s);
+          await enterApp();
+        }
+      }
       else if (Object.keys(map).length) enterOfflineFromMap(map);
       else showLoginView();
     } catch (err) {
@@ -1845,6 +2299,7 @@
     setInterval(async () => {
       if (!state.authed || state.modal || document.hidden || state.scanning || state.scanQueue.length) return;
       try { await loadState(state.dbSlug); } catch (_) { /* keep local */ }
+      loadActivity();
     }, 30000);
   }
 

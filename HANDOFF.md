@@ -62,7 +62,7 @@
     **Sync Data** button + `#syncDataModal` (merge/push/pull/wipe; additive
     cache push via `/api/sync/inventory/add` in 80-row batches, pull via
     `/api/sync/inventory/export`, wipe rebuilds localStorage snapshots from
-    cloud after confirm; info line; SW cache `spoiled-rotten-shell-v6`).
+    cloud after confirm; info line; SW cache `spoiled-rotten-shell-v7`).
     `src/sync.js` adds `handleSyncInventoryExport` and
     `handleSyncInventoryAdd` (INSERT OR IGNORE / ON CONFLICT DO NOTHING only;
     never overwrites existing rows/quantities; concurrency-safe). `src/index.js`
@@ -75,6 +75,33 @@
     spoilage web also auto-refreshes 30s and skips open modals/hidden tabs.
     Deployed Worker Version `bf915245-6115-409b-b0ec-fb9aaf1006c0`;
     live Sync Data layout/modal smoke passed; temp prod DBs cleaned.
+  - **Accounts, roles, attribution, conflicts, activity log** (2026-12-18):
+    migration `0004_users_attribution_conflict.sql` (applied remote manually —
+    remote D1 has no d1_migrations table; local applied via file execute too)
+    adds `users` (legacy `admin` + seeded `zack` admin / `boone` staff / `ira`
+    readonly with temporary PBKDF2 passwords + `must_change_password=1`;
+    never commit temp passwords/hashes), `created_by`/`updated_by` on
+    inventory_products + expirations, `activity_log`. `src/users.js` handles
+    case-insensitive username / case-sensitive password login, first-login
+    forced change-password view, header Change password modal, `/api/session`
+    user+permissions, `/api/activity`, `/api/users`; `util.js` v2 session token
+    includes uid, `getAuth` resolves DB user or machine `SYNC_TOKEN` (X-Actor),
+    `permissionsFor` matrix (admin/staff/readonly; readonly sole write
+    exception = audit catalog scans). `index.js` enforces permissions per
+    route and must_change gate; `inventory.js`/`inventory_products.js`/
+    `spoilage.js`/`sync.js` record attribution/activity actors. Optimistic
+    conflict checks: scan/update/delete accept `base_rev` + `force`; 409
+    `conflict` payload with current row; concurrent scan conflict when
+    `base_rev:0` hits a row added/edited elsewhere; force retries at latest
+    rev. Both web apps get `#loginUsername`, `#changePwForm`, `#passwordModal`,
+    `#conflictModal` (Keep existing data default / Force this add/edit),
+    `#userBadge`, disabled controls by role, and collapsible activity panel
+    with 30s refresh. Verified locally: API permissions/conflict/activity
+    script (`AUTH_PERMISSIONS_CONFLICT_API_OK`), browser inventory
+    `WEB_AUTH_UI_CONFLICT_OK`, spoilage `SPOILAGE_AUTH_UI_CONFLICT_OK`;
+    production auth API `PROD_AUTH_VERIFY_OK` (admin legacy, temp users
+    forced change, read-only/staff roles, rotated token). Worker deployed
+    Version `f68a3607-5dbb-4d9c-b360-46713edcd375`; SW shell v7.
   - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -102,7 +129,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v6`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v7`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
