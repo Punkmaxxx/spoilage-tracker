@@ -21,9 +21,10 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_spoilage`: **30 offline tests**; desktop GUI
+- `python3 -m unittest test_spoilage`: **32 offline tests**; desktop GUI
   verified under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
-  dialog/strikethrough, report, recipients), plus browser flow checks.
+  dialog/strikethrough, report, recipients), plus browser flow checks and
+  desktop↔D1 cloud sync integration.
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
@@ -307,6 +308,71 @@
   prefill/validation, Treeview thrown tag + overstrike font, stock
   `6 (-4)` / `0 (-10)` / `10`, report notes, clear). Production deploy line
   below records migration 0007 + Worker version.
+- **Desktop ↔ D1 spoilage sync parity + stale shell fix** (2026-12-18) —
+  root cause of "thrown-away strikethroughs not on web": desktop synced only
+  to the GitHub data repo backup while `/spoilage/` reads D1 (production had
+  D1 rows 1/2 with thrown_away 0 and a web-only row 3; desktop local had
+  thrown 24/12 and lacked row 3). Also `/sw.js` used cache-first, so PWAs
+  could keep serving older shell assets after deploy.
+  **Local SQLite** (`spoilage_db.py`) auto-migrates columns `client_key`,
+  `cloud_id`, `cloud_rev`, `cloud_synced_at`, `cloud_synced_local_at`,
+  `cloud_base_json` + table `sync_deleted`; every row gets a stable
+  `desk-…` client_key on open/new inserts. New store methods:
+  `ensure_sync_keys`, `list_sync_deleted`/`clear_sync_deleted`,
+  tombstones on `delete_entry` and `replace_count_lots`, `apply_cloud_entry`
+  (upsert with in-flight local edit guard; stores base snapshot JSON),
+  `remove_cloud_deleted`. Local `stats.units` now counts remaining units.
+  **Worker** (`web/src/spoilage.js`): `POST /api/sync/spoilage`
+  (`handleSyncSpoilage`, auth canWrite; deletes need canDelete) — matches by
+  `cloud_id` → `client_key` → one-time legacy adoption (`id` + `upc` +
+  matching parsed `recorded_at` while D1 `client_key` NULL/empty). With
+  `base_fields` (desktop last synced snapshot) only locally-changed fields
+  apply if unchanged in D1; fields changed both sides keep the **cloud value**
+  and are reported in `conflicts` (non-conflicting fields merge); without
+  base_fields newer `updated_at` wins. New rows require client_key; existing
+  rows adopt missing keys. Returns all active `mapEntry` rows (now incl.
+  `client_key`/rev) + deleted tombstones; per-entry validation errors are
+  non-fatal in `errors`; updates stamp `field_updates` and log summary action
+  `sync-spoilage` (actor/device headers). `POST /api/expirations` etc
+  unchanged. `mapEntry` exposes `client_key`.
+  **Desktop client** (`spoilage_sync.py`): `cloud_sync_now` /
+  `resolve_cloud` / `cloud_configured` + `_post_cloud_sync`; config
+  `web_url` added (local git-ignored config + example; docs);
+  cloud token resolution env `SPOILAGE_CLOUD_TOKEN(_FILE)` → config
+  `web_token(_file)` → sibling `barcode-inventory/cloud-sync.json`
+  (`url`/`token`/`operator`) → `./cloud-sync.json`; env `SPOILAGE_WEB_URL`,
+  `SPOILAGE_ACTOR`, `SPOILAGE_DEVICE`. `cloud_sync_now` sends local entries
+  with `base_fields`/`legacy_id` + tombstones, applies returned cloud rows
+  with per-row guard, removes cloud-deleted local rows, clears acknowledged
+  tombstones, records `last_cloud_sync_at`/`last_cloud_sync_result`. Desktop
+  app (`spoilage_app.py`) now does D1 push+pull first then GitHub backup:
+  dirty pushes on background tick (~5 s debounce; tick 15 s), clean periodic
+  pull every 15 s (initial tick ~3 s) so web edits appear without restart,
+  refreshes table on local changes, logs summaries/conflicts, clears dirty
+  when no GitHub backup is configured, and final exit sync includes D1 +
+  backup. CLI `--sync` runs D1 sync then GitHub backup and reports counts.
+  **Service worker** shell cache bumped v10 → **v11** and switched to
+  **network-first** (cache offline fallback) so online devices pick up new
+  shell assets immediately after deploys; offline production reload verified
+  (`title: Spoilage Tracker`, offline banner, cached shell).
+  **Production repair performed:** ran `spoilage_cli.py --sync` against
+  production — D1 row 1 Colby Jack thrown_away 24/24 (remaining 0), row 2
+  Blue Eggs thrown_away 12/12 (remaining 0), pulled web-only row 3 Colby
+  Jack (expires 2027-01-14, qty 12) into desktop local DB; second sync
+  up-to-date (0 changes, 3 cloud entries); GitHub data repo backup updated
+  (sync commits at 06:17 & 06:20 UTC). Current deployed Worker version:
+  `683b79f7-1712-42ba-9ecd-cdb5ec22d9cb` (supersedes
+  `c8c9da6d-ed12-4cd7-b6e8-88c0760fcf62`). Tests: Python `test_spoilage`
+  32/32 (new fake-cloud push/pull/base_fields conflict/cloud delete/local
+  tombstone/guard + config resolution); Node `npm test` 28/28 (+ mapEntry
+  client_key/thrown/remaining). Verified local wrangler-dev integration
+  `SPOILAGE_CLOUD_SYNC_INTEGRATION_OK`: real client↔Worker create, web row
+  pull, local edit push, thrown_away conflict cloud-wins reported, per-field
+  non-conflict merge (cloud qty + local location/thrown), web delete pull,
+  desktop delete tombstone push, legacy adoption (no duplicate), errors +
+  `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
+  app/style hashes match deploy, `/api/expirations` returns thrown/remaining
+  values above; offline reload served cached shell.
 - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -334,7 +400,8 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v10`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v11`, network-first online + cached
+  offline fallback), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) via shared `/outbox.js`
@@ -352,10 +419,11 @@
   of local-only databases/categories/products, and a persistent op-id outbox
   replaying local scans/edits/quantity sets/deletes (plus Live Mode and
   manual Sync Data). No Worker or D1 schema change was required. The
-  `spoilage-tracker` desktop app (`spoilage_app.py`/`spoilage_cli.py`) still
-  keeps its local SQLite store and GitHub snapshot sync; it does not talk to
-  D1 directly, and the daily email still runs from the D1 endpoint with the
-  data-repo snapshot SMTP fallback.
+  `spoilage-tracker` desktop app (`spoilage_sync.py cloud_sync_now`) now
+  talks to D1 through `POST /api/sync/spoilage` for two-way entry parity
+  (client_key/base_fields merge, tombstones, periodic pulls) and still uploads
+  the GitHub snapshot backup after D1 sync. The daily email runs from the D1
+  endpoint with the data-repo snapshot SMTP fallback.
 
 ## Deploy / verify
 
@@ -383,16 +451,17 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (thrown-away tracking: strikethrough rows,
-remaining stock/report math, popup + conflict validation):
-`c8c9da6d-ed12-4cd7-b6e8-88c0760fcf62` (supersedes stage-one version
-`e6894833-00c4-4f78-9996-bcc67b4ac2bb`; D1 migrations 0005, 0006, and 0007
-applied remote). Tests: `cd web && npm test` (Node built-in test runner, 27
-tests) plus `python3 -m unittest test_spoilage` (30). Production verification
-after deploy: `/spoilage/` serves thrown-away button/modal + shell v10;
-`/api/expirations` mapped rows include `thrown_away` and
-`remaining_quantity`; GET `/api/meta` and `/api/report` still return
-`report_days: 6`, `red_flag_units: 12`, `red_flags`.
+Current deployed Worker version (desktop↔D1 spoilage sync + network-first
+shell v11): `683b79f7-1712-42ba-9ecd-cdb5ec22d9cb` (supersedes
+`c8c9da6d-ed12-4cd7-b6e8-88c0760fcf62`; D1 migrations 0005, 0006, and 0007
+applied remote; no new D1 migration needed — `client_key` existed from 0001).
+Tests: `cd web && npm test` (Node built-in test runner, 28 tests) plus
+`python3 -m unittest test_spoilage` (32). Production verification after
+deploy: `/spoilage/` shell v11 hashes match local assets; `/api/expirations`
+returns 3 entries with thrown_away 24/12/0 and remaining_quantity 0/0/12;
+desktop↔D1 CLI sync idempotent (0 changes, 3 cloud entries); offline reload
+served cached shell. `client_key` is now actively set (desk-… on desktop,
+legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
 
 ## Files that matter
 
@@ -400,7 +469,7 @@ after deploy: `/spoilage/` serves thrown-away button/modal + shell v10;
 |---|---|
 | `spoilage_db.py` | local reference reader + `SpoilageStore` SQLite (`spoilage.db`) |
 | `spoilage_app.py` / `spoilage_cli.py` | desktop Tk GUI / CLI |
-| `spoilage_mail.py` / `spoilage_sync.py` | Brevo SMTP email + GitHub data-repo sync |
+| `spoilage_mail.py` / `spoilage_sync.py` | Brevo SMTP email + D1 two-way spoilage sync + GitHub data-repo backup |
 | `web/src/index.js` | Worker router + cookie login |
 | `web/src/util.js` | dates, quantities, sync revision, auth, op cache |
 | `web/src/spoilage.js` | expiry + reference catalog handlers (`queryReport` shared with daily email) |
@@ -413,10 +482,10 @@ after deploy: `/spoilage/` serves thrown-away button/modal + shell v10;
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v10`) |
-| `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
-| `web/public/outbox.js` | shared offline outbox + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 27 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients + thrown-away remaining |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v11`, network-first online + cached offline fallback) |
+| `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
+| `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
+| `web/tests/` | Node tests (`npm test`, 28 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls

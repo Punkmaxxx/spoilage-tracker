@@ -24,6 +24,7 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -357,10 +358,21 @@ CREATE TABLE IF NOT EXISTS expirations (
     entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
     thrown_away     INTEGER NOT NULL DEFAULT 0, -- units thrown away/spoiled
     recorded_at     TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    updated_at      TEXT NOT NULL,
+    client_key      TEXT,                       -- stable id for desktop<->D1 sync
+    cloud_id        INTEGER,                    -- D1 expirations.id once synced
+    cloud_rev       INTEGER NOT NULL DEFAULT 0,
+    cloud_synced_at TEXT NOT NULL DEFAULT '',
+    cloud_synced_local_at TEXT NOT NULL DEFAULT '',
+    cloud_base_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_expirations_date ON expirations(expiration_date);
 CREATE INDEX IF NOT EXISTS idx_expirations_upc  ON expirations(upc);
+CREATE TABLE IF NOT EXISTS sync_deleted (
+    client_key  TEXT PRIMARY KEY,
+    cloud_id    INTEGER,
+    deleted_at  TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
@@ -396,24 +408,206 @@ class SpoilageStore:
         with self._lock:
             self.conn.executescript(SCHEMA)
             self._migrate_columns_locked()
+            self._ensure_client_keys_locked()
             self.conn.commit()
 
     def _migrate_columns_locked(self) -> None:
-        """Add stage-one columns to an existing local database in place."""
+        """Add later columns to an existing local database in place."""
         cols = {r["name"] for r in self.conn.execute(
             "PRAGMA table_info(expirations)").fetchall()}
-        if "location" not in cols:
+        additions = (
+            ("location", "TEXT NOT NULL DEFAULT 'backstock'"),
+            ("entry_mode", "TEXT NOT NULL DEFAULT 'delivery'"),
+            ("thrown_away", "INTEGER NOT NULL DEFAULT 0"),
+            ("client_key", "TEXT"),
+            ("cloud_id", "INTEGER"),
+            ("cloud_rev", "INTEGER NOT NULL DEFAULT 0"),
+            ("cloud_synced_at", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_synced_local_at", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_base_json", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, decl in additions:
+            if name not in cols:
+                self.conn.execute(
+                    f"ALTER TABLE expirations ADD COLUMN {name} {decl}")
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_expirations_client_key "
+            "ON expirations(client_key) WHERE client_key IS NOT NULL AND client_key != ''")
+        self.conn.execute(
+            """CREATE TABLE IF NOT EXISTS sync_deleted (
+                   client_key TEXT PRIMARY KEY,
+                   cloud_id INTEGER,
+                   deleted_at TEXT NOT NULL)""")
+
+    def _ensure_client_keys_locked(self) -> int:
+        """Give every local entry a stable client_key for cloud sync."""
+        rows = self.conn.execute(
+            "SELECT id FROM expirations WHERE client_key IS NULL OR client_key = ''"
+        ).fetchall()
+        for row in rows:
             self.conn.execute(
-                "ALTER TABLE expirations ADD COLUMN location TEXT NOT NULL "
-                "DEFAULT 'backstock'")
-        if "entry_mode" not in cols:
+                "UPDATE expirations SET client_key = ? WHERE id = ?",
+                (f"desk-{uuid.uuid4().hex}", int(row["id"])))
+        return len(rows)
+
+    def ensure_sync_keys(self) -> int:
+        with self._lock:
+            n = self._ensure_client_keys_locked()
+            self.conn.commit()
+        return n
+
+    def list_sync_deleted(self) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT client_key, cloud_id, deleted_at FROM sync_deleted "
+                "ORDER BY deleted_at ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_sync_deleted(self, keys: list[str] | None = None) -> None:
+        with self._lock:
+            if keys is None:
+                self.conn.execute("DELETE FROM sync_deleted")
+            else:
+                for key in keys:
+                    self.conn.execute(
+                        "DELETE FROM sync_deleted WHERE client_key = ?",
+                        (str(key),))
+            self.conn.commit()
+
+    def _add_tombstone_locked(self, row) -> None:
+        """Remember a locally deleted entry so its cloud row is removed too."""
+        key = (row["client_key"] if "client_key" in row.keys() else "") or ""
+        cloud_id = None
+        if "cloud_id" in row.keys() and row["cloud_id"] is not None:
+            try:
+                cloud_id = int(row["cloud_id"])
+            except (TypeError, ValueError):
+                cloud_id = None
+        if not key and not cloud_id:
+            return
+        if not key:
+            key = f"cloud:{cloud_id}"
+        self.conn.execute(
+            """INSERT INTO sync_deleted(client_key, cloud_id, deleted_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(client_key) DO UPDATE SET
+                   cloud_id = excluded.cloud_id,
+                   deleted_at = excluded.deleted_at""",
+            (key, cloud_id, now_iso()))
+
+    def apply_cloud_entry(self, cloud: dict,
+                          guard: dict | None = None) -> dict:
+        """Upsert one D1 entry into the local DB (no GitHub dirty flag).
+
+        ``guard`` maps local id -> (updated_at, cloud_rev) captured before the
+        sync HTTP request; if a row changed locally while the request was in
+        flight it is skipped so concurrent desktop edits are never clobbered.
+        Returns {'id', 'status'} where status is inserted|updated|synced|skipped.
+        """
+        cloud = cloud or {}
+        cloud_id = int(cloud.get("id") or 0)
+        fields = {
+            "upc": normalize_code(str(cloud.get("upc") or "")),
+            "expiration_date": str(cloud.get("expiration_date") or ""),
+            "quantity": int(cloud.get("quantity") or 0),
+            "source_db": str(cloud.get("source_db") or ""),
+            "location": normalize_location(cloud.get("location")),
+            "entry_mode": ("inventory" if (cloud.get("entry_mode") or "").lower() == "inventory"
+                           else "delivery"),
+            "thrown_away": int(cloud.get("thrown_away") or 0),
+            "recorded_at": str(cloud.get("recorded_at") or ""),
+            "updated_at": str(cloud.get("updated_at") or ""),
+        }
+        cloud_rev = int(cloud.get("rev") or 0)
+        client_key = str(cloud.get("client_key") or "").strip()
+        base_json = json.dumps({
+            "expiration_date": fields["expiration_date"],
+            "quantity": fields["quantity"],
+            "location": fields["location"],
+            "entry_mode": fields["entry_mode"],
+            "thrown_away": fields["thrown_away"],
+            "source_db": fields["source_db"],
+        }, sort_keys=True)
+        now_local = now_iso()
+        with self._lock:
+            row = None
+            if cloud_id > 0:
+                row = self.conn.execute(
+                    "SELECT * FROM expirations WHERE cloud_id = ?",
+                    (cloud_id,)).fetchone()
+            if row is None and client_key:
+                row = self.conn.execute(
+                    "SELECT * FROM expirations WHERE client_key = ?",
+                    (client_key,)).fetchone()
+            if row is not None:
+                local_id = int(row["id"])
+                if guard and local_id in guard:
+                    old_up, old_rev = guard[local_id]
+                    if (str(row["updated_at"] or "") != old_up
+                            or int(row["cloud_rev"] or 0) != int(old_rev or 0)):
+                        return {"id": local_id, "status": "skipped"}
+                changed = any(
+                    (normalize_location(row[f] if f != "source_db" else row[f])
+                     if f == "location" else
+                     (int(row[f] or 0) if f in ("quantity", "thrown_away")
+                      else str(row[f] or "")))
+                    != (fields[f] if f != "location" else normalize_location(fields[f]))
+                    for f in ("upc", "expiration_date", "quantity", "source_db",
+                              "location", "entry_mode", "thrown_away")
+                )
+                new_key = client_key or (row["client_key"] or f"cloud:{cloud_id}")
+                self.conn.execute(
+                    """UPDATE expirations SET
+                           upc = ?, expiration_date = ?, quantity = ?, source_db = ?,
+                           location = ?, entry_mode = ?, thrown_away = ?,
+                           recorded_at = ?, updated_at = ?,
+                           client_key = ?, cloud_id = ?, cloud_rev = ?,
+                           cloud_synced_at = ?, cloud_synced_local_at = ?,
+                           cloud_base_json = ?
+                       WHERE id = ?""",
+                    (fields["upc"], fields["expiration_date"], fields["quantity"],
+                     fields["source_db"], fields["location"], fields["entry_mode"],
+                     fields["thrown_away"], fields["recorded_at"], fields["updated_at"],
+                     new_key, cloud_id if cloud_id > 0 else row["cloud_id"],
+                     cloud_rev, fields["updated_at"] or now_local, now_local,
+                     base_json, local_id))
+                self.conn.commit()
+                return {"id": local_id, "status": "updated" if changed else "synced"}
+            new_key = client_key or f"cloud:{cloud_id}"
+            cur = self.conn.execute(
+                """INSERT INTO expirations
+                   (upc, expiration_date, quantity, source_db, location,
+                    entry_mode, thrown_away, recorded_at, updated_at,
+                    client_key, cloud_id, cloud_rev, cloud_synced_at,
+                    cloud_synced_local_at, cloud_base_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (fields["upc"], fields["expiration_date"], fields["quantity"],
+                 fields["source_db"], fields["location"], fields["entry_mode"],
+                 fields["thrown_away"], fields["recorded_at"] or now_local,
+                 fields["updated_at"] or now_local, new_key,
+                 cloud_id if cloud_id > 0 else None, cloud_rev,
+                 fields["updated_at"] or now_local, now_local, base_json))
+            self.conn.commit()
+            return {"id": int(cur.lastrowid), "status": "inserted"}
+
+    def remove_cloud_deleted(self, cloud_id=None, client_key=None) -> bool:
+        """Delete a local row that was tombstoned on the cloud side."""
+        with self._lock:
+            row = None
+            if cloud_id:
+                row = self.conn.execute(
+                    "SELECT id FROM expirations WHERE cloud_id = ?",
+                    (int(cloud_id),)).fetchone()
+            if row is None and client_key:
+                row = self.conn.execute(
+                    "SELECT id FROM expirations WHERE client_key = ?",
+                    (str(client_key),)).fetchone()
+            if row is None:
+                return False
             self.conn.execute(
-                "ALTER TABLE expirations ADD COLUMN entry_mode TEXT NOT NULL "
-                "DEFAULT 'delivery'")
-        if "thrown_away" not in cols:
-            self.conn.execute(
-                "ALTER TABLE expirations ADD COLUMN thrown_away INTEGER NOT NULL "
-                "DEFAULT 0")
+                "DELETE FROM expirations WHERE id = ?", (int(row["id"]),))
+            self.conn.commit()
+            return True
 
     # -- validation helpers ---------------------------------------------
     @staticmethod
@@ -448,10 +642,10 @@ class SpoilageStore:
             cur = self.conn.execute(
                 """INSERT INTO expirations
                    (upc, expiration_date, quantity, source_db, location,
-                    entry_mode, recorded_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    entry_mode, client_key, recorded_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (upc, exp, qty, (source_db or "").strip(), loc, mode,
-                 now, now))
+                 f"desk-{uuid.uuid4().hex}", now, now))
             self._mark_dirty_locked()
             self.conn.commit()
             entry_id = cur.lastrowid
@@ -520,6 +714,14 @@ class SpoilageStore:
         clean.sort(key=lambda item: item[0])
         now = now_iso()
         with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM expirations WHERE upc = ? AND "
+                "(location = ? OR location = '' OR location IS NULL)"
+                if loc == "backstock" else
+                "SELECT * FROM expirations WHERE upc = ? AND location = ?",
+                (upc, loc)).fetchall()
+            for row in rows:
+                self._add_tombstone_locked(row)
             if loc == "backstock":
                 self.conn.execute(
                     "DELETE FROM expirations WHERE upc = ? AND "
@@ -533,15 +735,22 @@ class SpoilageStore:
                 self.conn.execute(
                     """INSERT INTO expirations
                        (upc, expiration_date, quantity, source_db, location,
-                        entry_mode, recorded_at, updated_at)
-                       VALUES (?, ?, ?, ?, ?, 'inventory', ?, ?)""",
-                    (upc, exp, qty, (source_db or "").strip(), loc, now, now))
+                        entry_mode, client_key, recorded_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, 'inventory', ?, ?, ?)""",
+                    (upc, exp, qty, (source_db or "").strip(), loc,
+                     f"desk-{uuid.uuid4().hex}", now, now))
             self._mark_dirty_locked()
             self.conn.commit()
         return [r for r in self.list_entries() if r["upc"] == upc]
 
     def delete_entry(self, entry_id) -> bool:
         with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM expirations WHERE id = ?",
+                (int(entry_id),)).fetchone()
+            if row is None:
+                return False
+            self._add_tombstone_locked(row)
             cur = self.conn.execute(
                 "DELETE FROM expirations WHERE id = ?", (int(entry_id),))
             if cur.rowcount > 0:
@@ -610,7 +819,8 @@ class SpoilageStore:
         rows = self.list_entries()
         units = expiring = expired = due_today = 0
         for r in rows:
-            units += int(r["quantity"] or 0)
+            units += max(0, int(r["quantity"] or 0)
+                         - int(r.get("thrown_away") or 0))
             d = days_until(r["expiration_date"], today)
             if d < 0:
                 expired += 1

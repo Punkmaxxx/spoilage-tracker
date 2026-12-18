@@ -101,6 +101,10 @@ async function handleApi(request, env, url, ctx) {
     if (!auth.permissions.canWriteSpoilage) return forbid();
     return spoilage.handleInventoryCheck(request, env, auth);
   }
+  if (path === "/api/sync/spoilage" && method === "POST") {
+    if (!auth.permissions.canWriteSpoilage) return forbid();
+    return spoilage.handleSyncSpoilage(request, env, auth);
+  }
   const expMatch = /^\/api\/expirations\/(\d+)$/.exec(path);
   if (expMatch) {
     const id = Number(expMatch[1]);

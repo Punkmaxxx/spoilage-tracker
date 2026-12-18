@@ -415,18 +415,42 @@ For example, a Brevo `spoilage-mail.json` (also
   `SPOILAGE_SMTP_USER`, `SPOILAGE_SMTP_PASS`, `SPOILAGE_EMAIL_FROM`,
   `SPOILAGE_EMAIL_TO`).
 
-## Cloud sync (automatic database backup)
+## Cloud sync (D1 two-way parity + automatic database backup)
 
-The app uploads the local database to a **private** GitHub data repository
-(`Punkmaxxx/spoilage-tracker-data` for this deployment) using the GitHub
+The desktop app keeps its local SQLite store in **two-way sync with the web
+app's Cloudflare D1 database** (`POST /api/sync/spoilage`, protected by the
+Worker `SYNC_TOKEN`), and then uploads a snapshot backup to the **private**
+GitHub data repository (`Punkmaxxx/spoilage-tracker-data`) using the GitHub
 Contents API — no git binary needed:
 
 | File | Contents |
 |---|---|
-| `spoilage.db` | consistent SQLite snapshot (entries + meta) |
+| `spoilage.db` | consistent SQLite snapshot (entries + meta + sync columns) |
 | `reference.json` | snapshot of the reference product catalogue |
-| `report.json` | coming 7-day week expiring rows (today + next 6; export fields) |
-| `report.txt` | same report as plain text (the future email body) |
+| `report.json` | coming 7-day week expiring rows (today + next 6; export fields incl. `thrown_away` / `remaining_quantity`) |
+| `report.txt` | same report as plain text (snapshot SMTP fallback body) |
+
+**How D1 parity works** (so desktop and `/spoilage/` show the same entries,
+including thrown-away strikethroughs and remaining stock):
+
+- Each local entry gets a stable `client_key` (`desk-…`; auto-assigned by the
+  local DB migration). The Worker matches by `cloud_id` → `client_key` →
+  one-time **legacy adoption** (same id + UPC + `recorded_at` for pre-sync
+  desktop rows, assigning the desktop key without duplicating).
+- Local writes store the last synced field snapshot in `cloud_base_json`.
+  Sync sends `base_fields`; only fields changed on the desktop are considered.
+  If the web changed the same field too, the **cloud value wins** and the
+  conflict is reported in the sync log/response; non-conflicting desktop
+  fields merge. Rows without a baseline (first/legacy sync) compare
+  `updated_at` and the newer side wins.
+- New web entries are pulled into the local SQLite store; web deletions are
+  returned as tombstones and remove matching local rows. Local deletes queue a
+  tombstone in `sync_deleted` and soft-delete the D1 row on the next sync.
+  Desktop edits made while a sync request is in flight are guarded and stay
+  dirty for the next sync.
+- Touched fields feed the existing per-field metadata (`field_updates`) and
+  activity log (`sync-spoilage` summary with actor/device labels from
+  `X-Actor`/`X-Device`).
 
 Create a git-ignored `spoilage-sync.json` next to the scripts from
 `spoilage-sync.example.json`:
@@ -436,31 +460,44 @@ Create a git-ignored `spoilage-sync.json` next to the scripts from
   "enabled": true,
   "provider": "github",
   "repo": "Punkmaxxx/spoilage-tracker-data",
-  "branch": "main"
+  "branch": "main",
+  "web_url": "https://spoiled-rotten.date"
 }
 ```
 
-- **Token lookup:** `SPOILAGE_SYNC_TOKEN` → `GITHUB_TOKEN` → `token` in
-  `spoilage-sync.json` → `token_file` → `gh auth token` (if you're logged in
-  with the GitHub CLI, nothing else is needed). Env overrides:
-  `SPOILAGE_SYNC_ENABLED`, `SPOILAGE_SYNC_REPO`, `SPOILAGE_SYNC_BRANCH`,
-  `SPOILAGE_SYNC_TOKEN`, `SPOILAGE_SYNC_TOKEN_FILE`.
+- **Cloud token lookup:** `SPOILAGE_CLOUD_TOKEN` → `SPOILAGE_CLOUD_TOKEN_FILE`
+  → `web_token` → `web_token_file` → sibling
+  `barcode-inventory/cloud-sync.json` (`url`/`token`/`operator`; the
+  production token lives there) → `./cloud-sync.json`. `SPOILAGE_WEB_URL`
+  overrides `web_url`. `SPOILAGE_ACTOR` / `SPOILAGE_DEVICE` override the
+  activity labels (`actor` / `device` in config also work). The token is
+  never printed or written by the app.
+- **GitHub backup token lookup:** `SPOILAGE_SYNC_TOKEN` → `GITHUB_TOKEN` →
+  `token` in `spoilage-sync.json` → `token_file` → `gh auth token` (if
+  you're logged in with the GitHub CLI, nothing else is needed). Env
+  overrides: `SPOILAGE_SYNC_ENABLED`, `SPOILAGE_SYNC_REPO`,
+  `SPOILAGE_SYNC_BRANCH`, `SPOILAGE_SYNC_TOKEN`, `SPOILAGE_SYNC_TOKEN_FILE`.
 - **Automatic when online while the app is open:** every local change bumps
   `dirty` + `revision` in the store's `meta` table. A background tick (15 s)
-  uploads when `dirty=1` and sync is configured; if the network/API fails it
-  logs once ("will retry automatically when online") and retries on later
-  ticks (throttled ~20 s), so a reconnection is picked up without restarting.
-  Only if no new edit happened during the upload does it clear `dirty`
-  (a scan logged mid-upload stays dirty and gets synced next time).
-- **Automatic before exit:** on window close (or `app.shutdown()`), if changes
-  are unsynced it attempts a final upload (up to 8 s) before closing.
+  runs D1 push+pull when `dirty=1`; when clean it still pulls D1 every ~15 s
+  so web/other-device changes (including strikethroughs) appear without a
+  restart. A GitHub backup runs after D1 sync when dirty, on manual sync, or
+  when D1 returned changes. Failures log once ("will retry automatically
+  when online") and retry on later ticks (~5 s for local changes, ~15 s for
+  pulls), so reconnection needs no restart. Only if no new local edit
+  happened during the request is `dirty` cleared.
+- **Automatic before exit:** on window close (or `app.shutdown()`), if local
+  changes/tombstones/unsynced rows remain it attempts a final D1 sync + backup
+  (up to 8 s) before closing.
 - **Manual:** the GUI **Sync now** button, `spoilage_cli.py --sync`, or the
-  interactive `sync` command. Log lines report the files uploaded, repo and
-  timestamp; `meta` records `last_sync_at` / `last_sync_repo`.
-- The repo must already exist (create it once; e.g.
+  interactive `sync` command; logs report D1 created/updated/deleted/conflict
+  counts and pulled/removed rows, plus backup files/repo/timestamp. `meta`
+  records `last_cloud_sync_at` / `last_cloud_sync_result` (last D1 sync) and
+  `last_sync_at` / `last_sync_repo` (last GitHub backup).
+- **Backup repo** must already exist (create it once; e.g.
   `gh repo create Punkmaxxx/spoilage-tracker-data --private`). If no
-  `spoilage-sync.json` exists, cloud sync is simply off and nothing leaves the
-  laptop.
+  `spoilage-sync.json` exists (or `enabled=false`), cloud sync is off and
+  nothing leaves the laptop. D1 sync requires `web_url` plus a token.
 
 ## Cloud daily email (D1 report + Brevo HTTP API, GitHub Actions scheduler)
 
@@ -575,6 +612,13 @@ Short version of what is actually free/possible (checked Dec 2026):
 | **PythonAnywhere (free)** | ✅ one web app + 512 MB persistent disk (SQLite OK) | ❌ scheduled tasks are paid-only for accounts created after Jan 2026 (could be poked daily by GitHub Actions) | ✅ web UI at `username.pythonanywhere.com` | Free web app; scheduled tasks need $10/mo tier |
 | **Render / Vercel-style free web services** | ✅ Python web app | ❌/limited; free instances sleep and disks are ephemeral (need external DB) | ⚠️ sleeps when idle | Free tier |
 
+**Current state:** the always-on cloud backend is **Cloudflare Workers + D1**
+(`spoiled-rotten.date`, see `web/`); barcode-inventory syncs to it via its
+background `cloud_agent.py`, spoilage-vs-web parity runs through
+`POST /api/sync/spoilage` (desktop client in `spoilage_sync.py`), and the
+GitHub data repo remains the backup + daily-email snapshot fallback. The
+options below document how this hosting choice was made.
+
 **Recommendation for the eventual always-on system:** keep the desktop apps
 as they are now (barcode scanner + spoilage tracker local, sync to cloud),
 use **GitHub Actions** now for daily email, and when you want an always-on
@@ -648,13 +692,25 @@ CREATE TABLE expirations (
     entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
     thrown_away     INTEGER NOT NULL DEFAULT 0, -- units thrown away/spoiled
     recorded_at     TEXT NOT NULL,
-    updated_at      TEXT NOT NULL
+    updated_at      TEXT NOT NULL,
+    client_key      TEXT,                       -- stable desktop<->D1 sync key
+    cloud_id        INTEGER,                    -- D1 expirations.id once synced
+    cloud_rev       INTEGER NOT NULL DEFAULT 0,
+    cloud_synced_at TEXT NOT NULL DEFAULT '',
+    cloud_synced_local_at TEXT NOT NULL DEFAULT '',
+    cloud_base_json TEXT NOT NULL DEFAULT ''    -- last synced fields for merge
+);
+CREATE TABLE sync_deleted (                    -- local deletes awaiting D1 sync
+    client_key TEXT PRIMARY KEY,
+    cloud_id   INTEGER,
+    deleted_at TEXT NOT NULL
 );
 
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,                     -- 'dirty', 'revision',
     value TEXT                                  -- 'last_daily_email_date',
-                                                -- 'last_sync_at', ...
+                                                -- 'last_sync_at',
+                                                -- 'last_cloud_sync_at', ...
 );
 ```
 
@@ -670,10 +726,10 @@ name in barcode-inventory shows up here automatically.
 | `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting plus `throw <id> <units>`, `--report` / `--list` / `--stats` / `--export`, `--email`, `--daemon`, `--sync` |
 | `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, location/inventory-check replacement, thrown-away tracking + remaining quantity, current stock, status rules, red-flag grouping, daily report text, export rows |
 | `spoilage_mail.py` | SMTP config (`spoilage-mail.json`/env), plain+HTML report email, send, daily-schedule helpers |
-| `spoilage_sync.py` | Local bundle (db snapshot + reference/report files) and GitHub Contents API upload; config/token resolution |
+| `spoilage_sync.py` | D1 two-way sync (`cloud_sync_now`/`resolve_cloud`, per-field base merge, tombstones) + GitHub Contents backup (`sync_now`/`build_bundle`); config/token resolution |
 | `spoilage-mail.example.json` | Template for git-ignored `spoilage-mail.json` |
 | `spoilage-sync.example.json` | Template for git-ignored `spoilage-sync.json` |
-| `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
+| `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI, cloud sync push/pull/conflict/tombstones) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
 | `web/` | Unified Cloudflare Worker + D1 cloud apps (spoilage + inventory), offline PWA assets, sync API — live at https://spoiled-rotten.date; see `web/README.md` |
 | `web/public/outbox.js` | Shared offline outbox + device-label helper (classic script) |
@@ -683,8 +739,8 @@ name in barcode-inventory shows up here automatically.
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v   # 30 offline tests
-cd web && npm test                     # 27 Node tests (fields/lookup/outbox + stage-one/throw-away report/recipients)
+python3 -m unittest test_spoilage -v   # 32 offline tests
+cd web && npm test                     # 28 Node tests (fields/lookup/outbox + stage-one/throw-away report/recipients + sync mapping)
 ```
 
 ## Notes & limits

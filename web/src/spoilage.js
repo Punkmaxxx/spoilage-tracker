@@ -7,7 +7,7 @@ import {
 import { logActivity, actorLabel } from "./users.js";
 import {
   changedUpdateFields, detectFieldConflicts, mergeFieldMeta, otherFieldNotices,
-  parseFieldMeta,
+  parseFieldMeta, valuesEqual, fieldLabel,
 } from "./fields.js";
 
 export const DEFAULT_REPORT_DAYS = 6; // today + next 6 = 7-day coming week
@@ -117,6 +117,7 @@ export function mapEntry(row) {
     rev: Number(row.rev || 0),
     created_by: row.created_by || "",
     updated_by: row.updated_by || "",
+    client_key: row.client_key || "",
     field_updates: parseFieldMeta(row.field_updates),
   };
 }
@@ -459,6 +460,267 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
   const resp = { ok: true, id: Number(id) };
   await rememberOp(env, opId, resp);
   return json(resp);
+}
+
+const SYNC_FIELDS = ["expiration_date", "quantity", "location", "entry_mode", "thrown_away", "source_db"];
+
+function syncTime(value) {
+  const n = Date.parse(String(value || ""));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function normalizeSyncFields(raw, today, now) {
+  const fields = {};
+  if (raw.upc !== undefined && raw.upc !== null) {
+    const upc = String(raw.upc).trim();
+    if (!upc || !/^\d+$/.test(upc)) throw new Error("UPC/EAN must contain digits only.");
+    fields.upc = upc;
+  }
+  if (raw.expiration_date !== undefined) {
+    fields.expiration_date = normalizeDateInput(raw.expiration_date, today);
+  }
+  if (raw.quantity !== undefined) fields.quantity = parseQuantity(raw.quantity);
+  if (raw.location !== undefined) fields.location = normalizeLocation(raw.location);
+  if (raw.entry_mode !== undefined) {
+    const mode = String(raw.entry_mode || "").trim().toLowerCase();
+    fields.entry_mode = mode === "inventory" ? "inventory" : "delivery";
+  }
+  if (raw.thrown_away !== undefined) fields.thrown_away = parseQuantity(raw.thrown_away);
+  if (raw.source_db !== undefined) fields.source_db = String(raw.source_db ?? "").trim();
+  if (raw.recorded_at !== undefined) fields.recorded_at = String(raw.recorded_at ?? "").trim() || now;
+  if (raw.updated_at !== undefined) fields.updated_at = String(raw.updated_at ?? "").trim() || now;
+  if (fields.thrown_away !== undefined && fields.quantity !== undefined
+      && fields.thrown_away > fields.quantity) {
+    throw new Error(`Thrown away units cannot exceed the entry's units (${fields.quantity}).`);
+  }
+  return fields;
+}
+
+async function findSyncTarget(env, raw, fields) {
+  const cloudId = Number.parseInt(raw.cloud_id ?? "", 10);
+  const clientKey = String(raw.client_key ?? "").trim();
+  const legacyId = Number.parseInt(raw.legacy_id ?? "", 10);
+  let row = null;
+  if (Number.isFinite(cloudId) && cloudId > 0) {
+    row = await env.DB.prepare("SELECT * FROM expirations WHERE id = ?").bind(cloudId).first();
+  }
+  if (!row && clientKey) {
+    row = await env.DB.prepare("SELECT * FROM expirations WHERE client_key = ?").bind(clientKey).first();
+  }
+  if (!row && clientKey && Number.isFinite(legacyId) && legacyId > 0 && fields.upc) {
+    const cand = await env.DB.prepare(
+      "SELECT * FROM expirations WHERE id = ? AND upc = ? AND (client_key IS NULL OR client_key = '')"
+    ).bind(legacyId, fields.upc).first();
+    if (cand) {
+      // Legacy desktop rows seeded alongside D1 rows: only adopt when the
+      // original recorded timestamp matches (never accidentally absorb a new
+      // desktop row whose local id collides with an unrelated web row).
+      const a = syncTime(cand.recorded_at);
+      const b = syncTime(fields.recorded_at);
+      const match = a && b ? a === b : String(cand.recorded_at || "") === String(fields.recorded_at || "");
+      if (match) row = cand;
+    }
+  }
+  return { row, clientKey, cloudId: Number.isFinite(cloudId) ? cloudId : 0 };
+}
+
+/**
+ * Desktop <-> D1 sync endpoint (`POST /api/sync/spoilage`).
+ *
+ * Entries are matched by cloud_id -> client_key -> one-time legacy adoption
+ * (desktop row id + UPC + recorded_at).  When base_fields is supplied, only
+ * fields changed locally are considered; fields also changed on the web keep
+ * the cloud value and are reported in `conflicts` while non-conflicting local
+ * fields merge.  Without base_fields (legacy/first sync) the newer updated_at
+ * wins.  Removed desktop entries arrive in `deleted` and are soft-deleted.
+ * The response returns all active + tombstoned rows so clients can converge.
+ */
+export async function handleSyncSpoilage(request, env, auth = null) {
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return apiError("bad_request", "Invalid JSON body.", 400);
+  const rawEntries = Array.isArray(body.entries) ? body.entries : [];
+  const rawDeleted = Array.isArray(body.deleted) ? body.deleted : [];
+  const today = todayInTZ(env.STORE_TZ);
+  const actor = actorLabel(auth || {}) || "Desktop sync";
+  let created = 0, updated = 0, unchanged = 0, deletedCount = 0;
+  const conflicts = [];
+  const errors = [];
+
+  for (const raw of rawEntries) {
+    if (!raw || typeof raw !== "object") {
+      errors.push({ client_key: "", error: "entry must be an object" });
+      continue;
+    }
+    const clientKey = String(raw.client_key ?? "").trim();
+    try {
+      let row = null;
+      let matched;
+      const fields = normalizeSyncFields(raw, today, nowIso());
+      matched = await findSyncTarget(env, raw, fields);
+      row = matched.row;
+
+      if (row && Number(row.deleted || 0) === 1) {
+        // Cloud deletion wins; client will remove its local copy from `deleted`.
+        unchanged += 1;
+        continue;
+      }
+
+      if (!row) {
+        if (!clientKey) throw new Error("New entries must include client_key.");
+        if (!fields.upc || !fields.expiration_date || fields.quantity === undefined) {
+          throw new Error("New entries need upc, expiration_date and quantity.");
+        }
+        const now = nowIso();
+        const rev = await nextRev(env);
+        const key = clientKey;
+        const existingKey = await env.DB.prepare("SELECT id FROM expirations WHERE client_key = ?").bind(key).first();
+        if (existingKey) throw new Error(`client_key ${key} already exists on another entry.`);
+        await env.DB.prepare(
+          `INSERT INTO expirations (upc, expiration_date, quantity, source_db, location,
+                                    entry_mode, thrown_away, recorded_at, updated_at, client_key,
+                                    rev, deleted, created_by, updated_by, field_updates)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '{}')`
+        ).bind(
+          fields.upc, fields.expiration_date, fields.quantity,
+          fields.source_db ?? "", fields.location ?? "backstock",
+          fields.entry_mode ?? "delivery", fields.thrown_away ?? 0,
+          fields.recorded_at ?? now, now, key, rev, actor, actor
+        ).run();
+        created += 1;
+        continue;
+      }
+
+      // Existing row: determine fields to apply.
+      const base = raw.base_fields && typeof raw.base_fields === "object" && !Array.isArray(raw.base_fields)
+        ? raw.base_fields : null;
+      const apply = {};
+      const identityKey = clientKey || row.client_key || "";
+      if (base) {
+        for (const field of SYNC_FIELDS) {
+          if (!(field in fields)) continue;
+          if (Object.prototype.hasOwnProperty.call(base, field)
+              && valuesEqual(field, base[field], fields[field])) {
+            continue; // local value unchanged since last sync
+          }
+          if (Object.prototype.hasOwnProperty.call(base, field)
+              && !valuesEqual(field, base[field], row[field])) {
+            conflicts.push({
+              client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
+              field, label: fieldLabel(field),
+              local_value: fields[field], cloud_value: row[field] ?? "",
+            });
+            continue; // keep cloud value on conflict
+          }
+          apply[field] = fields[field];
+        }
+      } else {
+        const incomingTs = syncTime(fields.updated_at );
+        const cloudTs = syncTime(row.updated_at);
+        const localWins = incomingTs >= cloudTs;
+        for (const field of SYNC_FIELDS) {
+          if (!(field in fields)) continue;
+          if (valuesEqual(field, row[field] ?? "", fields[field])) continue;
+          if (localWins) apply[field] = fields[field];
+          else {
+            conflicts.push({
+              client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
+              field, label: fieldLabel(field),
+              local_value: fields[field], cloud_value: row[field] ?? "",
+            });
+          }
+        }
+      }
+
+      const updates = {};
+      for (const [field, value] of Object.entries(apply)) {
+        if (!valuesEqual(field, row[field] ?? "", value)) updates[field] = value;
+      }
+      const nextQty = updates.quantity !== undefined ? updates.quantity : Number(row.quantity || 0);
+      const nextThrown = updates.thrown_away !== undefined ? updates.thrown_away : Number(row.thrown_away || 0);
+      if (nextThrown > nextQty) {
+        throw new Error(`Thrown away units cannot exceed the entry's units (${nextQty}).`);
+      }
+
+      const dataKeys = Object.keys(updates);
+      if (!dataKeys.length) {
+        // Adopt the client key one time so subsequent lookups are stable.
+        if (!row.client_key && clientKey) {
+          await env.DB.prepare("UPDATE expirations SET client_key = ? WHERE id = ?")
+            .bind(clientKey, Number(row.id)).run();
+        }
+        unchanged += 1;
+        continue;
+      }
+
+      const now = nowIso();
+      const rev = await nextRev(env);
+      const changedFields = changedUpdateFields(row, updates);
+      updates.updated_at = now;
+      updates.updated_by = actor;
+      updates.rev = rev;
+      updates.field_updates = mergeFieldMeta(row.field_updates, changedFields, actor, now, rev);
+      if (!row.client_key && clientKey) updates.client_key = clientKey;
+      const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
+      await env.DB.prepare(`UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0`)
+        .bind(...Object.values(updates), Number(row.id)).run();
+      updated += 1;
+    } catch (err) {
+      errors.push({ client_key: clientKey, error: err.message || String(err) });
+    }
+  }
+
+  if (rawDeleted.length) {
+    if (!(auth && auth.permissions && auth.permissions.canDeleteSpoilage)) {
+      errors.push({ deleted: rawDeleted.length, error: "Your permission level cannot delete entries." });
+    } else {
+      for (const del of rawDeleted) {
+        if (!del || typeof del !== "object") continue;
+        const cloudId = Number.parseInt(del.cloud_id ?? "", 10);
+        const clientKey = String(del.client_key ?? "").trim();
+        let row = null;
+        if (Number.isFinite(cloudId) && cloudId > 0) {
+          row = await env.DB.prepare("SELECT * FROM expirations WHERE id = ?").bind(cloudId).first();
+        }
+        if (!row && clientKey) {
+          row = await env.DB.prepare("SELECT * FROM expirations WHERE client_key = ?").bind(clientKey).first();
+        }
+        if (!row || Number(row.deleted || 0) === 1) continue;
+        const rev = await nextRev(env);
+        await env.DB.prepare(
+          "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE id = ?"
+        ).bind(rev, nowIso(), actor, Number(row.id)).run();
+        deletedCount += 1;
+      }
+    }
+  }
+
+  if (created || updated || deletedCount || conflicts.length) {
+    await logActivity(env, auth, "sync-spoilage", {
+      target: "spoilage",
+      detail: `desktop sync: created ${created}, updated ${updated}, deleted ${deletedCount}, conflicts ${conflicts.length}`
+        + (errors.length ? `, errors ${errors.length}` : ""),
+    });
+  }
+
+  const activeRes = await env.DB.prepare(
+    `${ENTRY_SELECT} WHERE e.deleted = 0 ORDER BY e.expiration_date ASC, e.id ASC`
+  ).all();
+  const deletedRes = await env.DB.prepare(
+    "SELECT id, client_key, rev, updated_at FROM expirations WHERE deleted = 1 ORDER BY id ASC"
+  ).all();
+
+  return json({
+    ok: true,
+    server_time: nowIso(),
+    entries: (activeRes.results || []).map(mapEntry),
+    deleted: (deletedRes.results || []).map((r) => ({
+      id: Number(r.id), client_key: r.client_key || "", rev: Number(r.rev || 0),
+      updated_at: r.updated_at || "",
+    })),
+    applied: { created, updated, unchanged, deleted: deletedCount, conflicts: conflicts.length },
+    conflicts,
+    errors,
+  });
 }
 
 export async function queryReport(env, today, days) {

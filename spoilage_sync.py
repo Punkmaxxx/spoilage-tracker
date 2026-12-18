@@ -74,6 +74,11 @@ class SyncConfig:
     branch: str = "main"
     token: str = ""                 # optional; prefer env/token_file/gh
     token_file: str = ""
+    web_url: str = ""               # Cloudflare Worker base, e.g. https://spoiled-rotten.date
+    web_token: str = ""             # Worker SYNC_TOKEN (prefer env/token_file)
+    web_token_file: str = ""
+    actor: str = ""                 # X-Actor label for activity attribution
+    device: str = ""                # X-Device label for activity attribution
 
     @property
     def configured(self) -> bool:
@@ -105,6 +110,11 @@ def load_sync_config(path=None, env=None) -> SyncConfig:
             cfg.branch = str(data.get("branch") or cfg.branch).strip() or "main"
             cfg.token = str(data.get("token") or cfg.token)
             cfg.token_file = str(data.get("token_file") or cfg.token_file)
+            cfg.web_url = str(data.get("web_url") or cfg.web_url)
+            cfg.web_token = str(data.get("web_token") or cfg.web_token)
+            cfg.web_token_file = str(data.get("web_token_file") or cfg.web_token_file)
+            cfg.actor = str(data.get("actor") or cfg.actor)
+            cfg.device = str(data.get("device") or cfg.device)
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError):
@@ -119,7 +129,17 @@ def load_sync_config(path=None, env=None) -> SyncConfig:
     if env.get("SPOILAGE_SYNC_TOKEN"):
         cfg.token = str(env["SPOILAGE_SYNC_TOKEN"]).strip()
     if env.get("SPOILAGE_SYNC_TOKEN_FILE"):
-        cfg.token_file = str(env["SPOILAGE_SYNC_TOKEN_FILE"])
+        cfg.token_file = env["SPOILAGE_SYNC_TOKEN_FILE"]
+    if env.get("SPOILAGE_WEB_URL"):
+        cfg.web_url = env["SPOILAGE_WEB_URL"].strip()
+    if env.get("SPOILAGE_CLOUD_TOKEN"):
+        cfg.web_token = env["SPOILAGE_CLOUD_TOKEN"].strip()
+    if env.get("SPOILAGE_CLOUD_TOKEN_FILE"):
+        cfg.web_token_file = env["SPOILAGE_CLOUD_TOKEN_FILE"]
+    if env.get("SPOILAGE_ACTOR"):
+        cfg.actor = env["SPOILAGE_ACTOR"].strip()
+    if env.get("SPOILAGE_DEVICE"):
+        cfg.device = env["SPOILAGE_DEVICE"].strip()
     return cfg
 
 
@@ -143,6 +163,252 @@ def resolve_token(cfg: SyncConfig, env=None, allow_gh: bool = True) -> str:
         except Exception:
             pass
     return token
+
+
+# --------------------------------------------------------------------------
+# Cloudflare D1 sync (desktop <-> web app parity)
+# --------------------------------------------------------------------------
+
+SIBLING_CLOUD_CONFIGS = (
+    Path(os.environ.get("SPOILAGE_CLOUD_CONFIG", "")).expanduser()
+    if os.environ.get("SPOILAGE_CLOUD_CONFIG") else None,
+    BASE_DIR.parent / "barcode-inventory" / "cloud-sync.json",
+    BASE_DIR / "cloud-sync.json",
+)
+SYNC_DATA_FIELDS = ("expiration_date", "quantity", "location", "entry_mode",
+                    "thrown_away", "source_db")
+
+
+def resolve_cloud(cfg: SyncConfig, env=None, allow_sibling: bool = True):
+    """Resolve (url, token, actor, device) for the Worker D1 sync endpoint.
+
+    Precedence: env SPOILAGE_WEB_URL / SPOILAGE_CLOUD_TOKEN(_FILE) -> config
+    web_url / web_token / web_token_file -> sibling barcode-inventory
+    cloud-sync.json (production token lives there) or ./cloud-sync.json.
+    """
+    env = os.environ if env is None else env
+    url = (env.get("SPOILAGE_WEB_URL") or cfg.web_url or "").strip()
+    token = (env.get("SPOILAGE_CLOUD_TOKEN") or cfg.web_token or "").strip()
+    if not token and cfg.web_token_file:
+        try:
+            token = Path(cfg.web_token_file).expanduser().read_text(
+                encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    actor = (env.get("SPOILAGE_ACTOR") or cfg.actor or "").strip()
+    device = (env.get("SPOILAGE_DEVICE") or cfg.device or "").strip()
+    if allow_sibling and (not url or not token or not actor):
+        for path in SIBLING_CLOUD_CONFIGS:
+            if path is None:
+                continue
+            try:
+                if not Path(path).exists():
+                    continue
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            if not url:
+                url = str(data.get("url") or "").strip()
+            if not token:
+                token = str(data.get("token") or "").strip()
+            if not actor:
+                actor = str(data.get("operator") or "").strip()
+            if not device:
+                device = str(data.get("device") or "").strip()
+            if url and token and actor:
+                break
+    return (url.rstrip("/"), token, actor or "Desktop app",
+            device or "Desktop app")
+
+
+def cloud_configured(cfg: SyncConfig, env=None) -> bool:
+    if not cfg.enabled:
+        return False
+    url, token, _, _ = resolve_cloud(cfg, env=env)
+    return bool(url and token)
+
+
+def _post_cloud_sync(url: str, token: str, payload: dict,
+                     actor: str = "Desktop app", device: str = "Desktop app",
+                     timeout: float = 30) -> dict:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url.rstrip("/") + "/api/sync/spoilage", data=data, method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "SpoilageTracker/1.0",
+            "X-Actor": actor,
+            "X-Device": device,
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            parsed = json.loads(exc.read().decode("utf-8", "replace") or "{}")
+            detail = parsed.get("message") or parsed.get("error") or ""
+        except Exception:
+            detail = ""
+        raise SyncError(
+            f"Cloud sync HTTP {exc.code}" + (f": {detail}" if detail else ""),
+            code=exc.code)
+    except urllib.error.URLError as exc:
+        raise SyncError(f"Cloud sync unavailable: {exc.reason}")
+    except Exception as exc:
+        raise SyncError(f"Cloud sync failed: {exc}")
+
+
+def _cloud_base_fields(row: dict) -> dict | None:
+    raw = row.get("cloud_base_json") or ""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {k: data[k] for k in SYNC_DATA_FIELDS if k in data}
+
+
+def cloud_sync_now(config: SyncConfig | None = None,
+                   store: SpoilageStore | None = None, store_path=None,
+                   catalog: ReferenceCatalog | None = None,
+                   token: str | None = None, url: str | None = None,
+                   actor: str | None = None, device: str | None = None,
+                   poster=None, env=None) -> dict:
+    """Push local changes to D1 and pull cloud changes back into SQLite.
+
+    Each desktop row carries a stable ``client_key``; unchanged rows send
+    their last synced ``base_fields`` so the Worker merges per-field changes
+    safely (fields also changed on the web keep the cloud value and are
+    reported as conflicts).  Local edits during the HTTP request are protected
+    by a per-row guard; local deletions were queued in ``sync_deleted`` and are
+    sent as tombstones.  Fully transactional per row via SQLite.
+    """
+    cfg = config or load_sync_config()
+    if not cfg.enabled:
+        raise SyncError("Cloud sync is disabled (enabled=false).")
+    r_url, r_token, r_actor, r_device = resolve_cloud(cfg, env=env)
+    url = (url or r_url).rstrip("/")
+    token = token or r_token
+    actor = actor or r_actor
+    device = device or r_device
+    if not url or not token:
+        raise SyncError(
+            "Cloud sync not configured: set web_url in spoilage-sync.json / "
+            "SPOILAGE_WEB_URL and cloud token (SPOILAGE_CLOUD_TOKEN(_FILE) "
+            "or sibling barcode-inventory/cloud-sync.json).")
+
+    own_store = store is None
+    store_obj = store
+    if store_obj is None:
+        store_obj = SpoilageStore(store_path or default_store_path())
+    try:
+        store_obj.ensure_sync_keys()
+        rows = store_obj.list_entries()
+        entries = []
+        guard: dict[int, tuple[str, int]] = {}
+        for row in rows:
+            local_id = int(row["id"])
+            cloud_id = int(row.get("cloud_id") or 0)
+            cloud_rev = int(row.get("cloud_rev") or 0)
+            guard[local_id] = (str(row.get("updated_at") or ""), cloud_rev)
+            entry = {
+                "client_key": str(row.get("client_key") or ""),
+                "cloud_id": cloud_id,
+                "legacy_id": 0 if cloud_id else local_id,
+                "base_rev": cloud_rev,
+                "upc": str(row.get("upc") or ""),
+                "expiration_date": str(row.get("expiration_date") or ""),
+                "quantity": int(row.get("quantity") or 0),
+                "location": str(row.get("location") or "backstock"),
+                "entry_mode": str(row.get("entry_mode") or "delivery"),
+                "thrown_away": int(row.get("thrown_away") or 0),
+                "source_db": str(row.get("source_db") or ""),
+                "recorded_at": str(row.get("recorded_at") or ""),
+                "updated_at": str(row.get("updated_at") or ""),
+            }
+            base = _cloud_base_fields(row)
+            if base is not None:
+                entry["base_fields"] = base
+            entries.append(entry)
+        deleted = [{
+            "client_key": str(d.get("client_key") or ""),
+            "cloud_id": int(d.get("cloud_id") or 0),
+        } for d in store_obj.list_sync_deleted()]
+        payload = {"entries": entries, "deleted": deleted, "device": device}
+
+        post = poster or _post_cloud_sync
+        data = post(url, token, payload, actor, device)
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            raise SyncError("Cloud sync returned an invalid response.")
+
+        inserted_local = updated_local = synced_local = skipped_local = 0
+        for ce in data.get("entries") or []:
+            res = store_obj.apply_cloud_entry(ce, guard=guard)
+            status = res.get("status")
+            if status == "inserted":
+                inserted_local += 1
+            elif status == "updated":
+                updated_local += 1
+            elif status == "synced":
+                synced_local += 1
+            elif status == "skipped":
+                skipped_local += 1
+
+        removed_local = 0
+        for tomb in data.get("deleted") or []:
+            if not isinstance(tomb, dict):
+                continue
+            if store_obj.remove_cloud_deleted(
+                    cloud_id=tomb.get("id"), client_key=tomb.get("client_key")):
+                removed_local += 1
+
+        errors = data.get("errors") if isinstance(data.get("errors"), list) else []
+        delete_errors = any("delete" in str(e.get("error") or "").lower()
+                            for e in errors if isinstance(e, dict))
+        if deleted and not delete_errors:
+            store_obj.clear_sync_deleted()
+
+        applied = data.get("applied") if isinstance(data.get("applied"), dict) else {}
+        conflicts = data.get("conflicts") if isinstance(data.get("conflicts"), list) else []
+        changed_local = bool(inserted_local or updated_local or removed_local)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        result = {
+            "url": url,
+            "uploaded_at": data.get("server_time") or now,
+            "server_time": data.get("server_time") or now,
+            "applied": applied,
+            "conflicts": conflicts,
+            "errors": errors,
+            "inserted_local": inserted_local,
+            "updated_local": updated_local,
+            "synced_local": synced_local,
+            "skipped_local": skipped_local,
+            "removed_local": removed_local,
+            "deleted_sent": len(deleted),
+            "changed_local": changed_local,
+            "local_entries": len(rows),
+            "cloud_entries": len(data.get("entries") or []),
+        }
+        store_obj.set_meta("last_cloud_sync_at", now)
+        store_obj.set_meta("last_cloud_sync_result", json.dumps({
+            k: result[k] for k in ("url", "server_time", "applied", "conflicts",
+                                   "errors", "inserted_local", "updated_local",
+                                   "synced_local", "removed_local",
+                                   "changed_local", "cloud_entries")
+        }, ensure_ascii=False))
+        return result
+    finally:
+        if own_store and store_obj is not None:
+            store_obj.close()
 
 
 # --------------------------------------------------------------------------

@@ -38,7 +38,8 @@ from spoilage_db import (EXPORT_FIELDS, REPORT_DAYS, ReferenceCatalog,
                          parse_quantity)
 from spoilage_mail import (daily_email_due, load_mail_config,
                            send_report_email)
-from spoilage_sync import SyncError, load_sync_config, sync_now
+from spoilage_sync import (SyncError, cloud_configured, cloud_sync_now,
+                           load_sync_config, sync_now)
 
 
 def _fmt_table_row(entry: dict) -> str:
@@ -117,19 +118,40 @@ def _send_email_now(store, catalog, config_path=None) -> int:
 
 
 def _run_sync(store, catalog, config_path=None) -> int:
-    """Upload the spoilage DB + reference snapshot to the cloud repo."""
+    """Sync desktop rows both ways with D1, then back up to the GitHub repo."""
     cfg = load_sync_config(config_path)
-    try:
-        res = sync_now(config=cfg, store=store, catalog=catalog)
-    except SyncError as exc:
-        print(f"Sync failed: {exc}")
+    ok = True
+    cloud_on = cloud_configured(cfg)
+    github_on = bool(cfg.configured and cfg.enabled and not cfg.problems())
+    if not cloud_on and not github_on:
+        print("Sync failed: Cloud sync not configured: "
+              + "; ".join(cfg.problems() if cfg.problems() else
+                          ["disabled in spoilage-sync.json"]))
         return 1
-    except Exception as exc:
-        print(f"Sync failed: {exc}")
-        return 1
-    print(f"Synced {len(res['files'])} files to {res['repo']} "
-          f"({res['report_count']} expiring items) at {res['uploaded_at']}")
-    return 0
+    if cloud_on:
+        try:
+            res = cloud_sync_now(config=cfg, store=store, catalog=catalog)
+            applied = res.get("applied") or {}
+            print(f"Cloud synced with {res['url']}: created {applied.get('created', 0)}, "
+                  f"updated {applied.get('updated', 0)}, deleted {applied.get('deleted', 0)}, "
+                  f"conflicts {applied.get('conflicts', 0)}; pulled new {res['inserted_local']}, "
+                  f"pulled changes {res['updated_local']}, removed {res['removed_local']} "
+                  f"({res['cloud_entries']} cloud entries)")
+            for err in res.get("errors") or []:
+                print(f"Cloud sync entry error: {err.get('error')}")
+                ok = False
+        except Exception as exc:
+            print(f"Cloud sync failed: {exc}")
+            ok = False
+    if github_on:
+        try:
+            res = sync_now(config=cfg, store=store, catalog=catalog)
+            print(f"Backup synced {len(res['files'])} files to {res['repo']} "
+                  f"({res['report_count']} expiring items) at {res['uploaded_at']}")
+        except Exception as exc:
+            print(f"Backup sync failed: {exc}")
+            ok = False
+    return 0 if ok else 1
 
 
 def daily_daemon(store, catalog) -> int:
@@ -350,8 +372,8 @@ def main(argv=None) -> int:
                         help="stay running and send the daily email once a "
                              "day at the configured daily_time")
     parser.add_argument("--sync", action="store_true",
-                        help="upload spoilage.db + reference snapshot to the "
-                             "configured GitHub data repo")
+                        help="sync entries both ways with the web D1 database "
+                             "and back up spoilage.db to the GitHub data repo")
     parser.add_argument("--mail-config", help="path to spoilage-mail.json")
     parser.add_argument("--sync-config", help="path to spoilage-sync.json")
     args = parser.parse_args(argv)

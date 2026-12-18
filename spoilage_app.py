@@ -48,7 +48,8 @@ from spoilage_db import (APP_NAME, EXPORT_FIELDS, REPORT_DAYS,
 from spoilage_mail import (DEFAULT_MAIL_CONFIG, daily_email_due,
                            load_mail_config, save_mail_recipients,
                            send_report_email)
-from spoilage_sync import SyncError, load_sync_config, sync_now
+from spoilage_sync import (SyncError, cloud_configured, cloud_sync_now,
+                         load_sync_config, resolve_cloud, sync_now)
 
 
 # ── macOS-inspired style constants (shared with barcode-inventory) ────
@@ -905,6 +906,7 @@ class SpoilageApp:
         self._sync_busy = False
         self._shutting_down = False
         self._last_sync_attempt = 0.0
+        self._last_cloud_pull_attempt = 0.0
         self._sync_fail_logged = False
         self._ui_queue: queue.Queue = queue.Queue()
         self._tick_after_id = None
@@ -1666,8 +1668,17 @@ class SpoilageApp:
             self._log(f"Daily email config error: {exc}")
         try:
             scfg = load_sync_config()
-            if scfg.configured:
-                self._log(f"Cloud sync: on → {scfg.repo} "
+            cloud_on = cloud_configured(scfg)
+            github_on = scfg.configured and scfg.enabled and not scfg.problems()
+            if cloud_on:
+                web_url, _token, _actor, _device = resolve_cloud(scfg)
+                target = f"D1 {web_url}"
+                if github_on:
+                    target += f" + backup {scfg.repo}"
+                self._log(f"Cloud sync: on → {target} "
+                          "(auto-push/pull when online and before exit)")
+            elif github_on:
+                self._log(f"Cloud sync: on → backup {scfg.repo} "
                           "(auto-upload when online and before exit)")
             else:
                 self._log("Cloud sync: off — create spoilage-sync.json "
@@ -1780,7 +1791,7 @@ class SpoilageApp:
                       "sending report…")
             self._start_email_worker(trigger="scheduled")
 
-    # -- cloud sync ------------------------------------------------------
+    # -- cloud sync (D1 push/pull + GitHub backup) -----------------------
     def _maybe_sync_auto(self) -> None:
         if self._sync_busy or self._shutting_down:
             return
@@ -1788,22 +1799,56 @@ class SpoilageApp:
             cfg = load_sync_config()
         except Exception:
             return
-        if not cfg.configured:
+        cloud_on = cloud_configured(cfg)
+        github_on = cfg.configured and cfg.enabled and not cfg.problems()
+        if not cloud_on and not github_on:
             return
-        if self.store.get_meta("dirty", "0") != "1":
-            return
+        dirty = self.store.get_meta("dirty", "0") == "1"
         now = time.monotonic()
-        if now - self._last_sync_attempt < 20.0:
+        if dirty:
+            if now - self._last_sync_attempt < 5.0:
+                return
+            self._start_sync_worker(trigger="auto", cfg=cfg)
             return
-        self._start_sync_worker(trigger="auto", cfg=cfg)
+        if cloud_on:
+            # Periodic pull keeps the desktop table in parity with web/D1
+            # even when this device made no local changes.
+            if now - self._last_cloud_pull_attempt < 15.0:
+                return
+            self._last_cloud_pull_attempt = now
+            self._start_sync_worker(trigger="pull", cfg=cfg)
+
+    @staticmethod
+    def _sync_summary(trigger: str, cloud_res: dict | None) -> str:
+        if not cloud_res:
+            return ""
+        applied = cloud_res.get("applied") or {}
+        bits = []
+        for key, label in (("created", "created"), ("updated", "updated"),
+                           ("deleted", "deleted"), ("conflicts", "conflict(s)")):
+            n = int(applied.get(key) or 0)
+            if n:
+                bits.append(f"{key} {n}" if key == "conflicts" else f"{label} {n}")
+        for key, label in (("inserted_local", "pulled new"),
+                           ("updated_local", "pulled changes"),
+                           ("removed_local", "removed cloud-deleted")):
+            n = int(cloud_res.get(key) or 0)
+            if n:
+                bits.append(f"{label} {n}")
+        if bits:
+            return (f"Cloud sync ({trigger}): " + ", ".join(bits) +
+                    f" — {cloud_res.get('cloud_entries', 0)} cloud entries")
+        return f"Cloud sync ({trigger}): up to date ({cloud_res.get('cloud_entries', 0)} entries)"
 
     def _start_sync_worker(self, trigger: str = "manual", cfg=None) -> None:
         cfg = cfg or load_sync_config()
-        problems = cfg.problems()
-        if problems or not cfg.enabled:
+        cloud_on = cloud_configured(cfg)
+        github_problems = cfg.problems()
+        github_on = bool(cfg.configured and cfg.enabled and not github_problems)
+        if not cloud_on and not github_on:
             if trigger == "manual":
                 self._log("Cloud sync not configured: "
-                          + ("; ".join(problems) if problems else
+                          + ("; ".join(github_problems) if github_problems else
                              "disabled in spoilage-sync.json"))
             return
         if self._sync_busy:
@@ -1812,29 +1857,95 @@ class SpoilageApp:
             return
         self._sync_busy = True
         self._last_sync_attempt = time.monotonic()
+        if cloud_on:
+            self._last_cloud_pull_attempt = self._last_sync_attempt
         store = self.store
         catalog = self.catalog
+        rev_before = str(store.get_meta("revision", "0") or "0")
+        was_dirty = store.get_meta("dirty", "0") == "1"
 
         def work():
-            try:
-                res = sync_now(config=cfg, store=store, catalog=catalog)
-                self._sync_fail_logged = False
-                msg = (f"Cloud sync ({trigger}): uploaded "
-                       f"{len(res['files'])} files to {res['repo']} "
-                       f"({res['report_count']} expiring items) "
-                       f"at {res['uploaded_at']}")
-                self._ui(lambda: self._log(msg))
-            except Exception as exc:
-                should_log = (not self._sync_fail_logged
-                              or trigger == "manual")
+            cloud_res = None
+            github_res = None
+            cloud_err = github_err = None
+            if cloud_on:
+                try:
+                    cloud_res = cloud_sync_now(config=cfg, store=store,
+                                               catalog=catalog)
+                except Exception as exc:
+                    cloud_err = exc
+            cloud_changed = bool(
+                cloud_res and (cloud_res.get("changed_local") or
+                               any((cloud_res.get("applied") or {}).get(k)
+                                   for k in ("created", "updated", "deleted")) or
+                               cloud_res.get("deleted_sent")))
+            should_backup = github_on and (
+                trigger == "manual" or was_dirty or cloud_changed)
+            if should_backup:
+                try:
+                    github_res = sync_now(config=cfg, store=store,
+                                          catalog=catalog)
+                except Exception as exc:
+                    github_err = exc
+            if cloud_on and not github_on and not cloud_err:
+                # No GitHub backup configured: clear dirty once cloud push
+                # succeeded and no local write happened during the request.
+                if str(store.get_meta("revision", "0") or "0") == rev_before:
+                    store.set_meta("dirty", "0")
+            if cloud_err:
+                should_log = (not self._sync_fail_logged or trigger == "manual")
                 if should_log:
                     self._sync_fail_logged = True
-                    msg = f"Cloud sync ({trigger}) unavailable: {exc}"
-                    if trigger == "auto":
+                    msg = f"Cloud sync ({trigger}) unavailable: {cloud_err}"
+                    if trigger in ("auto", "pull"):
                         msg += " — will retry automatically when online."
                     self._ui(lambda: self._log(msg))
-            finally:
-                self._sync_busy = False
+                if github_res is not None:
+                    self._ui(lambda: self._log(
+                        f"Backup sync ({trigger}): uploaded {len(github_res['files'])} "
+                        f"files to {github_res['repo']} at {github_res['uploaded_at']}"))
+                if github_err and (not self._sync_fail_logged or trigger == "manual"):
+                    self._sync_fail_logged = True
+                    self._ui(lambda: self._log(
+                        f"Backup sync ({trigger}) unavailable: {github_err}"))
+            elif github_err:
+                should_log = (not self._sync_fail_logged or trigger == "manual")
+                if cloud_res is not None:
+                    msg = self._sync_summary(trigger, cloud_res)
+                    if trigger == "manual" or cloud_changed or was_dirty:
+                        self._ui(lambda: self._log(msg))
+                    if cloud_res.get("changed_local"):
+                        self._ui(lambda: self.refresh_list())
+                if should_log:
+                    self._sync_fail_logged = True
+                    self._ui(lambda: self._log(
+                        f"Backup sync ({trigger}) unavailable: {github_err} "
+                        "— D1 sync still succeeded; will retry automatically."))
+            else:
+                self._sync_fail_logged = False
+                if cloud_res is not None:
+                    msg = self._sync_summary(trigger, cloud_res)
+                    quiet = (trigger == "pull" and not cloud_changed
+                             and not cloud_res.get("conflicts")
+                             and not cloud_res.get("errors"))
+                    if trigger == "manual" or not quiet:
+                        self._ui(lambda: self._log(msg))
+                    conflicts = cloud_res.get("conflicts") or []
+                    if conflicts:
+                        fields = sorted({str(c.get("label") or c.get("field"))
+                                         for c in conflicts})
+                        detail = ("Cloud sync kept cloud value(s) for conflicting "
+                                  "field(s): " + ", ".join(fields))
+                        self._ui(lambda: self._log(detail))
+                    if cloud_res.get("changed_local"):
+                        self._ui(lambda: self.refresh_list())
+                if github_res is not None:
+                    msg = (f"Backup sync ({trigger}): uploaded "
+                           f"{len(github_res['files'])} files to {github_res['repo']} "
+                           f"({github_res['report_count']} expiring items) "
+                           f"at {github_res['uploaded_at']}")
+                    self._ui(lambda: self._log(msg))
+            self._sync_busy = False
 
         threading.Thread(target=work, daemon=True,
                          name="spoilage-sync").start()
@@ -1854,15 +1965,28 @@ class SpoilageApp:
             pass
         try:
             cfg = load_sync_config()
-            if cfg.configured and self.store.get_meta("dirty", "0") == "1":
+            cloud_on = cloud_configured(cfg)
+            github_on = bool(cfg.configured and cfg.enabled and not cfg.problems())
+            dirty = self.store.get_meta("dirty", "0") == "1"
+            cloud_needs = cloud_on and (
+                dirty or bool(self.store.list_sync_deleted())
+                or any(not int(r.get("cloud_rev") or 0)
+                       for r in self.store.list_entries()))
+            if cloud_needs or (github_on and dirty):
                 self._log("Shutting down — final cloud sync…")
                 done = threading.Event()
                 result: dict = {}
 
                 def work():
                     try:
-                        result["ok"] = sync_now(config=cfg, store=self.store,
-                                                catalog=self.catalog)
+                        if cloud_on:
+                            result["cloud"] = cloud_sync_now(
+                                config=cfg, store=self.store,
+                                catalog=self.catalog)
+                        if github_on and (dirty or cloud_needs):
+                            result["github"] = sync_now(
+                                config=cfg, store=self.store,
+                                catalog=self.catalog)
                     except Exception as exc:
                         result["err"] = str(exc)
                     finally:

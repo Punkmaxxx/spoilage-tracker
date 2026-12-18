@@ -21,7 +21,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
 | `inventory_categories` | 60 preset categories plus custom additions |
 | `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
-| `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata, `location` shelf/backstock, `entry_mode` delivery/inventory, `thrown_away` units thrown away; remaining = quantity - thrown_away) |
+| `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata, `location` shelf/backstock, `entry_mode` delivery/inventory, `thrown_away` units thrown away, `client_key` stable desktop↔D1 sync id; remaining = quantity - thrown_away) |
 | `report_recipients` | admin-managed running list of daily/week report email recipients (`email` PK COLLATE NOCASE, `created_at`, `created_by`) |
 | `users` | named accounts (username, display_name, role, PBKDF2 password hash/salt, must_change_password, active, legacy) |
 | `activity_log` | audit trail: at, actor, actor_role, `device`, action, db_slug, target, detail |
@@ -51,6 +51,7 @@ GET    /api/report?days=6        coming-week report + red_flags (default days=6 
 GET    /api/report/recipients    admin: stored running list + env fallback/effective
 PUT    /api/report/recipients    admin: replace recipient list {emails:[…] or text}
 POST   /api/report/send-email    admin: send coming-week report now via Brevo
+POST   /api/sync/spoilage        desktop↔D1 entry sync (push/pull/tombstones, per-field merge)
 ```
 
 **Inventory**
@@ -104,7 +105,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v10`. **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v11` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -284,6 +285,32 @@ local backup uploader).
   stock summaries subtract thrown units too. `POST /api/expirations` accepts
   optional `thrown_away` (offline pending-create replay after marking a
   queued row thrown away).
+- **Desktop ↔ D1 spoilage sync (`POST /api/sync/spoilage`, auth canWrite):**
+  the desktop app (`spoilage_sync.py cloud_sync_now`) sends
+  `{entries:[{client_key, cloud_id, legacy_id, base_rev, base_fields?, upc,
+  expiration_date, quantity, location, entry_mode, thrown_away, source_db,
+  recorded_at, updated_at}], deleted:[{client_key, cloud_id}], device}` and
+  receives all active rows + tombstones:
+  `{ok, server_time, entries:[…mapEntry incl. client_key/rev], deleted:[{id,
+  client_key, rev, updated_at}], applied:{created, updated, unchanged,
+  deleted, conflicts}, conflicts:[{field, label, local_value, cloud_value}],
+  errors}`. Matching order: `cloud_id` → `client_key` → one-time **legacy
+  adoption** for pre-sync rows (`id` + `upc` + matching `recorded_at` while
+  D1 `client_key` is NULL/empty; sets the desktop key, never duplicates).
+  With `base_fields` (last synced field snapshot from desktop
+  `cloud_base_json`), only desktop-changed fields are considered; fields also
+  changed in D1 keep the **cloud value** as a conflict, non-conflicting fields
+  merge. Without `base_fields` (new/legacy first sync) newer `updated_at`
+  wins. New entries require `client_key` + UPC/date/quantity and are inserted
+  with `client_key`; existing rows adopt a missing `client_key`. Validation
+  errors are returned per entry (non-fatal, 200 with `errors`). `deleted`
+  soft-deletes matching active rows (requires `canDeleteSpoilage`; otherwise
+  error in `errors`); deleted rows and tombstones are always returned so the
+  client converges (cloud deletion wins). Updates stamp `field_updates` and a
+  summary `sync-spoilage` activity row with device/actor; no `op_id` cache is
+  required because rows are matched idempotently by key/cloud_id. Desktop
+  sends `X-Actor`/`X-Device` labels and keeps local edits made while the HTTP
+  request was in flight (row guard).
 - **Migration:** `migrations/0004_users_attribution_conflict.sql` adds user
   table, activity log, attribution columns, legacy `admin` row;
   `migrations/0005_field_conflicts_device_labels.sql` adds `field_updates`
@@ -333,7 +360,9 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v10`).
+  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v11`
+  with **network-first** fetch so online devices always pick up new shell
+  assets immediately after a deploy, cache as offline fallback).
   Each app also stores its last server state in `localStorage`:
   `spoilage_local_cache_v1`, `spoilage_catalog_v1` (full reference catalogue),
   `inventory_local_cache_v1` (per aisle database). Delivery check-in works
@@ -372,7 +401,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 |---|---|
 | `src/index.js` | router + login/session |
 | `src/util.js` | responses, dates, revision clock, auth, op cache |
-| `src/spoilage.js` | spoilage handlers + reference catalog |
+| `src/spoilage.js` | expiry + reference catalog handlers (`queryReport` shared with daily email), desktop↔D1 sync (`handleSyncSpoilage`) |
 | `src/inventory.js` | database/category management + state |
 | `src/inventory_products.js` | scan / edit / delete / relookup + per-database lookup queue drain |
 | `src/lookup.js` | lookup providers, inference, measures, brand normalization |
@@ -381,9 +410,9 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v10`, includes `/outbox.js`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v11`, network-first + offline fallback; includes `/outbox.js`) |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
-| `tests/` | Node test suite (`npm test`, 27 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs` |
+| `tests/` | Node test suite (`npm test`, 28 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs` |
 | `migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
@@ -421,7 +450,7 @@ Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (27 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (28 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -431,7 +460,9 @@ mapping (`fields.test.mjs`, `lookup.test.mjs`), the shared offline outbox
 concurrent flush, device label — `outbox.test.mjs`), and stage-one report /
 recipient helpers (`src/spoilage.js` red flags/7-day defaults/location
 normalization + `src/daily_email.js` 7-day text/HTML color tables, red-flag
-banner, recipient parsing/validation/report days, and thrown-away remaining
-stock/red-flag/report quantities — `report.test.mjs`). Python desktop suites
-live in the sibling repos (`python3 -m unittest test_spoilage` → 30 tests;
-`barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).
+banner, recipient parsing/validation/report days, thrown-away remaining
+stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
+`report.test.mjs`). Python desktop suites live in the sibling repos
+(`python3 -m unittest test_spoilage` → 32 tests incl. cloud sync push/pull/
+conflict/tombstone/guard; `barcode-inventory`
+`python3 -m unittest test_inventory` → 101 tests).

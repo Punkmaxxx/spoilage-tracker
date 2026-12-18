@@ -5,7 +5,8 @@ import {
   FIELD_LABELS, normalizeFieldValue, valuesEqual,
 } from "../src/fields.js";
 import {
-  DEFAULT_REPORT_DAYS, RED_FLAG_DAYS, normalizeLocation, redFlagItems, redFlagLines,
+  DEFAULT_REPORT_DAYS, RED_FLAG_DAYS, mapEntry, normalizeLocation,
+  redFlagItems, redFlagLines,
 } from "../src/spoilage.js";
 import {
   buildReportText, buildReportHtml, buildReportSubject, parseRecipients,
@@ -108,6 +109,22 @@ test("thrown away units reduce report stock and red-flag quantities", () => {
   assert.match(html, /class='qty'[^>]*>12<\/td>/);
   assert.match(html, /class='qty'[^>]*>6<\/td>/);
   assert.match(html, /Whole Milk — <b>12 units<\/b>/);
+});
+
+test("mapEntry exposes thrown, remaining and cloud client_key parity fields", () => {
+  const mapped = mapEntry({
+    id: 7, upc: "036000291452", title: "Whole Milk", brand: "Lactaid",
+    category: "Milk", size: "1 gal", source_db: "Dairy", location: "Shelf",
+    entry_mode: "inventory", quantity: 10, thrown_away: 4,
+    expiration_date: "2026-12-18", recorded_at: "2026-12-16T00:00:00Z",
+    updated_at: "2026-12-18T00:00:00Z", rev: 12, client_key: "desk-1",
+    field_updates: "{}",
+  });
+  assert.equal(mapped.location, "shelf");
+  assert.equal(mapped.thrown_away, 4);
+  assert.equal(mapped.remaining_quantity, 6);
+  assert.equal(mapped.client_key, "desk-1");
+  assert.equal(mapped.rev, 12);
 });
 
 test("recipient parsing, validation and report days", () => {

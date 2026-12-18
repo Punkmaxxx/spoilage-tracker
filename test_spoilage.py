@@ -834,6 +834,150 @@ class TestSync(TempDirCase):
         self.assertEqual(store.current_stock("036000291452"), 3)
         store.close()
 
+    def test_cloud_sync_push_pull_conflict_delete_and_guard(self):
+        store = sd.SpoilageStore(self.tmp / "spoilage-cloud.db")
+        a = store.add_entry("036000291452", (TODAY + timedelta(days=1)).isoformat(),
+                            10, "Dairy", today=TODAY)
+        b = store.add_entry("012000161155", (TODAY + timedelta(days=3)).isoformat(),
+                            5, "Chips", today=TODAY)
+        cfg = ss.SyncConfig(enabled=True, repo="o/r", web_url="https://example.test",
+                            web_token="tok", actor="Desktop", device="Front PC")
+        seen = []
+
+        def cloud_entry(cid, key, row, **over):
+            e = {
+                "id": cid, "client_key": key, "upc": row["upc"],
+                "expiration_date": row["expiration_date"],
+                "quantity": int(row["quantity"]), "source_db": row["source_db"],
+                "location": row["location"], "entry_mode": row["entry_mode"],
+                "thrown_away": int(row.get("thrown_away") or 0),
+                "remaining_quantity": int(row["quantity"]) - int(row.get("thrown_away") or 0),
+                "recorded_at": row["recorded_at"], "updated_at": "2026-12-18T06:00:00Z",
+                "rev": 5, "title": "x", "brand": "", "category": "", "size": "",
+                "field_updates": {},
+            }
+            e.update(over)
+            return e
+
+        web_cloud = {"id": 3, "client_key": "web-3", "upc": "860003435687",
+                     "expiration_date": (TODAY + timedelta(days=2)).isoformat(),
+                     "quantity": 7, "source_db": "Dairy", "location": "shelf",
+                     "entry_mode": "delivery", "thrown_away": 0,
+                     "remaining_quantity": 7, "recorded_at": "2026-12-18T01:00:00Z",
+                     "updated_at": "2026-12-18T01:00:00Z", "rev": 8,
+                     "title": "Eggs", "brand": "", "category": "", "size": "",
+                     "field_updates": {}}
+
+        def poster1(url, token, payload, actor, device):
+            seen.append((url, token, actor, device, payload))
+            entries = [
+                cloud_entry(1, payload["entries"][0]["client_key"], a, thrown_away=4),
+                cloud_entry(2, payload["entries"][1]["client_key"], b),
+                # web-only row not present on desktop
+                web_cloud,
+            ]
+            return {"ok": True, "server_time": "2026-12-18T06:00:00Z",
+                    "entries": entries, "deleted": [],
+                    "applied": {"created": 0, "updated": 1, "unchanged": 1,
+                                "deleted": 0, "conflicts": 0},
+                    "conflicts": [], "errors": []}
+
+        res = ss.cloud_sync_now(config=cfg, store=store, poster=poster1)
+        self.assertEqual(seen[0][0], "https://example.test")
+        self.assertEqual(seen[0][1], "tok")
+        self.assertEqual(seen[0][2:4], ("Desktop", "Front PC"))
+        # legacy rows sent client_key + legacy_id with no base_fields
+        p_a = seen[0][4]["entries"][0]
+        self.assertTrue(p_a["client_key"].startswith("desk-"))
+        self.assertEqual(p_a["legacy_id"], a["id"])
+        self.assertNotIn("base_fields", p_a)
+        self.assertEqual(res["inserted_local"], 1)
+        self.assertEqual(res["updated_local"], 1)
+        self.assertEqual(res["synced_local"], 1)
+        self.assertTrue(res["changed_local"])
+        row_a = store.get_entry(a["id"])
+        self.assertEqual(row_a["cloud_id"], 1)
+        self.assertEqual(row_a["cloud_rev"], 5)
+        self.assertEqual(row_a["thrown_away"], 4)
+        self.assertIn("thrown_away", json.loads(row_a["cloud_base_json"]))
+        rows = store.list_entries()
+        web_row = [r for r in rows if r["upc"] == "860003435687"][0]
+        self.assertEqual(web_row["cloud_id"], 3)
+        self.assertEqual(web_row["client_key"], "web-3")
+        self.assertEqual(web_row["location"], "shelf")
+        self.assertIn("last_cloud_sync_at", store.all_meta())
+
+        # Second sync: local thrown edit sends base_fields; cloud conflict wins
+        store.update_entry(a["id"], thrown_away=8, today=TODAY)
+        store.delete_entry(b["id"])
+
+        def poster2(url, token, payload, actor, device):
+            entry_a = payload["entries"][0]
+            self.assertEqual(entry_a["cloud_id"], 1)
+            self.assertEqual(entry_a["base_fields"]["thrown_away"], 4)
+            self.assertEqual(entry_a["thrown_away"], 8)
+            self.assertEqual(payload["entries"][1]["cloud_id"], 3)
+            self.assertEqual(payload["deleted"][0]["cloud_id"], b["id"])
+            cloud_a = cloud_entry(1, entry_a["client_key"], row_a,
+                                  thrown_away=5, updated_at="2026-12-18T06:05:00Z", rev=9)
+            return {"ok": True, "server_time": "2026-12-18T06:05:00Z",
+                    "entries": [cloud_a, web_cloud],
+                    "deleted": [{"id": b["id"], "client_key": payload["deleted"][0]["client_key"],
+                                 "rev": 9, "updated_at": "2026-12-18T06:05:00Z"}],
+                    "applied": {"created": 0, "updated": 1, "unchanged": 1,
+                                "deleted": 1, "conflicts": 1},
+                    "conflicts": [{"field": "thrown_away", "label": "Thrown away",
+                                   "local_value": 8, "cloud_value": 5}],
+                    "errors": []}
+
+        res2 = ss.cloud_sync_now(config=cfg, store=store, poster=poster2)
+        self.assertEqual(res2["conflicts"][0]["field"], "thrown_away")
+        self.assertEqual(store.get_entry(a["id"])["thrown_away"], 5)
+        self.assertEqual(store.get_entry(a["id"])["cloud_rev"], 9)
+        self.assertEqual(store.list_sync_deleted(), [])  # tombstone acknowledged
+        self.assertIsNone(store.get_entry(b["id"]))       # deleted locally + cloud
+
+        # In-flight local edit guard: poster mutates local row after payload built;
+        # apply_cloud_entry must skip overwriting it.
+        def poster3(url, token, payload, actor, device):
+            store.update_entry(a["id"], thrown_away=2, today=TODAY)
+            return {"ok": True, "server_time": "2026-12-18T06:06:00Z",
+                    "entries": [cloud_entry(1, payload["entries"][0]["client_key"],
+                                            {**row_a, "thrown_away": 5},
+                                            thrown_away=5, rev=10,
+                                            updated_at="2026-12-18T06:06:00Z"),
+                                web_cloud],
+                    "deleted": [],
+                    "applied": {"created": 0, "updated": 0, "unchanged": 2,
+                                "deleted": 0, "conflicts": 0},
+                    "conflicts": [], "errors": []}
+
+        res3 = ss.cloud_sync_now(config=cfg, store=store, poster=poster3)
+        self.assertEqual(res3["skipped_local"], 1)
+        self.assertEqual(store.get_entry(a["id"])["thrown_away"], 2)
+        store.close()
+
+    def test_cloud_config_resolution(self):
+        cfg = ss.SyncConfig(enabled=True, web_url="https://w.example/",
+                            web_token="tok", actor="Desk", device="PC")
+        self.assertTrue(ss.cloud_configured(cfg, env={}))
+        self.assertEqual(
+            ss.resolve_cloud(cfg, env={}, allow_sibling=False),
+            ("https://w.example", "tok", "Desk", "PC"))
+        tokf = self.tmp / "cloud.token"
+        tokf.write_text("filetok\n", encoding="utf-8")
+        cfg2 = ss.SyncConfig(enabled=True, web_url="https://w.example",
+                             web_token_file=str(tokf), device="PC")
+        self.assertEqual(ss.resolve_cloud(cfg2, env={}, allow_sibling=False)[:2],
+                         ("https://w.example", "filetok"))
+        self.assertEqual(
+            ss.resolve_cloud(cfg2, env={"SPOILAGE_WEB_URL": "https://env.example",
+                                        "SPOILAGE_CLOUD_TOKEN": "envtok",
+                                        "SPOILAGE_ACTOR": "Env Desk"},
+                             allow_sibling=False),
+            ("https://env.example", "envtok", "Env Desk", "PC"))
+        self.assertFalse(ss.cloud_configured(ss.SyncConfig(enabled=False), env={}))
+
     def test_build_bundle(self):
         ref, cat = self._ref()
         store = sd.SpoilageStore(self.tmp / "spoilage.db")

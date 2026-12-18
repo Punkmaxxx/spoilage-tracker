@@ -1,5 +1,5 @@
 // Spoiled Rotten service worker — caches the app shell so both apps can open offline.
-const CACHE_NAME = "spoiled-rotten-shell-v10";
+const CACHE_NAME = "spoiled-rotten-shell-v11";
 const SHELL = [
   "/",
   "/landing.css",
@@ -36,19 +36,15 @@ self.addEventListener("fetch", (event) => {
   if (url.pathname.startsWith("/api/")) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(req);
-    if (cached) {
-      // Refresh the cache in the background when online.
-      fetch(req).then((resp) => {
-        if (resp && resp.ok) cache.put(req, resp.clone());
-      }).catch(() => {});
-      return cached;
-    }
     try {
+      // Network-first so deploys (shell HTML/CSS/JS) appear immediately when
+      // online; the cache is the offline fallback.
       const resp = await fetch(req);
       if (resp && resp.ok) cache.put(req, resp.clone());
       return resp;
     } catch (_) {
+      const cached = await cache.match(req);
+      if (cached) return cached;
       return new Response("Offline and not cached.", {
         status: 503,
         headers: { "content-type": "text/plain" },

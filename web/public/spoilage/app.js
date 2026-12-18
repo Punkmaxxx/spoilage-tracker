@@ -521,7 +521,7 @@
     const reportDays = state.meta.report_days ?? 6;
     for (const e of state.entries) {
       const d = daysUntil(e.expiration_date, state.today);
-      units += Number(e.quantity || 0);
+      units += Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0));
       if (d < 0) expired += 1;
       if (d >= 0 && d <= reportDays) expiring += 1;
     }
