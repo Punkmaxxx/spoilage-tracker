@@ -28,10 +28,12 @@
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
   - Shared password session (`APP_PASSWORD` secret; cookie `Path=/`) and
     shared D1 (`spoilage-tracker-db`).
-  - D1 tables: `inventory_databases`, `inventory_products`,
-    `inventory_categories` (60 presets + custom), `expirations`,
-    `sync_ops`, `meta`, and the `reference_products` view (unique UPC,
-    first-wins by database sort order) used by Spoilage Tracker.
+  - D1 tables: `inventory_databases`, `inventory_products` (incl.
+    `field_updates` per-field editor metadata), `inventory_categories`
+    (60 presets + custom), `expirations` (incl. `field_updates`), `users`,
+    `activity_log` (incl. `device` label), `sync_ops`, `meta`, and the
+    `reference_products` view (unique UPC, first-wins by database sort order)
+    used by Spoilage Tracker.
   - Migration `0002_inventory.sql` added inventory tables, `rev`/`deleted`
     tombstones, `sync_rev` clock and `sync_ops`; legacy `products` table unused.
   - Production D1 seeded via `web/scripts/push_inventory.py` (local
@@ -157,6 +159,54 @@
   "<202612180356.60015671733@smtp-relay.mailin.fr>"}`; Brevo event log shows
   `delivered` then `opened` for punkmaxx@gmail.com. Credential files remain
   local-only (git-ignored, mode 600); no Worker code change/deploy needed.
+- **Per-field conflicts + device labels + web test suite** (2026-12-18) —
+  migration `0005_field_conflicts_device_labels.sql` (applied remote manually
+  then Worker deployed) adds `field_updates` JSON to `inventory_products` +
+  `expirations` and `device` to `activity_log`. New shared `src/fields.js`
+  normalizes editable values (`valuesEqual`, `changedUpdateFields`,
+  `parseFieldMeta`, `mergeFieldMeta`, `detectFieldConflicts`,
+  `otherFieldNotices`, `FIELD_LABELS`). `handleUpdateProduct` and
+  `handleUpdateEntry` now accept `base_fields` (the client's original values
+  for every field it is changing): each supplied field is compared with its
+  current stored value; **different** fields edited elsewhere merge cleanly
+  and the response adds `notices:[{field,label,updated_by,updated_at,rev}]`
+  for fields changed since `base_rev`; **same-field** changes return 409 with
+  `conflicts:[{field,label,base_value,current_value,updated_by,updated_at}]`
+  plus the current row and legacy `conflict` block. `force:true` bypasses and
+  overwrites; legacy clients without `base_fields` still get the whole-row
+  `base_rev` conflict. Successful edits stamp `field_updates[field] =
+  {by, at, rev}`; relookup/lookup enrichment also stamps changed fields.
+  `mapProduct`/`mapEntry` expose parsed `field_updates`. Web clients
+  (inventory + spoilage) now send only changed fields + `base_fields`; the
+  conflict modal lists per-field yours/theirs/editor/time lines and Keep
+  existing keeps the cloud values for conflicting fields while still saving
+  non-conflicting fields; Force overwrites; save notices report fields
+  changed elsewhere. Known-product web scans omit `base_rev` (atomic
+  increments merge regardless of rev); new UPCs still send `base_rev:0` for
+  the creation race; audit scans omit it (conditional upsert handles races).
+  `getAuth` reads `X-Device` (`sanitizeDevice`, 48 chars), desktop
+  `cloud-sync.json` supports `"device"`/`BARCODE_SYNC_DEVICE` (defaults
+  hostname) alongside `"operator"`/`X-Actor`; `logActivity` writes
+  `device`; `/api/activity` returns it; both web UIs send a browser-derived
+  `x-device` label (`SpoiledOutbox.deviceLabel()`, cached in localStorage) and
+  display `actor on device (role)` (desktop token fallback actor
+  `desktop-sync`, device `desktop`). Shared offline outbox logic extracted to
+  `public/outbox.js` (`SpoiledOutbox.create` / `.deviceLabel`, classic script
+  loaded before each app.js, `sw.js` shell v8 adds `/outbox.js`). New Node
+  test suite `web/tests/*.test.mjs` (22 tests, `npm test`, stdlib
+  `node:test`): `fields.test.js` conflict/meta/notices, `lookup.test.js`
+  provider mapping + measures/brand/category parity (surfaced & fixed JS↔
+  Python drift: `gtin14("")`/last-14, English canonicalization + mg,
+  OFF manufacturer/image_front_url), `outbox.test.js` FIFO/4xx drop/offline/
+  401/5xx keep/op_id replay/concurrent flush/device label. Verified local
+  wrangler-dev integration (`H3_LOCAL_INTEGRATION_OK`: per-field merge +
+  notices, product/entry conflict 409 + force, known scan merge + new-UPC
+  race, activity devices, token fallback) and browser flows on both apps
+  (`conflictFields` lines, partial Keep, activity device labels). Production
+  D1 migration 0005 applied; Worker deployed version
+  `1de27f80-f80f-4aec-b0e8-bd50d4271b31`; production static `/outbox.js`,
+  shell v8 and `/api/activity` `device` field verified. Python suites:
+  test_spoilage 25/25, barcode-inventory test_inventory 101/101.
 - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -184,11 +234,12 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v7`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v8`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
-  (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
-  `op_id` when online. Logging out clears that device's cache/outbox.
+  (`spoilage_outbox_v1`, `inventory_outbox_v1`) via shared `/outbox.js`
+  replayed with idempotent `op_id` when online. Logging out clears that
+  device's cache/outbox.
 - **Sync endpoints ready:** `GET /api/sync/changes?since=<rev>` (all tables
   incl. tombstones), `POST /api/sync/inventory` bulk upsert, idempotent ops
   (`op_id` body or `X-Op-Id`); bearer `SYNC_TOKEN` works on API alongside
@@ -211,7 +262,11 @@
 ```bash
 cd web
 npx wrangler login
-npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql   # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0001_init.sql                     # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql                # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql          # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_users_attribution_conflict.sql # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql # once
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler deploy
 ```
@@ -225,7 +280,11 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Deployed daily-email code Worker version `0a90033c-8c07-40c0-a40b-a1ef6aec61d5`.
+Current deployed Worker version (per-field conflicts + device labels):
+`1de27f80-f80f-4aec-b0e8-bd50d4271b31` (supersedes daily-email version
+`0a90033c-8c07-40c0-a40b-a1ef6aec61d5`; D1 migration 0005 applied remote).
+Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
+`python3 -m unittest test_spoilage` (25).
 
 ## Files that matter
 
@@ -247,7 +306,9 @@ Deployed daily-email code Worker version `0a90033c-8c07-40c0-a40b-a1ef6aec61d5`.
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
 | `web/public/sw.js` | service-worker shell cache |
-| `web/migrations/0001_init.sql`, `0002_inventory.sql`, `0003_inventory_queue.sql` | D1 schema |
+| `web/migrations/0001_init.sql` ... `0005_field_conflicts_device_labels.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict, per-field metadata + device migrations |
+| `web/public/outbox.js` | shared offline outbox + device-label helper (classic script) |
+| `web/tests/` | Node tests (`npm test`): fields conflicts, lookup mapping/parity, offline outbox (22 tests) |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
@@ -300,13 +361,15 @@ Deployed daily-email code Worker version `0a90033c-8c07-40c0-a40b-a1ef6aec61d5`.
 
 ## Next steps / ideas
 
-- Spoilage tracker feature expansion (pending user priorities).
+- Spoilage tracker feature expansion (pending user priorities). 2026-12-18
+  completed per-field conflict/version notices + employee/device activity
+  labels, plus Node tests for web/src lookup mapping and offline outbox;
+  barcode-inventory also has mocked-HTTP lookup mapping tests.
 - Brevo domain auth + D1 daily email are done (2026-12-18): domain verified/
   authenticated, Worker `BREVO_API_KEY` installed, dry-run + real send
   verified delivered/opened. Local `.brevo-api-key`/`.cloudflare-dns-token`
   remain for re-running `setup_brevo_domain.py` if DNS ever needs re-checking.
 - Optional camera barcode fallback on phones, PWA install manifest/icons,
-  structured changelog per device.
-- Keep refactoring lookup/category rule parity between Python and JS; add
-  tests for `web/src` lookup mapping and offline outbox behavior if the
-  project grows.
+  structured per-device changelog, per-field recent-editor hints.
+- Keep refactoring lookup/category rule parity between Python and JS; run
+  both `cd web && npm test` and both Python suites when touching rules.

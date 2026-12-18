@@ -46,7 +46,11 @@
 
   async function api(path, options = {}) {
     const opts = { credentials: "same-origin", ...options };
-    opts.headers = { "content-type": "application/json", ...(options.headers || {}) };
+    opts.headers = {
+      "content-type": "application/json",
+      "x-device": SpoiledOutbox.deviceLabel(),
+      ...(options.headers || {}),
+    };
     if (opts.body && typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
     let res;
     try {
@@ -134,7 +138,8 @@
         const when = e.at ? new Date(e.at).toLocaleString() : "";
         const where = e.db_slug ? ` [${e.db_slug}]` : "";
         const target = e.target ? ` ${e.target}` : "";
-        div.textContent = `${when} · ${e.actor || "unknown"} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
+        const device = e.device ? ` on ${e.device}` : "";
+        div.textContent = `${when} · ${e.actor || "unknown"}${device} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
         el.activityList.appendChild(div);
       }
     } catch (_) {}
@@ -157,6 +162,19 @@
     if (c.updated_by) bits.push(`last changed by ${c.updated_by}`);
     if (c.current_rev !== undefined && c.expected_rev !== undefined) bits.push(`rev ${c.expected_rev} → ${c.current_rev}`);
     el.conflictMeta.textContent = bits.join(" · ");
+    if (el.conflictFields) {
+      el.conflictFields.textContent = "";
+      const list = Array.isArray(data.conflicts) ? data.conflicts : [];
+      for (const item of list) {
+        const row = document.createElement("div");
+        row.className = "conflict-field";
+        const fmt = (v) => (v === null || v === undefined ? "—" : String(v));
+        const who = item.updated_by ? ` · ${item.updated_by}` : "";
+        const when = item.updated_at ? ` (${new Date(item.updated_at).toLocaleString()})` : "";
+        row.textContent = `${item.label || item.field}: yours “${fmt(item.base_value)}” · theirs “${fmt(item.current_value)}”${who}${when}`;
+        el.conflictFields.appendChild(row);
+      }
+    }
     el.conflictError.textContent = "";
   }
 
@@ -238,21 +256,18 @@
     return `op_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   }
 
+  const outboxStore = SpoiledOutbox.create({ storageKey: OUTBOX_KEY, makeOpId: opId });
+
   function outbox() {
-    return readLocal(OUTBOX_KEY, []);
+    return outboxStore.list();
   }
 
   function saveOutbox(q) {
-    writeLocal(OUTBOX_KEY, q);
+    outboxStore.save(q);
   }
 
   function queueOp(method, path, body) {
-    const oid = opId();
-    const op = { op_id: oid, method, path, body: { ...(body || {}), op_id: oid } };
-    const q = outbox();
-    q.push(op);
-    saveOutbox(q);
-    return op;
+    return outboxStore.queue(method, path, body);
   }
 
   function setOffline(flag) {
@@ -281,37 +296,15 @@
   }
 
   async function flushOutbox() {
-    let q = outbox();
-    if (!q.length || flushOutbox.busy) return;
-    flushOutbox.busy = true;
-    let synced = 0;
-    try {
-      while (q.length) {
-        const op = q[0];
-        try {
-          await api(op.path, { method: op.method, body: op.body });
-          q.shift();
-          saveOutbox(q);
-          synced += 1;
-        } catch (err) {
-          if (err.offline || err.status === 401 || !err.status) break;
-          if (err.status >= 400 && err.status < 500) {
-            q.shift();
-            saveOutbox(q);
-            continue;
-          }
-          break;
-        }
-      }
-      if (synced) {
-        notice(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`);
-        await loadData({ quiet: true });
-        refreshCatalogCache();
-      }
-      if (!q.length) setOffline(false);
-    } finally {
-      flushOutbox.busy = false;
+    if (!outbox().length) return;
+    const res = await outboxStore.flush((path, opts) => api(path, opts));
+    if (res.skipped) return;
+    if (res.synced) {
+      notice(`Synced ${res.synced} offline change${res.synced === 1 ? "" : "s"}.`);
+      await loadData({ quiet: true });
+      refreshCatalogCache();
     }
+    if (!res.remaining.length) setOffline(false);
   }
 
   function daysUntil(exp, today) {
@@ -767,16 +760,41 @@
       await loadData();
       notice(message);
     };
+    const noticesSuffix = (data) => {
+      const ns = Array.isArray(data && data.notices) ? data.notices : [];
+      if (!ns.length) return "";
+      return " Also changed elsewhere: " +
+        ns.map((n) => `${n.label || n.field}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ") + ".";
+    };
     try {
       if (state.editing) {
         const id = state.editing.id;
-        const body = {
-          expiration_date: date, quantity: qty, op_id: opId(),
-          base_rev: Number(state.editing.rev || 0),
+        const desired = { expiration_date: date, quantity: qty };
+        const originals = {
+          expiration_date: state.editing.expiration_date,
+          quantity: Number(state.editing.quantity),
         };
+        const changedKeys = ["expiration_date", "quantity"].filter((k) =>
+          k === "quantity"
+            ? Number(desired.quantity) !== Number(originals.quantity)
+            : String(desired.expiration_date) !== String(originals.expiration_date));
+        if (!changedKeys.length) {
+          closeModal();
+          notice("No changes to save.");
+          return;
+        }
+        const baseFields = {};
+        const body = {
+          op_id: opId(), base_rev: Number(state.editing.rev || 0),
+          base_fields: baseFields,
+        };
+        for (const k of changedKeys) {
+          body[k] = desired[k];
+          baseFields[k] = originals[k];
+        }
         try {
           const res = await api(`/api/expirations/${id}`, { method: "PATCH", body });
-          await applySaved(res.entry, `Updated entry #${id} — expires ${date} · stock ${qty}`);
+          await applySaved(res.entry, `Updated entry #${id} — expires ${date} · stock ${qty}` + noticesSuffix(res));
         } catch (err) {
           if (err && err.offline) { offlineEntrySave(date, qty); return; }
           if (err && err.status === 409 && err.conflict) {
@@ -784,16 +802,38 @@
             resolveConflict(conflict, {
               onForce: async (cd) => {
                 const retry = await api(`/api/expirations/${id}`, { method: "PATCH", body: {
-                  expiration_date: date, quantity: qty, op_id: opId(),
-                  base_rev: Number(cd.conflict.current_rev || 0), force: true,
+                  ...body, op_id: opId(),
+                  base_rev: Number((cd.entry && cd.entry.rev) || cd.conflict.current_rev || 0), force: true,
                 }});
-                await applySaved(retry.entry, `Updated entry #${id} (forced) — expires ${date} · stock ${qty}`);
+                await applySaved(retry.entry, `Updated entry #${id} (forced) — expires ${date} · stock ${qty}` + noticesSuffix(retry));
               },
               onKeep: async (cd) => {
-                state.selectedId = cd.entry ? cd.entry.id : id;
+                const conflicts = Array.isArray(cd.conflicts) ? cd.conflicts : [];
+                const conflicted = new Set(conflicts.map((c) => c.field));
+                const safeKeys = changedKeys.filter((k) => !conflicted.has(k));
+                const keptLabels = conflicts.length
+                  ? conflicts.map((c) => c.label || c.field).join(", ") : "this entry";
+                if (!safeKeys.length) {
+                  state.selectedId = cd.entry ? cd.entry.id : id;
+                  closeModal();
+                  await loadData();
+                  notice(`Kept existing ${keptLabels} for entry #${id} (changed by ${cd.conflict.updated_by || "another device"}).`, true);
+                  return;
+                }
+                const safeBody = {
+                  op_id: opId(),
+                  base_rev: Number((cd.entry && cd.entry.rev) || cd.conflict.current_rev || 0),
+                  base_fields: {},
+                };
+                for (const k of safeKeys) {
+                  safeBody[k] = body[k];
+                  safeBody.base_fields[k] = baseFields[k];
+                }
+                const retry = await api(`/api/expirations/${id}`, { method: "PATCH", body: safeBody });
+                state.selectedId = retry.entry ? retry.entry.id : id;
                 closeModal();
                 await loadData();
-                notice(`Kept existing entry #${id} (changed by ${cd.conflict.updated_by || "another device"}).`, true);
+                notice(`Saved other changes for entry #${id}; kept existing ${keptLabels}.` + noticesSuffix(retry));
               },
             });
             return;
@@ -1216,7 +1256,7 @@
       "appView", "stats", "logoutBtn", "sourceFilter",
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
-      "conflictModal", "conflictMessage", "conflictMeta", "conflictError", "conflictKeepBtn", "conflictForceBtn",
+      "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "editBtn", "deleteBtn", "reportBtn", "refreshBtn",
       "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
       "searchInput", "notice", "entriesTable", "headRow",

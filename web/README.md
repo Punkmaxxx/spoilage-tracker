@@ -18,10 +18,12 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | Table / view | Purpose |
 |---|---|
 | `inventory_databases` | labeled aisle databases (slug, label, sort_order, rev, deleted) |
-| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted |
+| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
 | `inventory_categories` | 60 preset categories plus custom additions |
 | `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
-| `expirations` | spoilage entries (soft delete with `deleted` + `rev`) |
+| `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata) |
+| `users` | named accounts (username, display_name, role, PBKDF2 password hash/salt, must_change_password, active, legacy) |
+| `activity_log` | audit trail: at, actor, actor_role, `device`, action, db_slug, target, detail |
 | `reference_products` (view) | unique UPC product, first database by `sort_order`; used by Spoilage Tracker |
 | `meta` | includes the monotonic `sync_rev` revision clock |
 | `sync_ops` | idempotent operation cache keyed by `op_id` (offline outbox replays) |
@@ -97,7 +99,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v7`. **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v8`. **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -205,27 +207,44 @@ local backup uploader).
     password via header button).
 - **Attribution:** `inventory_products` and `expirations` gained
   `created_by`/`updated_by`; mutations write display-name actor and responses
-  include it. `activity_log` records timestamp/actor/role/action/db/target/
-  detail; `GET /api/activity?limit=N` (default 100, max 500) feeds the
-  collapsible “Recent activity / changes by user” panel in both apps.
-- **Conflicts (409):** schema already had `rev`; product/expiration update and
-  delete, and inventory scan, accept optional `base_rev`. If the current row
-  rev differs (and `force` is not true) server returns
-  `{error:"conflict", message, product|entry, conflict:{expected_rev,
-  current_rev,updated_by,updated_at}}` with status 409 and no mutation/cache
-  write. Scan also conflicts when a new UPC with `base_rev:0` was just
-  added/edited by another user. `force:true` retries at latest revision.
-  Clients show a modal “This item is being edited/added elsewhere” with
-  **Keep existing data** (default/adopt server row) and **Force this
-  add/edit**. Offline queued product PATCH strips `base_rev` so replay cannot
-  be silently dropped as a 4xx. Activity/log panels refresh on mutations and
-  every 30s.
+  include it. `activity_log` records timestamp/actor/role/**device**/action/
+  db/target/detail; `GET /api/activity?limit=N` (default 100, max 500) feeds
+  the collapsible “Recent activity / changes by user” panel in both apps.
+  `getAuth` reads `X-Device` (sanitized 48-char label); web clients send a
+  browser-derived `x-device` label, desktop `cloud-sync.json` supports
+  `"device"` (env `BARCODE_SYNC_DEVICE`, defaults hostname) alongside
+  `"operator"`/`X-Actor`; token fallback uses actor `desktop-sync`, device
+  `desktop`. Entries display `actor on device (role)`.
+- **Conflicts (409) — per-field:** `handleUpdateProduct` and
+  `handleUpdateEntry` accept `base_fields` (the client's original value for
+  each field it is changing). For every supplied field, its current stored
+  value is compared with the client's baseline: edits to **different** fields
+  edited elsewhere merge cleanly and the response adds `notices:
+  [{field,label,updated_by,updated_at,rev}]` for fields changed since
+  `base_rev`; **same-field** changes return 409 with
+  `{error:"conflict", message, product|entry, conflicts:[{field,label,
+  base_value,current_value,updated_by,updated_at}], conflict:{expected_rev,
+  current_rev,updated_by,updated_at}}` and no mutation/cache write.
+  `force:true` bypasses and overwrites; legacy clients without `base_fields`
+  still get the whole-row `base_rev` conflict check. Successful edits stamp
+  `field_updates[field]={by,at,rev}` (same for relookup/lookup enrichment).
+  Scans of known products increment atomically (clients omit `base_rev`);
+  new UPCs with `base_rev:0` still conflict if added/edited elsewhere; audit
+  scans omit `base_rev` and rely on the conditional upsert. Clients show a
+  modal “This item is being edited/added elsewhere” with per-field
+  yours/theirs/editor/time lines; **Keep existing data** (default) keeps the
+  cloud values for conflicting fields and still saves non-conflicting fields;
+  **Force this add/edit** overwrites. Offline queued PATCH strips `base_rev`
+  and `base_fields` so replay is last-write-wins. Activity/log panels refresh
+  on mutations and every 30s.
 - **Migration:** `migrations/0004_users_attribution_conflict.sql` adds user
-  table, activity log, attribution columns, legacy `admin` row. Production D1
-  had no `d1_migrations` table; apply the file with `wrangler d1 execute
-  spoilage-tracker-db --remote --file=migrations/0004...` (local too if dev
-  schema pre-exists). User seed rows are inserted separately (never commit
-  password hashes/temp passwords).
+  table, activity log, attribution columns, legacy `admin` row;
+  `migrations/0005_field_conflicts_device_labels.sql` adds `field_updates`
+  to `inventory_products` + `expirations` and `device` to `activity_log`.
+  Production D1 has no `d1_migrations` table; apply files with `wrangler d1
+  execute spoilage-tracker-db --remote --file=migrations/0004...` and
+  `.../0005...` (local too if dev schema pre-exists). User seed rows are
+  inserted separately (never commit password hashes/temp passwords).
 - **API additions:** `POST /api/change-password`, `GET /api/activity`,
   `GET /api/users` (admin). Protected `/api/users` returns public fields only.
 
@@ -301,12 +320,15 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/inventory.js` | database/category management + state |
 | `src/inventory_products.js` | scan / edit / delete / relookup + per-database lookup queue drain |
 | `src/lookup.js` | lookup providers, inference, measures, brand normalization |
+| `src/fields.js` | shared per-field normalization, conflict detection, edit metadata + version notices |
 | `src/catalog.js` | generated 60 categories + 66 category rules |
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (Sync Data modal, audit row, offline cache/outbox) |
-| `public/sw.js` | service worker shell cache |
-| `migrations/0001_init.sql` ... `0004_users_attribution_conflict.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict migrations |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v8`, includes `/outbox.js`) |
+| `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
+| `tests/` | Node test suite (`npm test`, 22 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs` |
+| `migrations/0001_init.sql` ... `0005_field_conflicts_device_labels.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict, per-field metadata + device migrations |
 | `src/daily_email.js` | D1 daily expiring report + Brevo HTTP email endpoint |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
@@ -320,6 +342,8 @@ npx wrangler login
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0001_init.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_users_attribution_conflict.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
@@ -334,3 +358,18 @@ npx wrangler deploy
 secrets live only in Cloudflare Worker secrets. D1 was seeded from local
 `barcode-inventory/databases`: 4 databases / 534 products (Cheese Kraut 110,
 Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
+
+## Tests
+
+```bash
+cd web
+npm test        # Node built-in test runner: web/tests/*.test.mjs (22 tests)
+```
+
+Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
+`src/lookup.js` GTIN/measures/brand/category parity + mocked-fetch provider
+mapping (`fields.test.mjs`, `lookup.test.mjs`), and the shared offline outbox
+(`public/outbox.js`: FIFO, 4xx drop, offline/401/5xx keep, op_id replay,
+concurrent flush, device label — `outbox.test.mjs`). Python desktop suites live
+in the sibling repos (`python3 -m unittest test_spoilage` → 25 tests;
+`barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).

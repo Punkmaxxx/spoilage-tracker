@@ -5,6 +5,7 @@ import {
   opIdFrom, findCachedOp, rememberOp,
 } from "./util.js";
 import { lookupProduct, normalizeBrand } from "./lookup.js";
+import { parseFieldMeta } from "./fields.js";
 import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
@@ -32,6 +33,7 @@ export function mapProduct(row) {
     rev: Number(row.rev || 0),
     created_by: row.created_by || "",
     updated_by: row.updated_by || "",
+    field_updates: parseFieldMeta(row.field_updates),
   };
   for (const f of TEXT_FIELDS) out[f] = row[f] || "";
   return out;

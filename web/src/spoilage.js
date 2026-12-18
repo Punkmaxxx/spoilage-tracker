@@ -5,6 +5,10 @@ import {
   addDaysIso, nextRev, opIdFrom, findCachedOp, rememberOp,
 } from "./util.js";
 import { logActivity, actorLabel } from "./users.js";
+import {
+  changedUpdateFields, detectFieldConflicts, mergeFieldMeta, otherFieldNotices,
+  parseFieldMeta,
+} from "./fields.js";
 
 const ENTRY_SELECT = `
   SELECT e.*, p.title, p.brand, p.category, p.size, p.source AS product_source
@@ -27,6 +31,7 @@ export function mapEntry(row) {
     rev: Number(row.rev || 0),
     created_by: row.created_by || "",
     updated_by: row.updated_by || "",
+    field_updates: parseFieldMeta(row.field_updates),
   };
 }
 
@@ -140,21 +145,13 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
   if (cached) return json(cached, 200);
   const force = body.force === true;
   const hasBaseRev = body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "";
-  if (hasBaseRev && !force) {
-    const baseRev = Number(body.base_rev);
+  let baseRev = 0;
+  if (hasBaseRev) {
+    baseRev = Number(body.base_rev);
     if (!Number.isInteger(baseRev) || baseRev < 0) return apiError("bad_input", "Invalid base revision.", 400);
-    const currentRev = Number(existing.rev || 0);
-    if (currentRev !== baseRev) {
-      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
-      return json({
-        error: "conflict",
-        message: `Entry #${id} was edited${who} on another device.`,
-        entry: existing,
-        conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
-                    updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
-      }, 409);
-    }
   }
+  const baseFields = body.base_fields && typeof body.base_fields === "object" && !Array.isArray(body.base_fields)
+    ? body.base_fields : null;
 
   const updates = {};
   const today = todayInTZ(env.STORE_TZ);
@@ -168,17 +165,63 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
   }
   const keys = Object.keys(updates);
   if (!keys.length) return apiError("bad_input", "Nothing to update.", 400);
-  updates.updated_at = nowIso();
-  updates.updated_by = actorLabel(auth);
-  updates.rev = await nextRev(env);
+
+  const actor = actorLabel(auth);
+  const now = nowIso();
+  const currentRev = Number(existing.rev || 0);
+  if (!force) {
+    if (baseFields) {
+      const conflicts = detectFieldConflicts({
+        updates, baseFields, existing,
+        meta: parseFieldMeta(existing.field_updates),
+        fallbackActor: existing.updated_by || "",
+        fallbackAt: existing.updated_at || "",
+      });
+      if (conflicts.length) {
+        const labels = conflicts.map((c) =>
+          `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
+          `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
+        const first = conflicts[0];
+        return json({
+          error: "conflict",
+          message: `Entry #${id}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+          entry: existing,
+          conflicts,
+          conflict: { id: Number(id), expected_rev: hasBaseRev ? baseRev : currentRev, current_rev: currentRev,
+                      updated_by: first.updated_by || existing.updated_by || "",
+                      updated_at: first.updated_at || existing.updated_at || "" },
+        }, 409);
+      }
+    } else if (hasBaseRev && currentRev !== baseRev) {
+      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      return json({
+        error: "conflict",
+        message: `Entry #${id} was edited${who} on another device.`,
+        entry: existing,
+        conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
+                    updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
+      }, 409);
+    }
+  }
+
+  const rev = await nextRev(env);
+  const changedFields = changedUpdateFields(existing, updates);
+  updates.updated_at = now;
+  updates.updated_by = actor;
+  updates.rev = rev;
+  updates.field_updates = mergeFieldMeta(existing.field_updates, changedFields, actor, now, rev);
   const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
   await env.DB.prepare(`UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0`)
     .bind(...Object.values(updates), Number(id)).run();
   const entry = await getEntry(env, id);
+  const notices = (!force && hasBaseRev)
+    ? otherFieldNotices(existing.field_updates, baseRev, keys) : [];
   await logActivity(env, auth, "edit-checkin", {
-    target: entry.upc, detail: `edited entry #${id}${force ? " (forced)" : ""}: ${Object.keys(updates).filter(k => !["updated_at","updated_by","rev"].includes(k)).join(", ")}`,
+    target: entry.upc, detail: `edited entry #${id}${force ? " (forced)" : ""}: ${keys.join(", ")}` +
+      (notices.length ? ` · also changed elsewhere: ${notices.map((n) => `${n.label}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ")}` : ""),
   });
   const resp = { entry };
+  if (notices.length) resp.notices = notices;
   await rememberOp(env, opId, resp);
   return json(resp);
 }

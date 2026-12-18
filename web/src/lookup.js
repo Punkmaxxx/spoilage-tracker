@@ -22,68 +22,110 @@ export function gtinValid(code) {
 
 export function gtin14(code) {
   const s = String(code || "").replace(/\D/g, "");
-  return s.length >= 14 ? s.slice(0, 14) : s.padStart(14, "0");
+  return s ? s.slice(-14).padStart(14, "0") : "";
 }
 
 // ---------------------------------------------------------------------------
 // Measure conversion / brand normalization
 // ---------------------------------------------------------------------------
 
+const OZ_GRAMS = 28.349523125;
+const LB_GRAMS = 453.59237;
+const FLOZ_ML = 29.5735295625;
+const METRIC_UNITS = "(?:mg|kg|grams?|ml|cl|dl|liters?|litres?|g|l)";
+const ENGLISH_MEASURE_RE = /(?<![\w.])(\d+(?:\.\d+)?)\s*(fl\.?\s*oz|ounces?|oz|lbs?|pounds?)\b\.?/i;
+const ENGLISH_MEASURE_GI = new RegExp(ENGLISH_MEASURE_RE.source, "gi");
+const METRIC_MEASURE_SRC = `(?<![\\w.])(\\d+(?:\\.\\d+)?)\\s*((?:mg|kg|grams?|ml|cl|dl|liters?|litres?|g|l))\\b`;
+const METRIC_MEASURE_GI = new RegExp(METRIC_MEASURE_SRC, "gi");
+const PAREN_METRIC_GI = new RegExp(`\\s*\\(\\s*\\d+(?:\\.\\d+)?\\s*${METRIC_UNITS}\\s*\\)`, "gi");
+const SLASH_METRIC_AFTER_GI = new RegExp(`\\s*/\\s*\\d+(?:\\.\\d+)?\\s*${METRIC_UNITS}\\b`, "gi");
+const SLASH_METRIC_BEFORE_GI = new RegExp(`(?<![\\w.])\\d+(?:\\.\\d+)?\\s*${METRIC_UNITS}\\b\\s*/\\s*`, "gi");
+const BARE_NUMBER_RE = /^\s*(\d+(?:\.\d+)?)\s*$/;
+
+function fmtNumber(value) {
+  if (Math.abs(value - Math.round(value)) < 1e-9) return String(Math.round(value));
+  return value.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
 function gramsToImperial(g) {
-  const oz = g / 28.349523125;
-  if (oz >= 16) {
-    const lb = oz / 16;
-    const snapped = Math.round(lb * 4) / 4;
-    if (snapped > 0 && Math.abs(snapped - lb) / lb <= 0.015) return `${snapped} lb`;
-    return `${Math.round(lb * 10) / 10} lb`;
-  }
+  let oz = g / OZ_GRAMS;
   const snapped = Math.round(oz * 2) / 2;
-  if (snapped > 0 && Math.abs(snapped - oz) / oz <= 0.015) return `${snapped} oz`;
-  return `${Math.round(oz * 10) / 10} oz`;
+  if (snapped > 0 && Math.abs(oz - snapped) <= 0.015 * snapped) oz = snapped;
+  else oz = Math.round(oz * 10) / 10;
+  if (oz >= 16) {
+    let lb = g / LB_GRAMS;
+    const snappedLb = Math.round(lb * 4) / 4;
+    if (snappedLb > 0 && Math.abs(lb - snappedLb) <= 0.015 * snappedLb) lb = snappedLb;
+    else lb = Math.round(lb * 10) / 10;
+    return `${fmtNumber(lb)} lb`;
+  }
+  return `${fmtNumber(oz)} oz`;
 }
 
 function mlToImperial(ml) {
-  const fl = ml / 29.5735295625;
-  if (fl >= 128) {
-    const gal = fl / 128;
-    return `${Math.round(gal * 100) / 100} gal`;
+  const floz = ml / FLOZ_ML;
+  if (floz >= 128) {
+    let gal = ml / (FLOZ_ML * 128);
+    const snapped = Math.round(gal * 4) / 4;
+    if (snapped > 0 && Math.abs(gal - snapped) <= 0.015 * snapped) gal = snapped;
+    else gal = Math.round(gal * 100) / 100;
+    return `${fmtNumber(gal)} gal`;
   }
-  return `${Math.round(fl * 10) / 10} fl oz`;
+  return `${fmtNumber(Math.round(floz * 10) / 10)} fl oz`;
+}
+
+function metricToImperial(value, unit) {
+  const u = String(unit).toLowerCase();
+  if (u === "mg") return gramsToImperial(value / 1000);
+  if (u === "g" || u === "gram" || u === "grams") return gramsToImperial(value);
+  if (u === "kg") return gramsToImperial(value * 1000);
+  const ml = { ml: value, cl: value * 10, dl: value * 100,
+    l: value * 1000, liter: value * 1000, liters: value * 1000,
+    litre: value * 1000, litres: value * 1000 }[u] ?? value;
+  return mlToImperial(ml);
+}
+
+function canonicalEnglish(numText, unitText) {
+  const num = fmtNumber(parseFloat(numText));
+  const unit = String(unitText).toLowerCase().replace(/\./g, "").replace(/\s+/g, "");
+  if (unit === "floz") return `${num} fl oz`;
+  if (unit === "oz" || unit === "ounce" || unit === "ounces") return `${num} oz`;
+  return `${num} lb`;
 }
 
 export function toEnglishMeasures(text, bareGrams = false) {
   let s = String(text || "").trim();
   if (!s) return s;
   s = s.replace(/\bONZ\b/gi, "oz");
-  const hasEnglish = /\b\d+(?:\.\d+)?\s*(?:oz|fl oz|lbs?|gal)\b/i.test(s);
-  if (hasEnglish) {
-    s = s.replace(/\s*\([^)]*\b\d+(?:\.\d+)?\s*(?:g|kg|ml|cl|dl|l)\b[^)]*\)/gi, "");
-    const parts = s.split(/\s*[\/|]\s*/);
-    s = parts.filter((seg) =>
-      !/^\s*\(?\s*\d+(?:\.\d+)?\s*(?:g|kg|ml|cl|dl|l)\b/i.test(seg)).join(" / ");
-    s = s.replace(/\b\d+(?:\.\d+)?\s*(?:g|kg|ml|cl|dl|l)\b\.?/gi, "");
-    s = s.replace(/\(\s*\)/g, "").replace(/\s{2,}/g, " ").trim();
-  }
-  const conv = (v, unit) => {
-    const val = parseFloat(v);
-    const u = unit.toLowerCase();
-    if (u === "kg") return gramsToImperial(val * 1000);
-    if (u === "g" || u === "gram" || u === "grams") return gramsToImperial(val);
-    if (u === "l" || u === "liter" || u === "litre" || u === "liters" || u === "litres") {
-      return mlToImperial(val * 1000);
+  if (ENGLISH_MEASURE_RE.test(s)) {
+    s = s.replace(new RegExp(`\\s*\\(\\s*\\d+(?:\\.\\d+)?\\s*${METRIC_UNITS}\\s*/\\s*`, "gi"), " (");
+    s = s.replace(PAREN_METRIC_GI, "");
+    s = s.replace(SLASH_METRIC_AFTER_GI, "");
+    s = s.replace(SLASH_METRIC_BEFORE_GI, "");
+    s = s.replace(METRIC_MEASURE_GI, "");
+    s = s.replace(/\(\s*\)/g, "");
+    s = s.replace(/[ \t]+/g, " ").trim();
+    if (s.startsWith("(") && s.endsWith(")") &&
+        (s.match(/\(/g) || []).length === 1 && (s.match(/\)/g) || []).length === 1) {
+      s = s.slice(1, -1).trim();
     }
-    if (u === "cl") return mlToImperial(val * 10);
-    if (u === "dl") return mlToImperial(val * 100);
-    return mlToImperial(val);
-  };
-  s = s.replace(/(\d+(?:\.\d+)?)\s*(kg|grams?|g)\b\.?/gi,
-    (m, v, u) => conv(v, u === "kg" ? "kg" : "g"));
-  s = s.replace(/(\d+(?:\.\d+)?)\s*(litres?|liters?|l|ml|dl|cl)\b\.?/gi,
-    (m, v, u) => conv(v, u));
-  s = s.replace(/\s{2,}/g, " ").trim();
-  if (bareGrams && /^(\d+(?:\.\d+)?)$/.test(s)) {
-    const v = parseFloat(s);
-    if (v >= 5 && v <= 5000) return gramsToImperial(v);
+    s = s.replace(/^\s*[/|·]\s*/, "");
+    s = s.replace(/\s*[/|·]\s*$/, "");
+    s = s.replace(ENGLISH_MEASURE_GI, (m, num, unit) => canonicalEnglish(num, unit));
+    s = s.replace(/\s+about\s*$/i, "");
+    s = s.replace(/[ \t]+/g, " ").trim();
+  }
+  s = s.replace(METRIC_MEASURE_GI,
+    (m, value, unit) => metricToImperial(parseFloat(value), unit));
+  s = s.replace(/[ \t]+/g, " ").trim();
+  const m = /^(.+?)\s*\(\s*(.+?)\s*\)$/.exec(s);
+  if (m && m[1] === m[2]) s = m[1];
+  if (bareGrams) {
+    const bm = BARE_NUMBER_RE.exec(s);
+    if (bm) {
+      const v = parseFloat(bm[1]);
+      if (v >= 5 && v <= 5000) s = gramsToImperial(v);
+    }
   }
   return s;
 }
@@ -253,14 +295,14 @@ function offProvider(source, host) {
       info: {
         title,
         brand: normalizeBrand(brands[0] || ""),
-        manufacturer: "",
+        manufacturer: p.manufacturing_places || "",
         description: p.generic_name || "",
         _raw_category: rawCat,
         size: p.quantity ? toEnglishMeasures(String(p.quantity), true) : "",
         serving_size: serving ? toEnglishMeasures(String(serving)) : "",
         allergens: p.allergens || "",
         ingredients: p.ingredients_text || "",
-        image_url: p.image_url || "",
+        image_url: p.image_front_url || p.image_url || "",
         nutriments: nutrim,
         lowest_price: null,
         highest_price: null,

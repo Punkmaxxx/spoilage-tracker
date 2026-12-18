@@ -173,7 +173,7 @@ export async function handleActivityList(env, url) {
   const raw = Number.parseInt(url.searchParams.get("limit") || "100", 10);
   const limit = Math.max(1, Math.min(500, Number.isFinite(raw) ? raw : 100));
   const res = await env.DB.prepare(
-    `SELECT id, at, actor, actor_role, action, db_slug, target, detail
+    `SELECT id, at, actor, actor_role, device, action, db_slug, target, detail
        FROM activity_log ORDER BY id DESC LIMIT ?`
   ).bind(limit).all();
   return json({ entries: res.results || [] });
@@ -183,11 +183,12 @@ export async function logActivity(env, auth, action, opts = {}) {
   try {
     const actor = String((auth && (auth.display_name || auth.username)) || "unknown").slice(0, 80);
     const role = String((auth && auth.role) || "").slice(0, 20);
+    const device = String(opts.device !== undefined ? opts.device : ((auth && auth.device) || "")).slice(0, 48);
     await env.DB.prepare(
-      `INSERT INTO activity_log (at, actor, actor_role, action, db_slug, target, detail)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO activity_log (at, actor, actor_role, device, action, db_slug, target, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
-      nowIso(), actor, role, String(action || "mutation").slice(0, 80),
+      nowIso(), actor, role, device, String(action || "mutation").slice(0, 80),
       String(opts.db_slug || "").slice(0, 120),
       String(opts.target || "").slice(0, 200),
       String(opts.detail || "").slice(0, 500)

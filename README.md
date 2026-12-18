@@ -99,10 +99,14 @@ One Cloudflare Worker + D1 backend now serves both apps:
   DB management), Read-only (read/export only; sole write exception is Audit
   catalog mode shelf scans). New accounts use a temporary password and must set
   their own password at first login; Change password is in the header.
-  Product/expiration edits use optimistic `base_rev` checks and show a
-  “This item is being edited/added elsewhere” prompt with **Keep existing
-  data** (default) or **Force this add/edit**; activity log shows who changed
-  what.
+  Product/expiration edits use per-field conflict checks: only changed fields
+  are sent with their original values (`base_fields`); edits to different
+  fields merge cleanly, while same-field edits show a “This item is being
+  edited/added elsewhere” prompt listing each conflicting field (your value,
+  their value, editor, time) with **Keep existing data** (default; keeps the
+  other device's conflicting field values and still saves your other changes)
+  or **Force this add/edit**; activity log records employee + device labels
+  and who changed what.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the
   active inventory databases, so inventory additions are immediately available
@@ -579,12 +583,15 @@ name in barcode-inventory shows up here automatically.
 | `test_spoilage.py` | Offline unit tests (reference, dates, store, report, CLI) |
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
 | `web/` | Unified Cloudflare Worker + D1 cloud apps (spoilage + inventory), offline PWA assets, sync API — live at https://spoiled-rotten.date; see `web/README.md` |
+| `web/public/outbox.js` | Shared offline outbox + device-label helper (classic script) |
+| `web/tests/` | Node test suite (`npm test`): per-field conflict logic, lookup mapping/parity, offline outbox |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
 python3 -m unittest test_spoilage -v   # 25 offline tests
+cd web && npm test                     # 22 Node tests (web/src lookup/fields + offline outbox)
 ```
 
 ## Notes & limits

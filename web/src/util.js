@@ -250,7 +250,13 @@ export function permissionsFor(role) {
 
 // Resolve the authenticated identity for a request: signed session cookie
 // (a users-table row) or the machine SYNC_TOKEN (full admin, optional X-Actor).
+export function sanitizeDevice(raw) {
+  const s = String(raw || "").trim().slice(0, 48);
+  return /^[A-Za-z0-9 _.()\-\/]{1,48}$/.test(s) ? s : "";
+}
+
 export async function getAuth(request, env) {
+  const device = sanitizeDevice(request.headers.get("X-Device"));
   const token = getCookie(request, SESSION_COOKIE);
   const session = await verifySessionToken(env, token);
   if (session && env && env.DB) {
@@ -267,6 +273,7 @@ export async function getAuth(request, env) {
           role,
           must_change_password: Number(row.must_change_password || 0) === 1,
           via: "session",
+          device,
           permissions: permissionsFor(role),
         };
       }
@@ -282,6 +289,7 @@ export async function getAuth(request, env) {
       role: "admin",
       must_change_password: false,
       via: "token",
+      device: device || "desktop",
       permissions: permissionsFor("admin"),
     };
   }

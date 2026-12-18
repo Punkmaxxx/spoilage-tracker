@@ -73,7 +73,11 @@
 
   async function api(path, options = {}) {
     const opts = { credentials: "same-origin", ...options };
-    opts.headers = { "content-type": "application/json", ...(options.headers || {}) };
+    opts.headers = {
+      "content-type": "application/json",
+      "x-device": SpoiledOutbox.deviceLabel(),
+      ...(options.headers || {}),
+    };
     if (opts.body && typeof opts.body !== "string") opts.body = JSON.stringify(opts.body);
     let res;
     try {
@@ -182,7 +186,8 @@
         const when = e.at ? new Date(e.at).toLocaleString() : "";
         const where = e.db_slug ? ` [${e.db_slug}]` : "";
         const target = e.target ? ` ${e.target}` : "";
-        div.textContent = `${when} · ${e.actor || "unknown"} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
+        const device = e.device ? ` on ${e.device}` : "";
+        div.textContent = `${when} · ${e.actor || "unknown"}${device} (${roleLabel(e.actor_role)}) · ${e.action}${where}${target} — ${e.detail || ""}`;
         el.activityList.appendChild(div);
       }
     } catch (_) { /* activity log is non-critical */ }
@@ -205,6 +210,19 @@
       bits.push(`rev ${c.expected_rev} → ${c.current_rev}`);
     }
     el.conflictMeta.textContent = bits.join(" · ");
+    if (el.conflictFields) {
+      el.conflictFields.textContent = "";
+      const list = Array.isArray(data.conflicts) ? data.conflicts : [];
+      for (const item of list) {
+        const row = document.createElement("div");
+        row.className = "conflict-field";
+        const fmt = (v) => (v === null || v === undefined ? "—" : String(v));
+        const who = item.updated_by ? ` · ${item.updated_by}` : "";
+        const when = item.updated_at ? ` (${new Date(item.updated_at).toLocaleString()})` : "";
+        row.textContent = `${item.label || item.field}: yours “${fmt(item.base_value)}” · theirs “${fmt(item.current_value)}”${who}${when}`;
+        el.conflictFields.appendChild(row);
+      }
+    }
     el.conflictError.textContent = "";
   }
 
@@ -264,8 +282,16 @@
     }, 9000);
   }
 
+  function noticesSuffix(data) {
+    const ns = Array.isArray(data && data.notices) ? data.notices : [];
+    if (!ns.length) return "";
+    return " Also changed elsewhere: " +
+      ns.map((n) => `${n.label || n.field}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ") + ".";
+  }
+
   const CACHE_KEY = "inventory_local_cache_v1";
   const OUTBOX_KEY = "inventory_outbox_v1";
+  const outboxStore = SpoiledOutbox.create({ storageKey: OUTBOX_KEY, makeOpId: opId });
 
   function readLocal(key, fallback) {
     try {
@@ -286,20 +312,15 @@
   }
 
   function outbox() {
-    return readLocal(OUTBOX_KEY, []);
+    return outboxStore.list();
   }
 
   function saveOutbox(q) {
-    writeLocal(OUTBOX_KEY, q);
+    outboxStore.save(q);
   }
 
   function queueOp(method, path, body) {
-    const oid = (body && body.op_id) || opId();
-    const op = { op_id: oid, method, path, body: { ...(body || {}), op_id: oid } };
-    const q = outbox();
-    q.push(op);
-    saveOutbox(q);
-    return op;
+    return outboxStore.queue(method, path, body);
   }
 
   function setOffline(flag) {
@@ -339,43 +360,25 @@
   }
 
   async function flushOutbox() {
-    let q = outbox();
-    if (!q.length || flushOutbox.busy) return;
-    flushOutbox.busy = true;
-    let synced = 0;
+    if (!outbox().length) return;
     let syncedScan = false;
-    try {
-      while (q.length) {
-        const op = q[0];
-        try {
-          await api(op.path, { method: op.method, body: op.body });
-          if (op.path === "/api/inventory/scan" && op.body && op.body.db === state.dbSlug) {
-            syncedScan = true;
-          }
-          q.shift();
-          saveOutbox(q);
-        } catch (err) {
-          if (err.offline || err.status === 401 || !err.status) break;
-          if (err.status >= 400 && err.status < 500) {
-            q.shift();
-            saveOutbox(q);
-            continue;
-          }
-          break;
+    const res = await outboxStore.flush((path, opts) => api(path, opts), {
+      onSynced: (op) => {
+        if (op.path === "/api/inventory/scan" && op.body && op.body.db === state.dbSlug) {
+          syncedScan = true;
         }
+      },
+    });
+    if (res.skipped) return;
+    if (res.synced) {
+      notice(`Synced ${res.synced} offline change${res.synced === 1 ? "" : "s"}.`);
+      await loadState(state.dbSlug);
+      if (syncedScan) {
+        state.queuedCurrent = true;
+        scheduleQueuePoll(300);
       }
-      if (synced) {
-        notice(`Synced ${synced} offline change${synced === 1 ? "" : "s"}.`);
-        await loadState(state.dbSlug);
-        if (syncedScan) {
-          state.queuedCurrent = true;
-          scheduleQueuePoll(300);
-        }
-      }
-      if (!q.length) setOffline(false);
-    } finally {
-      flushOutbox.busy = false;
     }
+    if (!res.remaining.length) setOffline(false);
   }
 
   function gtinValid(code) {
@@ -518,12 +521,15 @@
     }
     selectEl.disabled = true;
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
-    const body = { category: newCategory, op_id: opId(), base_rev: Number(product.rev || 0) };
+    const body = {
+      category: newCategory, op_id: opId(), base_rev: Number(product.rev || 0),
+      base_fields: { category: oldCategory },
+    };
     try {
       const data = await api(path, { method: "PATCH", body });
       replaceProduct(data.product);
       cacheState(state.dbSlug);
-      notice(`Category for ${product.title || product.upc}: ${data.product.category || "(none)"}`);
+      notice(`Category for ${product.title || product.upc}: ${data.product.category || "(none)"}` + noticesSuffix(data));
     } catch (err) {
       if (err && err.offline) {
         queueOp("PATCH", path, { category: newCategory, op_id: opId() });
@@ -801,6 +807,32 @@
     render();
   }
 
+  function normFormValue(key, value) {
+    if (key === "lowest_price" || key === "highest_price") {
+      if (value === null || value === undefined) return null;
+      const s = String(value).trim();
+      if (s === "") return null;
+      const n = Number(s);
+      return Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : s;
+    }
+    if (key === "quantity_on_hand" || key === "quantity") {
+      const n = Number(String(value ?? "").trim());
+      return Number.isFinite(n) ? Math.trunc(n) : String(value ?? "").trim();
+    }
+    return String(value ?? "").trim();
+  }
+
+  function sameFormValue(key, a, b) {
+    const x = normFormValue(key, a);
+    const y = normFormValue(key, b);
+    if ((key === "lowest_price" || key === "highest_price") || key === "quantity_on_hand" || key === "quantity") {
+      if (x === null || y === null) return x === y;
+      if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) < 1e-9;
+      return x === y;
+    }
+    return String(x) === String(y);
+  }
+
   async function submitProductForm(ev) {
     ev.preventDefault();
     const product = state.editing;
@@ -810,21 +842,23 @@
       el.pfError.textContent = "Your permission level cannot edit products.";
       return;
     }
-    const body = { op_id: opId(), base_rev: Number(product.rev || 0) };
+    // Build the desired values, then send only the fields the user actually
+    // changed together with their baseline values (per-field concurrency).
+    const desired = {};
     if (perms.canEditProductMetadata) {
-      for (const [key, id] of FORM_FIELDS) body[key] = el[id].value;
-      body.category = el.pfCategory.value;
+      for (const [key, id] of FORM_FIELDS) desired[key] = el[id].value;
+      desired.category = el.pfCategory.value;
       for (const [key, inputEl] of [["lowest_price", el.pfLowest], ["highest_price", el.pfHighest]]) {
         const raw = inputEl.value.trim();
         if (raw === "") {
-          body[key] = null;
+          desired[key] = null;
         } else {
           const n = Number(raw);
           if (!Number.isFinite(n)) {
             el.pfError.textContent = `${key.replace(/_/g, " ")} must be a number.`;
             return;
           }
-          body[key] = n;
+          desired[key] = n;
         }
       }
     }
@@ -834,15 +868,30 @@
         el.pfError.textContent = "Quantity on hand must be a whole number (0 or more).";
         return;
       }
-      body.quantity_on_hand = qty;
+      desired.quantity_on_hand = Number(qty);
+    }
+    const changedKeys = Object.keys(desired).filter((k) => !sameFormValue(k, desired[k], product[k]));
+    if (!changedKeys.length) {
+      closeModal();
+      notice("No changes to save.");
+      return;
+    }
+    const baseFields = {};
+    const body = { op_id: opId(), base_rev: Number(product.rev || 0), base_fields: baseFields };
+    for (const k of changedKeys) {
+      body[k] = desired[k];
+      baseFields[k] = product[k] === undefined
+        ? ((k === "lowest_price" || k === "highest_price") ? null : "")
+        : product[k];
     }
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
-    const applySaved = (data) => {
+    const applySaved = (data, message) => {
       replaceProduct(data.product);
       cacheState(state.dbSlug);
       closeModal();
-      notice(`Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand})` +
-        (data.product.updated_by ? ` by ${data.product.updated_by}.` : "."));
+      const defMsg = `Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand})` +
+        (data.product.updated_by ? ` by ${data.product.updated_by}.` : ".");
+      notice(message || (defMsg + noticesSuffix(data)));
     };
     el.pfSaveBtn.disabled = true;
     try {
@@ -852,16 +901,11 @@
       if (err && err.offline) {
         const offlineBody = { ...body, op_id: opId() };
         delete offlineBody.base_rev;
+        delete offlineBody.base_fields;
         delete offlineBody.force;
         queueOp("PATCH", path, offlineBody);
         const updated = { ...product };
-        if (perms.canEditProductMetadata) {
-          for (const [key] of FORM_FIELDS) updated[key] = body[key];
-          updated.category = body.category;
-          updated.lowest_price = body.lowest_price;
-          updated.highest_price = body.highest_price;
-        }
-        if (perms.canAmendInventory) updated.quantity_on_hand = Number(body.quantity_on_hand);
+        for (const k of changedKeys) updated[k] = desired[k];
         updated.updated_at = new Date().toISOString();
         replaceProduct(updated);
         closeModal();
@@ -873,15 +917,38 @@
         const conflict = err.conflict;
         resolveConflict(conflict, {
           onForce: async (cd) => {
-            const retryBody = { ...body, op_id: opId(), base_rev: Number(cd.conflict.current_rev || 0), force: true };
+            const retryBody = {
+              ...body, op_id: opId(),
+              base_rev: Number((cd.product && cd.product.rev) || cd.conflict.current_rev || 0),
+              force: true,
+            };
             const retry = await api(path, { method: "PATCH", body: retryBody });
             applySaved(retry);
           },
           onKeep: async (cd) => {
-            replaceProduct(cd.product);
-            cacheState(state.dbSlug);
-            closeModal();
-            notice(`Kept existing data for ${product.upc} (last edited by ${cd.conflict.updated_by || "another device"}).`, true);
+            const conflicts = Array.isArray(cd.conflicts) ? cd.conflicts : [];
+            const conflicted = new Set(conflicts.map((c) => c.field));
+            const safeKeys = changedKeys.filter((k) => !conflicted.has(k));
+            const keptLabels = conflicts.length
+              ? conflicts.map((c) => c.label || c.field).join(", ") : "this item";
+            if (!safeKeys.length) {
+              replaceProduct(cd.product);
+              cacheState(state.dbSlug);
+              closeModal();
+              notice(`Kept existing ${keptLabels} for ${product.upc} (changed by ${cd.conflict.updated_by || "another device"}).`, true);
+              return;
+            }
+            const safeBody = {
+              op_id: opId(),
+              base_rev: Number((cd.product && cd.product.rev) || cd.conflict.current_rev || 0),
+              base_fields: {},
+            };
+            for (const k of safeKeys) {
+              safeBody[k] = body[k];
+              safeBody.base_fields[k] = baseFields[k];
+            }
+            const retry = await api(path, { method: "PATCH", body: safeBody });
+            applySaved(retry, `Saved other changes for ${retry.product.upc}; kept existing ${keptLabels}.` + noticesSuffix(retry));
           },
         });
         return;
@@ -1208,7 +1275,8 @@
     el.inventoryAuditError.textContent = "";
     el.inventoryAuditQty.value = String(product.quantity_on_hand ?? 0);
     inventoryAudit = { upc: product.upc, dbSlug: state.dbSlug,
-      base_rev: Number(product.rev || 0), timer: null };
+      base_rev: Number(product.rev || 0),
+      base_quantity: Number(product.quantity_on_hand ?? 0), timer: null };
     resetAuditKeyRun();
     state.modal = "inventoryAudit";
     showModal(el.inventoryAuditModal);
@@ -1232,7 +1300,10 @@
     try {
       const data = await api(path, {
         method: "PATCH",
-        body: { quantity_on_hand: value, op_id: opId(), base_rev: Number(item.base_rev || 0) },
+        body: {
+          quantity_on_hand: value, op_id: opId(), base_rev: Number(item.base_rev || 0),
+          base_fields: { quantity_on_hand: item.base_quantity },
+        },
       });
       if (state.dbSlug === item.dbSlug) {
         const idx = state.products.findIndex((p) => p.upc === item.upc);
@@ -1243,7 +1314,7 @@
       }
       const suffix = reason === "timeout" ? " (auto-saved after 5s)"
         : (reason === "scan" ? " (saved before next scan)" : "");
-      notice(`Audit inventory: ${label} — stock saved as ${value} units${suffix}.`);
+      notice(`Audit inventory: ${label} — stock saved as ${value} units${suffix}.` + noticesSuffix(data));
     } catch (err) {
       if (err && err.offline) {
         queueOp("PATCH", path, { quantity_on_hand: value, op_id: opId() });
@@ -1345,7 +1416,9 @@
     }
     state.scanQueue.push({
       upc, db: state.dbSlug, audit: state.auditMode,
-      base_rev: known ? Number(known.rev || 0) : 0,
+      // Known products increment atomically (no conflict); only a brand-new
+      // UPC sends base_rev 0 so a concurrent first-add still prompts.
+      new_upc: !known && !state.auditMode,
     });
     updateQueueHint();
     if (!state.scanning) processQueue();
@@ -1387,6 +1460,15 @@
       Boolean(warnCheck) || Boolean(product.lookup_status !== "found" && data.lookup && data.lookup.attempted));
   }
 
+  function scanBody(item, extra = {}) {
+    const body = {
+      db: item.db, upc: item.upc, op_id: opId(),
+      audit: Boolean(item.audit), ...extra,
+    };
+    if (item.new_upc && body.base_rev === undefined) body.base_rev = 0;
+    return body;
+  }
+
   async function processQueue() {
     if (state.scanning) return;
     state.scanning = true;
@@ -1395,11 +1477,7 @@
         const item = state.scanQueue.shift();
         updateQueueHint();
         try {
-          const body = {
-            db: item.db, upc: item.upc, op_id: opId(),
-            audit: Boolean(item.audit),
-            base_rev: Number(item.base_rev || 0),
-          };
+          const body = scanBody(item);
           const data = await api("/api/inventory/scan", { method: "POST", body });
           applyScanSuccess(item, data);
         } catch (err) {
@@ -1407,11 +1485,11 @@
             const conflict = err.conflict;
             resolveConflict(conflict, {
               onForce: async (cd) => {
-                const retry = await api("/api/inventory/scan", { method: "POST", body: {
-                  db: item.db, upc: item.upc, op_id: opId(),
-                  audit: Boolean(item.audit),
-                  base_rev: Number(cd.conflict.current_rev || 0), force: true,
-                }});
+                const retry = await api("/api/inventory/scan", { method: "POST", body:
+                  scanBody(item, {
+                    base_rev: Number(cd.conflict.current_rev || 0), force: true,
+                  }),
+                });
                 applyScanSuccess(item, retry);
               },
               onKeep: async (cd) => {
@@ -2233,7 +2311,7 @@
       "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn", "syncDataBtn",
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
-      "conflictModal", "conflictMessage", "conflictMeta", "conflictError", "conflictKeepBtn", "conflictForceBtn",
+      "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
