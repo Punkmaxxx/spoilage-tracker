@@ -37,6 +37,60 @@ test("camera code normalization strips GS1 zero-prefixed EAN-13 to UPC-A", () =>
   assert.equal(CS.normalizeCode("", "ean_13"), "");
 });
 
+test("camera scan ding uses Web Audio two-tone beep (unlocks AudioContext)", () => {
+  const savedAudio = globalThis.AudioContext;
+  const savedWebkit = globalThis.webkitAudioContext;
+  delete globalThis.AudioContext;
+  delete globalThis.webkitAudioContext;
+  try {
+    assert.equal(CS.playBeep(), false); // gracefully no-op without Web Audio
+    const oscillators = [];
+    let resumeCalls = 0;
+    let started = 0;
+    class FakeParam {
+      constructor() { this.values = []; }
+      setValueAtTime(v, t) { this.values.push(v); }
+      exponentialRampToValueAtTime(v, t) { this.values.push(v); }
+    }
+    class FakeOsc {
+      constructor() { this.frequency = new FakeParam(); this.type = ""; }
+      connect() {}
+      disconnect() {}
+      start(t) { started += 1; }
+      stop(t) {}
+    }
+    class FakeGain {
+      constructor() { this.gain = new FakeParam(); }
+      connect() {}
+      disconnect() {}
+    }
+    class FakeCtx {
+      constructor() { this.state = "suspended"; this.currentTime = 2.5; this.destination = {}; }
+      resume() { resumeCalls += 1; this.state = "running"; return Promise.resolve(); }
+      createOscillator() { const osc = new FakeOsc(); oscillators.push(osc); return osc; }
+      createGain() { return new FakeGain(); }
+    }
+    globalThis.AudioContext = FakeCtx;
+    try {
+      assert.equal(CS.playBeep(), true);
+      assert.equal(started, 2);
+      assert.deepEqual(oscillators.map((o) => o.frequency.values[0]), [1567.98, 2093.0]);
+      assert.equal(oscillators[0].type, "sine");
+      assert.ok(resumeCalls >= 1);
+    } finally {
+      if (savedAudio === undefined) delete globalThis.AudioContext;
+      else globalThis.AudioContext = savedAudio;
+      if (savedWebkit === undefined) delete globalThis.webkitAudioContext;
+      else globalThis.webkitAudioContext = savedWebkit;
+    }
+  } finally {
+    if (savedAudio === undefined) delete globalThis.AudioContext;
+    else globalThis.AudioContext = savedAudio;
+    if (savedWebkit === undefined) delete globalThis.webkitAudioContext;
+    else globalThis.webkitAudioContext = savedWebkit;
+  }
+});
+
 test("camera error text gives iOS/Android permission recovery advice", () => {
   const iphone = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 Safari/604.1", maxTouchPoints: 5 };
   const android = { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) Chrome/131.0 Mobile Safari/537.36", userAgentData: { platform: "Android", mobile: true }, maxTouchPoints: 5 };
@@ -56,6 +110,7 @@ test("camera overlay API exists and canUseCamera is false without mediaDevices",
   assert.equal(typeof CS.open, "function");
   assert.equal(typeof CS.close, "function");
   assert.equal(typeof CS.setFeedback, "function");
+  assert.equal(typeof CS.playBeep, "function");
   assert.equal(CS.isOpen(), false);
   assert.equal(CS.canUseCamera(), false);
 });

@@ -378,6 +378,16 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   no app modal is open. Closing stops every media track, clears `srcObject`,
   removes the overlay and fires `onClose(reason)`; a single-scan detection
   closes first then invokes `onDetect(code, meta)`.
+- **Audible scan feedback:** every accepted barcode calls `playBeep()` — a
+  short two-tone Web Audio scanner chime (sine 1567.98 Hz for 75 ms then
+  2093 Hz for 130 ms, soft exponential gain envelope) alongside
+  `navigator.vibrate(55)` where supported. `ensureAudioContext()` creates and
+  resumes the shared `AudioContext` synchronously inside `CameraScanner.open`
+  from the camera-button tap (and on overlay pointerdown) so the ding works
+  on iOS Safari after the async camera permission prompt; it is a no-op if
+  Web Audio is unavailable. Duplicate detections while a barcode remains in
+  frame are rejected before `acceptCode`, so there is no repeated beeping for
+  one stationary barcode; the next new UPC immediately beeps again.
 - **Camera permission / errors:** `getUserMedia` is called synchronously from
   the camera-button click gesture (iOS Safari gesture requirement) and the
   browser prompts for permission; HTTPS (or localhost) is required via
@@ -435,8 +445,9 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
 - **Tests/verification:** `tests/camera.test.mjs` covers mobile UA/iPadOS/
-  desktop detection, EAN-13→UPC-A normalization, error copy, API surface.
-  Browser verification: real EAN-13 PNG decoded via the vendored WASM path to
+  desktop detection, EAN-13→UPC-A normalization, error copy, API surface and
+  the two-tone Web Audio ding/context unlock. Browser verification: real
+  EAN-13 PNG decoded via the vendored WASM path to
   UPC-A `036000291452` (and via a mocked native `BarcodeDetector`) with the
   spoilage delivery modal and inventory-check modal opening; inventory
   continuous scan incremented once (2.5 s held, status showed qty) then closed
@@ -502,7 +513,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 32 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs` |
+| `tests/` | Node test suite (`npm test`, 33 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs` |
 | `migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
@@ -540,7 +551,7 @@ Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (32 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (33 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -554,7 +565,7 @@ banner, recipient parsing/validation/report days, thrown-away remaining
 stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
 `report.test.mjs`), and the mobile camera scanner (`isMobileDevice` iPhone/
 Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
-copy, API surface — `camera.test.mjs`). Python desktop suites live in the
-sibling repos (`python3 -m unittest test_spoilage` → 32 tests incl. cloud sync
-push/pull/conflict/tombstone/guard; `barcode-inventory`
-`python3 -m unittest test_inventory` → 101 tests).
+copy, API surface, two-tone Web Audio beep/context unlock — `camera.test.mjs`).
+Python desktop suites live in the sibling repos (`python3 -m unittest
+test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
+`barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).

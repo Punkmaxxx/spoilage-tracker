@@ -181,7 +181,11 @@ the sync design.
   viewfinder + animated scan line, status/last-scan feedback, **Done/Cancel**,
   plus **Light** (torch) and **Flip camera** buttons when the device/browser
   reports support. It asks for camera permission through `getUserMedia` from
-  the click gesture (HTTPS required; localhost works for dev). Denied/busy/
+  the click gesture (HTTPS required; localhost works for dev). **Every accepted
+  barcode scan plays a short two-tone Web Audio ding (1568 Hz → 2093 Hz sine
+  chime) in addition to vibration when supported**; the AudioContext is
+  created/unlocked synchronously from the camera-button tap so the ding also
+  plays on iOS Safari after the async permission prompt. Denied/busy/
   missing/insecure errors show a recovery panel with iPhone/iPad and Android
   permission steps + **Try again**.
 - Decoding prefers the browser's native **BarcodeDetector** (Chrome/Edge on
@@ -791,14 +795,14 @@ name in barcode-inventory shows up here automatically.
 | `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
 | `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
 | `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/tests/` | Node test suite (`npm test`, 32 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, camera mobile detection/normalization/error copy |
+| `web/tests/` | Node test suite (`npm test`, 33 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, camera mobile detection/normalization/error copy/Web Audio ding |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
 python3 -m unittest test_spoilage -v   # 32 offline tests
-cd web && npm test                     # 32 Node tests (fields/lookup/outbox/report + camera mobile/normalization)
+cd web && npm test                     # 33 Node tests (fields/lookup/outbox/report + camera mobile/normalization/ding)
 ```
 
 ## Notes & limits

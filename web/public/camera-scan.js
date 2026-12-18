@@ -4,6 +4,8 @@
 // lazily loads a vendored ZXing-C++ WebAssembly barcode-detector ponyfill
 // (/vendor/barcode-detector.js + /vendor/zxing_reader.wasm) for Safari/iOS
 // and Firefox. Requires HTTPS (or localhost) for getUserMedia.
+// Each accepted scan plays a short Web Audio ding (+ vibrates when supported);
+// the AudioContext is unlocked from the camera-button tap for iOS Safari.
 (function (root, factory) {
   const api = factory(root);
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -40,6 +42,7 @@
   let canvas = null;
   let canvasCtx = null;
   let keyHandler = null;
+  let audioCtx = null;
 
   function navOf(env) {
     if (env && env.navigator) return env.navigator;
@@ -613,6 +616,64 @@
     }
   }
 
+  function ensureAudioContext() {
+    const Ctx = root && (root.AudioContext || root.webkitAudioContext);
+    if (!Ctx) return null;
+    if (!audioCtx) {
+      try {
+        audioCtx = new Ctx();
+      } catch (_) {
+        audioCtx = null;
+        return null;
+      }
+    }
+    try {
+      if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+        const p = audioCtx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+    } catch (_) {}
+    return audioCtx;
+  }
+
+  // Short ascending two-tone scanner "ding" (sine waves, soft envelope).
+  // Called for every accepted barcode in both single and continuous modes.
+  function playBeep() {
+    const ctx = audioCtx || ensureAudioContext();
+    if (!ctx || typeof ctx.createOscillator !== "function" ||
+        typeof ctx.createGain !== "function") return false;
+    try {
+      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+        const p = ctx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+      const base = Number(ctx.currentTime || 0);
+      const tones = [
+        { freq: 1567.98, start: 0, dur: 0.075, peak: 0.11 },
+        { freq: 2093.0, start: 0.07, dur: 0.13, peak: 0.10 },
+      ];
+      for (const tone of tones) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(tone.freq, base + tone.start);
+        gain.gain.setValueAtTime(0.0001, base + tone.start);
+        gain.gain.exponentialRampToValueAtTime(tone.peak, base + tone.start + 0.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, base + tone.start + tone.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.onended = () => {
+          try { osc.disconnect(); gain.disconnect(); } catch (_) {}
+        };
+        osc.start(base + tone.start);
+        osc.stop(base + tone.start + tone.dur + 0.02);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function acceptCode(code, format, gen) {
     if (!running || gen !== generation || !options || !els) return;
     scanCount += 1;
@@ -625,6 +686,7 @@
         if (els && els.viewfinder) els.viewfinder.classList.remove("camera-found");
       }, 380);
     }
+    playBeep();
     try {
       if (root.navigator && typeof root.navigator.vibrate === "function") root.navigator.vibrate(55);
     } catch (_) {}
@@ -708,6 +770,10 @@
     overlay = makeOverlay();
     doc.body.appendChild(overlay);
     cacheOverlayEls();
+    // Unlock Web Audio from the camera-button tap so the scan ding can play
+    // later on iOS Safari even after the async camera-permission prompt.
+    ensureAudioContext();
+    overlay.addEventListener("pointerdown", () => { ensureAudioContext(); }, { passive: true });
     els.title.textContent = options.title || "Scan barcode";
     els.hint.textContent = options.hint || "Hold the barcode inside the frame";
     els.cancel.textContent = options.mode === "single" ? "Cancel" : "Done";
@@ -782,6 +848,7 @@
     close,
     isOpen,
     setFeedback,
+    playBeep,
     isMobileDevice,
     isIOS,
     normalizeCode,

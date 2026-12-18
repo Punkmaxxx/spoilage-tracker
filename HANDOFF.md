@@ -373,6 +373,31 @@
   `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
+- **Camera scan audible ding** (2026-12-18) — camera-based scanning now plays
+  a short two-tone Web Audio chime on every accepted UPC (in addition to the
+  existing vibration), addressing phones where vibration alone was the only
+  feedback. In `web/public/camera-scan.js`: `ensureAudioContext()` creates and
+  resumes a shared `AudioContext` synchronously inside `CameraScanner.open`
+  from the camera-button tap (and on overlay `pointerdown`), so the sound is
+  unlocked on iOS Safari even after the async camera-permission prompt;
+  `playBeep()` creates two short sine oscillators (1567.98 Hz for 0.075 s,
+  then 2093 Hz for 0.13 s with a soft exponential gain envelope, peak ~0.10)
+  and cleans up on `ended`; it is a safe no-op when Web Audio is unavailable.
+  `playBeep()` is called once per `acceptCode` (before vibration) in both
+  single and continuous modes, so spoilage scans and inventory scans each
+  ding; same-code detections while the barcode stays in frame are rejected
+  before `acceptCode` and do not repeat beep; the next new UPC beeps again in
+  continuous mode. API adds `CameraScanner.playBeep`. Tests:
+  `camera.test.mjs` new fake-`AudioContext` test verifies two sine oscillators
+  at the expected frequencies, context resume/unlock, and no-Web-Audio no-op
+  → `npm test` **33/33**. Browser verification with real iPhone touch
+  emulation + real WASM EAN-13 decode (`036000291452`) + trusted tap on the
+  camera button: `beeps={ctx:1, osc:2, gain:2, freqs:[1567.98, 2093]}`, no
+  errors, delivery modal opened. Production `/camera-scan.js` hash matches
+  local and contains `playBeep`; deployed Worker version:
+  `e5757ab7-986d-4dc4-b59e-d48826262733` (supersedes
+  `531ae475-a84a-4452-b64b-79e2ee7311d7`). Docs (README, web README, HANDOFF)
+  updated.
 - **Mobile web camera barcode scanner + mobile UI redesign (web only)**
   (2026-12-18) — both `/spoilage/` and `/inventory/` now expose a
   **Scan with camera** button **only on mobile browsers** (Android/iOS UA,
@@ -537,20 +562,21 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (mobile camera scanner + mobile web redesign + network-first shell v12): `531ae475-a84a-4452-b64b-79e2ee7311d7` (supersedes
-`683b79f7-1712-42ba-9ecd-cdb5ec22d9cb`; D1 migrations 0005, 0006, and 0007
+Current deployed Worker version (camera scan audible ding + mobile camera
+scanner + mobile web redesign + network-first shell v12):
+`e5757ab7-986d-4dc4-b59e-d48826262733` (supersedes
+`531ae475-a84a-4452-b64b-79e2ee7311d7`; D1 migrations 0005, 0006, and 0007
 applied remote; no new D1 migration needed — `client_key` existed from 0001).
-Tests: `cd web && npm test` (Node built-in test runner, 32 tests) plus
+Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
 `python3 -m unittest test_spoilage` (32). Production verification after
-deploy: `/spoilage/` + `/inventory/` serve shell v12, camera assets + vendor
-decoder hashes match local (WASM `application/wasm`), mobile iPhone UA shows
-the camera button and decodes an EAN-13 PNG via production WASM to UPC-A
-`036000291452`, offline reload serves cached shell, desktop UA removes the
-camera button and keeps desktop tables; `/api/expirations` still returns 3
-entries with thrown_away 24/12/0 and remaining_quantity 0/0/12; desktop↔D1 CLI
-sync idempotent (0 changes, 3 cloud entries). `client_key` is actively set
-(desk-… on desktop, legacy adoption preserved ids 1/2; web row 3 still blank
-until its next sync).
+deploy: `/camera-scan.js` hashes match local and contain `playBeep`; shell v12
+still cached; local trusted-tap camera scan with real WASM decode fired two
+Web Audio oscillators (1567.98 Hz, 2093 Hz), `ctx=1`; production earlier
+verified mobile iPhone decode to `036000291452`, offline shell and desktop
+button removal; `/api/expirations` still returns 3 entries with thrown_away
+24/12/0 and remaining_quantity 0/0/12; desktop↔D1 CLI sync idempotent (0
+changes, 3 cloud entries). `client_key` is actively set (desk-… on desktop,
+legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
 
 ## Files that matter
 
@@ -576,7 +602,7 @@ until its next sync).
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 32 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, camera mobile detection/normalization/error copy |
+| `web/tests/` | Node tests (`npm test`, 33 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, camera mobile detection/normalization/error copy/Web Audio ding |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
