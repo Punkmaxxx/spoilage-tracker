@@ -378,10 +378,10 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   no app modal is open. Closing stops every media track, clears `srcObject`,
   removes the overlay and fires `onClose(reason)`; a single-scan detection
   closes first then invokes `onDetect(code, meta)`.
-- **Audible scan feedback:** every accepted barcode calls `playBeep()` — a
-  short two-tone Web Audio scanner chime (sine 1567.98 Hz for 75 ms then
-  2093 Hz for 130 ms, soft exponential gain envelope) alongside
-  `navigator.vibrate(55)` where supported. `ensureAudioContext()` creates and
+- **Audible scan feedback:** every accepted barcode calls `playBeep()` — one
+  short single-tone Web Audio scanner chime (sine 1760 Hz for 140 ms, soft
+  exponential gain envelope) alongside `navigator.vibrate(55)` where
+  supported, so one UPC = one ding. `ensureAudioContext()` creates and
   resumes the shared `AudioContext` synchronously inside `CameraScanner.open`
   from the camera-button tap (and on overlay pointerdown) so the ding works
   on iOS Safari after the async camera permission prompt; it is a no-op if
@@ -446,7 +446,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   camera scanner and WASM fallback work offline after the shell installs.
 - **Tests/verification:** `tests/camera.test.mjs` covers mobile UA/iPadOS/
   desktop detection, EAN-13→UPC-A normalization, error copy, API surface and
-  the two-tone Web Audio ding/context unlock. Browser verification: real
+  the single-tone Web Audio ding/context unlock. Browser verification: real
   EAN-13 PNG decoded via the vendored WASM path to
   UPC-A `036000291452` (and via a mocked native `BarcodeDetector`) with the
   spoilage delivery modal and inventory-check modal opening; inventory
@@ -565,7 +565,7 @@ banner, recipient parsing/validation/report days, thrown-away remaining
 stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
 `report.test.mjs`), and the mobile camera scanner (`isMobileDevice` iPhone/
 Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
-copy, API surface, two-tone Web Audio beep/context unlock — `camera.test.mjs`).
+copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`).
 Python desktop suites live in the sibling repos (`python3 -m unittest
 test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
 `barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).

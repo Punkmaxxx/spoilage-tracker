@@ -374,29 +374,29 @@
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
 - **Camera scan audible ding** (2026-12-18) — camera-based scanning now plays
-  a short two-tone Web Audio chime on every accepted UPC (in addition to the
-  existing vibration), addressing phones where vibration alone was the only
-  feedback. In `web/public/camera-scan.js`: `ensureAudioContext()` creates and
-  resumes a shared `AudioContext` synchronously inside `CameraScanner.open`
-  from the camera-button tap (and on overlay `pointerdown`), so the sound is
-  unlocked on iOS Safari even after the async camera-permission prompt;
-  `playBeep()` creates two short sine oscillators (1567.98 Hz for 0.075 s,
-  then 2093 Hz for 0.13 s with a soft exponential gain envelope, peak ~0.10)
-  and cleans up on `ended`; it is a safe no-op when Web Audio is unavailable.
+  a short single-tone Web Audio chime on every accepted UPC (in addition to
+  the existing vibration), addressing phones where vibration alone was the
+  only feedback. In `web/public/camera-scan.js`: `ensureAudioContext()`
+  creates and resumes a shared `AudioContext` synchronously inside
+  `CameraScanner.open` from the camera-button tap (and on overlay
+  `pointerdown`), so the sound is unlocked on iOS Safari even after the async
+  camera-permission prompt; `playBeep()` creates one short sine oscillator
+  (1760 Hz for 0.14 s with a soft exponential gain envelope, peak ~0.12) and
+  cleans up on `ended`; it is a safe no-op when Web Audio is unavailable.
   `playBeep()` is called once per `acceptCode` (before vibration) in both
   single and continuous modes, so spoilage scans and inventory scans each
   ding; same-code detections while the barcode stays in frame are rejected
   before `acceptCode` and do not repeat beep; the next new UPC beeps again in
   continuous mode. API adds `CameraScanner.playBeep`. Tests:
-  `camera.test.mjs` new fake-`AudioContext` test verifies two sine oscillators
-  at the expected frequencies, context resume/unlock, and no-Web-Audio no-op
-  → `npm test` **33/33**. Browser verification with real iPhone touch
+  `camera.test.mjs` fake-`AudioContext` test verifies exactly one sine
+  oscillator at 1760 Hz, context resume/unlock, and no-Web-Audio no-op →
+  `npm test` **33/33**. Browser verification with real iPhone touch
   emulation + real WASM EAN-13 decode (`036000291452`) + trusted tap on the
-  camera button: `beeps={ctx:1, osc:2, gain:2, freqs:[1567.98, 2093]}`, no
-  errors, delivery modal opened. Production `/camera-scan.js` hash matches
-  local and contains `playBeep`; deployed Worker version:
-  `e5757ab7-986d-4dc4-b59e-d48826262733` (supersedes
-  `531ae475-a84a-4452-b64b-79e2ee7311d7`). Docs (README, web README, HANDOFF)
+  camera button: single oscillator at 1760 Hz, no errors, delivery modal
+  opened. Production `/camera-scan.js` hash matches local and contains
+  `playBeep`; latest deployed Worker version:
+  `9d88be7a-cc53-479e-81ab-38561ad881bf` (supersedes
+  `e5757ab7-986d-4dc4-b59e-d48826262733`). Docs (README, web README, HANDOFF)
   updated.
 - **Mobile web camera barcode scanner + mobile UI redesign (web only)**
   (2026-12-18) — both `/spoilage/` and `/inventory/` now expose a
@@ -562,21 +562,21 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (camera scan audible ding + mobile camera
+Current deployed Worker version (single-tone camera scan ding + mobile camera
 scanner + mobile web redesign + network-first shell v12):
-`e5757ab7-986d-4dc4-b59e-d48826262733` (supersedes
-`531ae475-a84a-4452-b64b-79e2ee7311d7`; D1 migrations 0005, 0006, and 0007
+`9d88be7a-cc53-479e-81ab-38561ad881bf` (supersedes
+`e5757ab7-986d-4dc4-b59e-d48826262733`; D1 migrations 0005, 0006, and 0007
 applied remote; no new D1 migration needed — `client_key` existed from 0001).
 Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
 `python3 -m unittest test_spoilage` (32). Production verification after
 deploy: `/camera-scan.js` hashes match local and contain `playBeep`; shell v12
-still cached; local trusted-tap camera scan with real WASM decode fired two
-Web Audio oscillators (1567.98 Hz, 2093 Hz), `ctx=1`; production earlier
-verified mobile iPhone decode to `036000291452`, offline shell and desktop
-button removal; `/api/expirations` still returns 3 entries with thrown_away
-24/12/0 and remaining_quantity 0/0/12; desktop↔D1 CLI sync idempotent (0
-changes, 3 cloud entries). `client_key` is actively set (desk-… on desktop,
-legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
+still cached; trusted-tap camera scan with real WASM decode fires one Web
+Audio oscillator at 1760 Hz (`osc=1`); production earlier verified mobile
+iPhone decode to `036000291452`, offline shell and desktop button removal;
+`/api/expirations` still returns 3 entries with thrown_away 24/12/0 and
+remaining_quantity 0/0/12; desktop↔D1 CLI sync idempotent (0 changes, 3 cloud
+entries). `client_key` is actively set (desk-… on desktop, legacy adoption
+preserved ids 1/2; web row 3 still blank until its next sync).
 
 ## Files that matter
 

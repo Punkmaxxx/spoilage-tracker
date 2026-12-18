@@ -182,8 +182,8 @@ the sync design.
   plus **Light** (torch) and **Flip camera** buttons when the device/browser
   reports support. It asks for camera permission through `getUserMedia` from
   the click gesture (HTTPS required; localhost works for dev). **Every accepted
-  barcode scan plays a short two-tone Web Audio ding (1568 Hz → 2093 Hz sine
-  chime) in addition to vibration when supported**; the AudioContext is
+  barcode scan plays a single short 1760 Hz Web Audio ding (one chime, never a
+  double beep) in addition to vibration when supported; the AudioContext is
   created/unlocked synchronously from the camera-button tap so the ding also
   plays on iOS Safari after the async permission prompt. Denied/busy/
   missing/insecure errors show a recovery panel with iPhone/iPad and Android

@@ -37,7 +37,7 @@ test("camera code normalization strips GS1 zero-prefixed EAN-13 to UPC-A", () =>
   assert.equal(CS.normalizeCode("", "ean_13"), "");
 });
 
-test("camera scan ding uses Web Audio two-tone beep (unlocks AudioContext)", () => {
+test("camera scan ding uses a single Web Audio beep (unlocks AudioContext)", () => {
   const savedAudio = globalThis.AudioContext;
   const savedWebkit = globalThis.webkitAudioContext;
   delete globalThis.AudioContext;
@@ -73,8 +73,8 @@ test("camera scan ding uses Web Audio two-tone beep (unlocks AudioContext)", () 
     globalThis.AudioContext = FakeCtx;
     try {
       assert.equal(CS.playBeep(), true);
-      assert.equal(started, 2);
-      assert.deepEqual(oscillators.map((o) => o.frequency.values[0]), [1567.98, 2093.0]);
+      assert.equal(started, 1);
+      assert.deepEqual(oscillators.map((o) => o.frequency.values[0]), [1760]);
       assert.equal(oscillators[0].type, "sine");
       assert.ok(resumeCalls >= 1);
     } finally {
