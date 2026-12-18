@@ -27,8 +27,6 @@ the coming week (7 days: today + next 6) and flags large quantities expiring in
 3-4 days so a sale can be planned; the daily email is the same week report in
 plain text + color-coded HTML.
 
-Python GUI DB
-
 ## Features
 
 - **Same scanner UX as barcode-inventory** — HID barcode bursts detected by
@@ -95,7 +93,9 @@ Python GUI DB
   automatically once per day (also available as CLI `--email` / `--daemon`).
   **Email recipients…** edits the desktop running recipient list
   (`to_addrs` in `spoilage-mail.json`, admin-editable web equivalent below).
-- **Automatic cloud backup** — the spoilage database, reference snapshot and
+- **Two-way cloud sync + backup** — entries sync both ways with the D1 cloud
+  app via `POST /api/sync/spoilage` (stable `client_key`s, per-field conflict
+  checks, tombstones), and the spoilage database, reference snapshot and
   latest reports upload to a private GitHub data repo automatically when
   changes are pending and a connection is available (retries while the app
   stays open) and once more just before the app exits.
@@ -331,7 +331,7 @@ At the `UPC>` prompt: enter a code and it matches the reference, then asks
 `report [days]`, `stats`, `search <text>`, `delete <id>`, `export
 <file.csv|.json>`, `reference`, `help`, `quit`.
 
-Non-interactive reports and utilities (the future daily-email hooks):
+Non-interactive reports and utilities:
 
 ```bash
 python3 spoilage_cli.py --report                    # coming week (today + 6 days, text)
@@ -649,8 +649,14 @@ of failing.
   current (no desktop upload needed). The fallback snapshot is refreshed by
   the desktop app when changes happen / on exit. If the laptop is off and
   the fallback is active, it sends the last uploaded snapshot.
-- GitHub Actions includes 2,000 free minutes/month on private repos; this job
-  uses only a few seconds per day. Scheduled workflows in *public* repos are
+- GitHub Actions includes 2,000 free minutes/month on private repos. The
+  daily email job itself uses only a few seconds per day, but the
+  `lookup-queue-drain.yml` workflow is scheduled every 5 minutes (GitHub's
+  minimum, often delayed in practice) and each run bills at least 1 minute
+  — if it fires every slot that is up to ~8,640 minutes/month, which can
+  exhaust the private-repo allowance. Watch usage, or replace/augment it with
+  a free external scheduler (e.g. cron-job.org) hitting `/api/run-cron` with
+  the same Bearer token. Scheduled workflows in *public* repos are
   auto-disabled after 60 days without repo activity — the data repo is
   private, and a manual `workflow_dispatch` re-runs it anytime.
 
@@ -730,7 +736,7 @@ product remembers its source database label, which is stored with the entry
 - **Follow-up (later stage):** once inventory is current, flag slow movers /
   high-spoilage items; the entry log now records `location`, `entry_mode`,
   timestamps and per-field editor metadata as base data.
-- **For future email integration:** use `daily_report_text(expiring_entries(
+- **For programmatic report/email integration:** use `daily_report_text(expiring_entries(
   store, catalog))` from `spoilage_db.py`, or run
   `spoilage_cli.py --report [--json]`.
 

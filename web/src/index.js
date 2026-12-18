@@ -211,6 +211,50 @@ async function handleApi(request, env, url, ctx) {
   return apiError("not_found", "API route not found.", 404);
 }
 
+const SECURITY_HEADERS = {
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Permissions-Policy": "camera=(self), microphone=(), geolocation=()",
+  "Content-Security-Policy": [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "media-src 'self' blob: data:",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+  ].join("; "),
+};
+
+// Apply hardening headers to every Worker response (API + static assets).
+function withSecurityHeaders(response) {
+  if (!response) return response;
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  if (response.status === 204 || response.status === 304) {
+    return new Response(null, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async scheduled(event, env, ctx) {
     // Keep per-database lookup backlogs draining even when no client is open.
@@ -220,16 +264,16 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, url, ctx);
+        return withSecurityHeaders(await handleApi(request, env, url, ctx));
       } catch (err) {
         console.error("API error:", err && err.stack ? err.stack : err);
-        return apiError("server_error", "Internal server error.", 500);
+        return withSecurityHeaders(apiError("server_error", "Internal server error.", 500));
       }
     }
     if (env.ASSETS) {
-      try { return await env.ASSETS.fetch(request); }
+      try { return withSecurityHeaders(await env.ASSETS.fetch(request)); }
       catch (_) { /* fall through */ }
     }
-    return new Response("Not found", { status: 404 });
+    return withSecurityHeaders(new Response("Not found", { status: 404 }));
   },
 };

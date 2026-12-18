@@ -255,6 +255,11 @@ def _post_cloud_sync(url: str, token: str, payload: dict,
             detail = parsed.get("message") or parsed.get("error") or ""
         except Exception:
             detail = ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         raise SyncError(
             f"Cloud sync HTTP {exc.code}" + (f": {detail}" if detail else ""),
             code=exc.code)
@@ -489,6 +494,11 @@ def _http_json(url: str, token: str, method: str = "GET",
             detail = exc.read().decode("utf-8", "replace")[:300]
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         message = f"GitHub API {exc.code}: {detail or exc.reason}"
         raise SyncError(message, code=exc.code) from None
     except Exception as exc:

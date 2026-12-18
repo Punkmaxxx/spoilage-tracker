@@ -14,7 +14,7 @@
 | **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
-## Current state (handoff snapshot — 2026-12-17)
+## Current state (handoff snapshot — 2026-12-18)
 
 - Working tree clean on `main`; `README.md` + `web/README.md` + this HANDOFF
   describe the unified cloud apps.
@@ -28,23 +28,30 @@
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
-  - Shared password session (`APP_PASSWORD` secret; cookie `Path=/`) and
+  - Named accounts (session cookie `Path=/`; legacy `APP_PASSWORD` admin
+    fallback plus D1 users: legacy `admin`, `zack` admin, `boone` staff,
+    `ira` admin — PBKDF2 hashes, forced first-login password change, case-
+    insensitive usernames, role permissions for admin/staff/readonly) and
     shared D1 (`spoilage-tracker-db`).
   - D1 tables: `inventory_databases`, `inventory_products` (incl.
     `field_updates` per-field editor metadata), `inventory_categories`
     (60 presets + custom), `expirations` (incl. `field_updates`, `location`,
-    `entry_mode`), `thrown_away` (units thrown away; >0 shown struck through,
-    remaining stock used in reports), `report_recipients` (admin email
-    running list), `users`,
-    `activity_log` (incl. `device` label), `sync_ops`, `meta`, and the
+    `entry_mode`, `client_key`, and `thrown_away` units — >0 shown struck
+    through; remaining stock used in reports), `report_recipients` (admin
+    email running list), `users`,
+    `activity_log` (incl. `device` label), `sync_ops`, `meta`,
+    `inventory_lookup_queue`, and the
     `reference_products` view (unique UPC, first-wins by database sort order)
     used by Spoilage Tracker.
   - Migration `0002_inventory.sql` added inventory tables, `rev`/`deleted`
     tombstones, `sync_rev` clock and `sync_ops`; legacy `products` table unused.
-  - Production D1 seeded via `web/scripts/push_inventory.py` (local
-    `barcode-inventory/databases`): 4 DBs / 534 products (Cheese Kraut 110,
-    Chips 149, Dairy 275, Default 0); reference view exposes 533 unique UPCs;
-    **2** seeded expiry entries at time of handoff.
+  - Production D1 (verified 2026-12-18 16:00 UTC, in sync with local): 6 DBs /
+    **1,130** active products (Cheese Kraut 111, Chips 320, Crackers cookies
+    269, Dips dinners deserts 100, Dairy 328, Default 2); reference view
+    exposes **1,128** unique UPCs; **1** active expiry entry (6 units, all 6
+    thrown away; 5 soft-deleted rows); 4 users.
+  - Latest deployed Worker version: `50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`
+    (security headers; see dated blocks below for feature details).
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
     scanner bursts + manual entry; scans save a placeholder row + quantity
@@ -373,6 +380,35 @@
   `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
+- **Security hardening + repo audit** (2026-12-18) — Worker responses now add
+  `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, `Permissions-Policy` (`camera=(self)`) and a
+  `Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'` for the
+  vendored ZXing WASM decoder; inline styles allowed; same-origin API;
+  images self/data/blob/https; media self/blob/data). Because Workers Static
+  Assets serve matching files directly unless `run_worker_first`, static
+  responses get the same headers from `web/public/_headers` (the Worker
+  `withSecurityHeaders` wrapper covers `/api/` responses and the 404
+  fallback); `_headers` itself returns 404. Service worker now bypasses
+  `/cdn-cgi/` as well as `/api/` so Cloudflare challenge scripts are never
+  cached. Verified locally and on production: `/spoilage/`, `/inventory/`,
+  `/spoilage/app.js`, `/sw.js`, `/camera-scan.js` and `/api/health` all carry
+  the headers; mobile iPhone browser with CSP active decoded a real EAN-13
+  WASM image to `036000291452` (`Whole Milk · Lactaid · Milk · Dairy`),
+  opened the delivery dialog, played the single 1760 Hz ding (`osc=1`), and
+  reported zero CSP violations; `/sw.js` + `/camera-scan.js` hashes match
+  local; unauth `/api/expirations` still 401. Also fixed Python `HTTPError`
+  response-body leaks in `barcode-inventory/inventory_db.py` (404 providers +
+  `lookup_chain` catch), `cloud_sync.py`, and `spoilage_sync.py` so
+  `python3 -W error::ResourceWarning -m unittest` is clean (barcode 101 /
+  spoilage 32 tests pass); local empty test database files quarantined (6 real
+  databases remain, matching D1 1,130 products); `.dev.vars` set mode 600;
+  data repo README corrected (7-day report, Actions minute caveat) and local
+  data repo fast-forwarded to the latest sync snapshots. Docs stale lines
+  fixed (stray README line, "future daily-email" wording, D1 counts, named
+  accounts). Latest deployed Worker version:
+  `50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6` (supersedes
+  `9d88be7a-cc53-479e-81ab-38561ad881bf`).
 - **Camera scan audible ding** (2026-12-18) — camera-based scanning now plays
   a short single-tone Web Audio chime on every accepted UPC (in addition to
   the existing vibration), addressing phones where vibration alone was the
@@ -562,21 +598,24 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (single-tone camera scan ding + mobile camera
-scanner + mobile web redesign + network-first shell v12):
-`9d88be7a-cc53-479e-81ab-38561ad881bf` (supersedes
-`e5757ab7-986d-4dc4-b59e-d48826262733`; D1 migrations 0005, 0006, and 0007
+Current deployed Worker version (security headers + single-tone camera scan
+ding + mobile camera scanner + mobile web redesign + network-first shell v12):
+`50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6` (supersedes
+`9d88be7a-cc53-479e-81ab-38561ad881bf`; D1 migrations 0005, 0006, and 0007
 applied remote; no new D1 migration needed — `client_key` existed from 0001).
 Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
-`python3 -m unittest test_spoilage` (32). Production verification after
-deploy: `/camera-scan.js` hashes match local and contain `playBeep`; shell v12
-still cached; trusted-tap camera scan with real WASM decode fires one Web
-Audio oscillator at 1760 Hz (`osc=1`); production earlier verified mobile
-iPhone decode to `036000291452`, offline shell and desktop button removal;
-`/api/expirations` still returns 3 entries with thrown_away 24/12/0 and
-remaining_quantity 0/0/12; desktop↔D1 CLI sync idempotent (0 changes, 3 cloud
-entries). `client_key` is actively set (desk-… on desktop, legacy adoption
-preserved ids 1/2; web row 3 still blank until its next sync).
+`python3 -m unittest test_spoilage` (32) and
+`python3 -m unittest test_inventory` (101). Production verification after
+deploy: static `/spoilage/`, `/inventory/`, `/spoilage/app.js`, `/sw.js`,
+`/camera-scan.js` and `/api/health` all carry HSTS/CSP/XCTO/XFO/Referrer/
+Permissions-Policy headers; `_headers` 404s; `/camera-scan.js` and `/sw.js`
+hashes match local; CSP-active mobile camera WASM decode + single 1760 Hz
+ding + delivery modal verified locally with zero CSP violations; unauth API
+still 401; `/api/expirations` returns 1 entry and `/api/meta` reports 6
+databases / 1,128 unique UPCs; D1 active products 1,130 match local
+databases exactly; desktop↔D1 CLI sync idempotent (last local sync 16:00 UTC,
+1 entry in parity). `client_key` is actively set (desk-… on desktop, legacy
+adoption preserved ids 1/2; row 3 uses cloud:3).
 
 ## Files that matter
 
@@ -597,7 +636,8 @@ preserved ids 1/2; web row 3 still blank until its next sync).
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v12`, network-first online + cached offline fallback; pre-caches camera + vendor decoder/WASM) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v12`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM) |
+| `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |

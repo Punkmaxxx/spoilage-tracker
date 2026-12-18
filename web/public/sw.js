@@ -38,6 +38,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
+  if (url.pathname.startsWith("/cdn-cgi/")) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
     try {

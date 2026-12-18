@@ -509,7 +509,8 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v12`, network-first + offline fallback; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v12`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
+| `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
@@ -544,8 +545,23 @@ npx wrangler deploy
 
 `seed.sql`, `.dev.vars`, `node_modules`, `.wrangler` are git-ignored. Production
 secrets live only in Cloudflare Worker secrets. D1 was seeded from local
-`barcode-inventory/databases`: 4 databases / 534 products (Cheese Kraut 110,
-Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
+`barcode-inventory/databases` and has since grown via the live apps: as of
+2026-12-18 16:00 UTC it holds 6 databases / 1,130 active products (Cheese
+Kraut 111, Chips 320, Crackers cookies 269, Dips dinners deserts 100, Dairy
+328, Default 2); the reference view exposes 1,128 unique UPCs (2 UPCs appear
+in more than one database) and 4 users.
+
+### Security headers
+
+Every Worker response — static assets and `/api/` alike — adds
+`Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`,
+`Referrer-Policy`, `Permissions-Policy` (`camera=(self)` so mobile camera
+scanning keeps working while microphone/geolocation are disabled), and a
+`Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'` for the
+vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
+`connect-src`, images `self`/`data:`/`https:`, media `self`/`blob:`/`data:`,
+`frame-ancestors 'none'`). The service worker bypasses `/api/` and
+`/cdn-cgi/` (Cloudflare challenge scripts) so they are never cached.
 
 ## Tests
 
