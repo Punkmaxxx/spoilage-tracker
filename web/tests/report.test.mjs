@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  FIELD_LABELS, normalizeFieldValue, valuesEqual,
+} from "../src/fields.js";
+import {
   DEFAULT_REPORT_DAYS, RED_FLAG_DAYS, normalizeLocation, redFlagItems, redFlagLines,
 } from "../src/spoilage.js";
 import {
@@ -81,6 +84,30 @@ test("report text and HTML cover 7 days, color-code today/tomorrow/+2, and show 
   assert.equal(rendered.red_flags.length, 1);
   assert.match(rendered.subject, /Spoilage report — 2026-12-16 \(6 items expiring\)/);
   assert.match(buildReportSubject("Spoilage report", TODAY, 0), /none expiring/);
+});
+
+test("thrown away units reduce report stock and red-flag quantities", () => {
+  assert.equal(FIELD_LABELS.thrown_away, "Thrown away");
+  assert.equal(normalizeFieldValue("thrown_away", "3"), 3);
+  assert.equal(valuesEqual("thrown_away", 3, "3"), true);
+  const entries = [
+    entry("036000291452", "Whole Milk", 3, 15, { thrown_away: 3 }),
+    entry("012000161155", "Chips", 4, 5, { thrown_away: 5 }),
+    entry("036000291452", "Whole Milk", 0, 10, { thrown_away: 4 }),
+  ];
+  const flags = redFlagItems(entries, TODAY, 12);
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].units, 12);
+  assert.deepEqual(flags[0].days, [3]);
+  const partial = entries.filter((e) => e.upc === "036000291452" && e.expiration_date === off(3)
+    || e.expiration_date === off(0));
+  const text = buildReportText(partial, TODAY, 6);
+  assert.match(text, /Whole Milk — 12 units .*\(3 thrown away\)/);
+  assert.match(text, /Whole Milk — 6 units .*\(4 thrown away\)/);
+  const html = buildReportHtml(partial, TODAY, 6, null, 12);
+  assert.match(html, /class='qty'[^>]*>12<\/td>/);
+  assert.match(html, /class='qty'[^>]*>6<\/td>/);
+  assert.match(html, /Whole Milk — <b>12 units<\/b>/);
 });
 
 test("recipient parsing, validation and report days", () => {

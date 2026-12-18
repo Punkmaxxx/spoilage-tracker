@@ -14,7 +14,8 @@
     { key: "logged", label: "Logged" },
   ];
   const EXPORT_FIELDS = ["upc", "title", "brand", "category", "size",
-    "location", "entry_mode", "expiration_date", "days_until", "status",
+    "location", "entry_mode", "thrown_away", "remaining_quantity",
+    "expiration_date", "days_until", "status",
     "quantity", "source_db", "recorded_at", "updated_at", "id"];
 
   const state = {
@@ -127,6 +128,7 @@
     if (el.scanBtn) el.scanBtn.disabled = !p.canWriteSpoilage;
     if (el.editBtn) el.editBtn.disabled = !p.canWriteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
     if (el.deleteBtn) el.deleteBtn.disabled = !p.canDeleteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
+    if (el.throwBtn) el.throwBtn.disabled = !p.canWriteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
     if (el.reportBtn) el.reportBtn.disabled = false;
     if (el.refreshBtn) el.refreshBtn.disabled = false;
     if (el.recipientsBtn) {
@@ -387,7 +389,8 @@
     const min = Number(threshold) > 0 ? Number(threshold) : redFlagThreshold();
     const grouped = new Map();
     for (const e of entries || []) {
-      const qty = Number(e.quantity || 0);
+      const thrown = Number(e.thrown_away || 0);
+      const qty = Math.max(0, Number(e.quantity || 0) - thrown);
       if (qty <= 0) continue;
       const offset = daysUntil(e.expiration_date, today);
       if (offset !== 3 && offset !== 4) continue;
@@ -437,7 +440,10 @@
   function computeEntry(e) {
     const days = daysUntil(e.expiration_date, state.today);
     const info = statusInfo(days, state.meta.report_days);
-    return { ...e, _days: days, _status: info.label, _level: info.level };
+    const thrown = Math.max(0, Number(e.thrown_away || 0));
+    const remaining = Math.max(0, Number(e.quantity || 0) - thrown);
+    return { ...e, _days: days, _status: info.label, _level: info.level,
+      _thrown: thrown, _remaining: remaining };
   }
 
   function matchesQuery(e, q) {
@@ -454,7 +460,7 @@
     title: (e) => (e.title || "").toLowerCase(),
     brand: (e) => (e.brand || "").toLowerCase(),
     category: (e) => (e.category || "").toLowerCase(),
-    stock: (e) => Number(e.quantity || 0),
+    stock: (e) => e._remaining != null ? e._remaining : Number(e.quantity || 0),
     location: (e) => (e.location || "backstock").toLowerCase(),
     source: (e) => (e.source_db || "").toLowerCase(),
     logged: (e) => e.recorded_at || "",
@@ -556,7 +562,14 @@
     for (const e of rows) {
       const tr = document.createElement("tr");
       tr.dataset.id = String(e.id);
-      tr.className = `level-${e._level}` + (e.id === state.selectedId ? " selected" : "");
+      const thrown = Number(e._thrown || 0);
+      tr.className = `level-${e._level}`
+        + (e.id === state.selectedId ? " selected" : "")
+        + (thrown > 0 ? " thrown" : "");
+      const remaining = Number(e._remaining != null
+        ? e._remaining : Math.max(0, Number(e.quantity || 0) - thrown));
+      const stockText = thrown > 0
+        ? `${remaining} (${thrown} thrown)` : String(e.quantity ?? 0);
       const cells = [
         { text: e._status, className: "status-cell" },
         { text: e.expiration_date },
@@ -564,7 +577,7 @@
         { text: e.title || "(unknown product)", className: e.title ? "" : "empty-title" },
         { text: e.brand || "" },
         { text: e.category || "" },
-        { text: String(e.quantity ?? 0), className: "stock" },
+        { text: stockText, className: "stock" },
         { text: e.location || "backstock" },
         { text: e.source_db || "" },
         { text: formatLogged(e.recorded_at) },
@@ -587,8 +600,10 @@
     const p = state.permissions || defaultPermissions(state.role);
     el.editBtn.disabled = !exists || !p.canWriteSpoilage;
     el.deleteBtn.disabled = !exists || !p.canDeleteSpoilage;
+    if (el.throwBtn) el.throwBtn.disabled = !exists || !p.canWriteSpoilage;
     el.editBtn.title = p.canWriteSpoilage ? "" : "Your permission level cannot edit entries";
     el.deleteBtn.title = p.canDeleteSpoilage ? "" : "Admin permission required to delete";
+    if (el.throwBtn) el.throwBtn.title = p.canWriteSpoilage ? "Mark selected entry thrown away (asks how many units)" : "Your permission level cannot mark entries thrown away";
   }
 
   function render() {
@@ -754,7 +769,8 @@
   }
 
   function closeModal() {
-    [el.entryModal, el.reportModal, el.passwordModal, el.checkModal, el.recipientsModal].forEach((modal) => {
+    [el.entryModal, el.reportModal, el.passwordModal, el.checkModal,
+      el.recipientsModal, el.throwModal].forEach((modal) => {
       if (modal) modal.classList.add("hidden");
     });
     state.modal = null;
@@ -768,7 +784,7 @@
     const out = { total: 0, shelf: 0, backstock: 0 };
     for (const e of state.entries) {
       if (e.upc !== upc) continue;
-      const qty = Number(e.quantity || 0);
+      const qty = Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0));
       const loc = (e.location || "backstock") === "shelf" ? "shelf" : "backstock";
       out[loc] += qty;
       out.total += qty;
@@ -994,6 +1010,147 @@
     state.check.assigned = Math.max(0, state.check.assigned - Number(popped.quantity || 0));
     el.checkError.textContent = "";
     checkUpdateLots();
+  }
+
+  function openThrowModal() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot mark entries thrown away.", true);
+      return;
+    }
+    if (state.selectedId == null) {
+      notice("Select an expiration entry first, then mark it thrown away.", true);
+      return;
+    }
+    const e = state.entries.find((x) => x.id === state.selectedId);
+    if (!e) { render(); return; }
+    const qty = Number(e.quantity || 0);
+    const thrown = Math.max(0, Number(e.thrown_away || 0));
+    const remaining = Math.max(0, qty - thrown);
+    state.modal = "throw";
+    el.throwEntryInfo.textContent =
+      `${e.title || "(unknown product)"} · UPC ${e.upc} · Expires ${e.expiration_date} · ` +
+      `${qty} unit(s) total · ${remaining} remaining · ${thrown} thrown away`;
+    el.throwInput.value = String(thrown > 0 ? thrown : qty);
+    el.throwHint.textContent =
+      `Enter 0–${qty}. Confirming marks this row with strikethrough; enter 0 to clear the mark.`;
+    el.throwError.textContent = "";
+    el.throwSaveBtn.disabled = false;
+    showModal(el.throwModal);
+    setTimeout(() => { el.throwInput.focus(); el.throwInput.select(); }, 30);
+  }
+
+  function offlineThrowSave(entry, units) {
+    const qty = Number(entry.quantity || 0);
+    if (entry.id < 0) {
+      const q = outbox();
+      const pending = q.find((op) => op.method === "POST" &&
+        op.path === "/api/expirations" && op.body && op.body.temp_id === entry.id);
+      if (pending) {
+        pending.body.thrown_away = units;
+        saveOutbox(q);
+      }
+    } else {
+      queueOp("PATCH", `/api/expirations/${entry.id}`, { thrown_away: units });
+    }
+    entry.thrown_away = units;
+    entry.remaining_quantity = Math.max(0, qty - units);
+    entry.updated_at = new Date().toISOString();
+    state.selectedId = entry.id;
+    closeModal();
+    cacheState();
+    render();
+    notice(units > 0
+      ? `Marked thrown away offline — ${entry.title || entry.upc}: ${units} of ${qty} unit(s) thrown away (${Math.max(0, qty - units)} remaining).`
+      : `Cleared thrown-away mark offline — ${entry.title || entry.upc}.`);
+  }
+
+  async function submitThrowaway() {
+    if (state.modal !== "throw") return;
+    const entry = state.entries.find((x) => x.id === state.selectedId);
+    if (!entry) { closeModal(); return; }
+    const qty = Number(entry.quantity || 0);
+    const currentThrown = Math.max(0, Number(entry.thrown_away || 0));
+    const raw = String(el.throwInput.value || "").trim();
+    if (!/^\d+$/.test(raw)) {
+      el.throwError.textContent = "Units thrown away must be a whole number (0 or more).";
+      return;
+    }
+    const units = Number(raw);
+    if (!Number.isSafeInteger(units)) {
+      el.throwError.textContent = "Units thrown away is too large.";
+      return;
+    }
+    if (units > qty) {
+      el.throwError.textContent = `Thrown away units cannot exceed the entry's units (${qty}).`;
+      return;
+    }
+    if (units === currentThrown) {
+      closeModal();
+      notice("No changes to thrown away.");
+      return;
+    }
+    el.throwError.textContent = "";
+    el.throwSaveBtn.disabled = true;
+    const body = {
+      thrown_away: units,
+      op_id: opId(),
+      base_rev: Number(entry.rev || 0),
+      base_fields: { thrown_away: currentThrown },
+    };
+    const applySaved = async (savedEntry, message) => {
+      state.selectedId = savedEntry ? savedEntry.id : entry.id;
+      closeModal();
+      await loadData();
+      notice(message);
+      scheduleActivityRefresh();
+    };
+    const noticesSuffix = (data) => {
+      const ns = Array.isArray(data && data.notices) ? data.notices : [];
+      if (!ns.length) return "";
+      return " Also changed elsewhere: " +
+        ns.map((n) => `${n.label || n.field}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ") + ".";
+    };
+    try {
+      const res = await api(`/api/expirations/${entry.id}`, { method: "PATCH", body });
+      const title = entry.title || entry.upc;
+      const message = units > 0
+        ? `Marked thrown away: ${title} — ${units} of ${qty} unit(s) thrown away (${Math.max(0, qty - units)} remaining).`
+        : `Cleared thrown-away mark: ${title} — ${qty} unit(s) remaining.`;
+      await applySaved(res.entry, message + noticesSuffix(res));
+    } catch (err) {
+      if (err && err.offline) { offlineThrowSave(entry, units); return; }
+      if (err && err.status === 409 && err.conflict) {
+        resolveConflict(err.conflict, {
+          onForce: async (cd) => {
+            const retry = await api(`/api/expirations/${entry.id}`, {
+              method: "PATCH",
+              body: {
+                ...body,
+                op_id: opId(),
+                base_rev: Number((cd.entry && cd.entry.rev) || cd.conflict.current_rev || 0),
+                force: true,
+              },
+            });
+            const title = entry.title || entry.upc;
+            const msg = units > 0
+              ? `Marked thrown away (forced): ${title} — ${units} of ${qty} unit(s) thrown away.`
+              : `Cleared thrown-away mark (forced): ${title}.`;
+            await applySaved(retry.entry, msg + noticesSuffix(retry));
+          },
+          onKeep: async (cd) => {
+            const kept = (cd.entry && Number(cd.entry.thrown_away || 0)) || "existing";
+            closeModal();
+            await loadData();
+            notice(`Kept existing thrown-away amount (${kept}) for ${entry.title || entry.upc} — changed by ${cd.conflict.updated_by || "another device"}.`, true);
+          },
+        });
+        return;
+      }
+      el.throwError.textContent = (err && err.message) || "Could not save thrown away.";
+    } finally {
+      el.throwSaveBtn.disabled = false;
+    }
   }
 
   function editEntry(id) {
@@ -1353,7 +1510,10 @@
       lines.push(`${heading}  (${items.length} ${items.length === 1 ? "item" : "items"})`);
       if (!items.length) lines.push("  (none)");
       for (const e of items) {
-        let line = `  • ${e.title || "(unknown product)"} — ${e.quantity} units — UPC ${e.upc}`;
+        const thrown = Number(e.thrown_away || 0);
+        const qty = Math.max(0, Number(e.quantity || 0) - thrown);
+        let line = `  • ${e.title || "(unknown product)"} — ${qty} units — UPC ${e.upc}`;
+        if (thrown > 0) line += ` (${thrown} thrown away)`;
         const extra = [e.brand, e.source_db].filter(Boolean);
         if (extra.length) line += " · " + extra.join(" · ");
         lines.push(line);
@@ -1405,7 +1565,8 @@
         const days = state.meta.report_days ?? 6;
         const entries = state.entries.filter((e) => {
           const d = daysUntil(e.expiration_date, state.today);
-          return d >= 0 && d <= days;
+          const remaining = Number(e.quantity || 0) - Number(e.thrown_away || 0);
+          return d >= 0 && d <= days && remaining > 0;
         });
         const flags = redFlagItems(entries, state.today, redFlagThreshold());
         state.reportText = buildReportText(entries, state.today, days, flags);
@@ -1547,6 +1708,8 @@
       size: e.size || "",
       location: e.location || "backstock",
       entry_mode: e.entry_mode || "delivery",
+      thrown_away: Number(e.thrown_away || 0),
+      remaining_quantity: Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0)),
       expiration_date: e.expiration_date,
       days_until: e._days,
       status: e._status,
@@ -1660,6 +1823,12 @@
 
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
+    el.throwBtn.addEventListener("click", openThrowModal);
+    el.throwCancelBtn.addEventListener("click", closeModal);
+    el.throwSaveBtn.addEventListener("click", submitThrowaway);
+    el.throwInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); submitThrowaway(); }
+    });
     el.reportBtn.addEventListener("click", openReport);
     el.sendEmailBtn.addEventListener("click", sendReportEmail);
     el.recipientsBtn.addEventListener("click", openRecipientsModal);
@@ -1698,7 +1867,7 @@
     el.reportCopyBtn.addEventListener("click", copyReport);
 
     for (const m of [el.entryModal, el.reportModal, el.passwordModal,
-      el.checkModal, el.recipientsModal]) {
+      el.checkModal, el.recipientsModal, el.throwModal]) {
       m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -1758,14 +1927,16 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "editBtn", "deleteBtn", "reportBtn", "refreshBtn",
+      "editBtn", "deleteBtn", "throwBtn", "reportBtn", "refreshBtn",
       "sendEmailBtn", "recipientsBtn", "modeDeliveryBtn", "modeInventoryBtn", "scanModeHint",
       "redFlagBanner", "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
       "searchInput", "notice", "entriesTable", "headRow",
       "entriesBody", "emptyState", "entryModal", "entryModalTitle",
       "entryProduct", "entryUpc", "entryForm", "entryDate", "entryQty",
       "entryLocation", "entryStockInfo",
-      "entryError", "entryCancelBtn", "entrySaveBtn", "reportModal",
+      "entryError", "entryCancelBtn", "entrySaveBtn",
+      "throwModal", "throwTitle", "throwEntryInfo", "throwInput", "throwHint",
+      "throwError", "throwCancelBtn", "throwSaveBtn", "reportModal",
       "reportTitle", "reportSubtitle", "reportFlags", "reportText", "reportCopyBtn",
       "reportCloseBtn", "offlineBanner",
       "checkModal", "checkProduct", "checkUpc", "checkStockInfo",

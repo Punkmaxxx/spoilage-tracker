@@ -42,8 +42,11 @@ from spoilage_sync import SyncError, load_sync_config, sync_now
 
 
 def _fmt_table_row(entry: dict) -> str:
+    stock = int(entry.get("remaining_quantity", entry.get("quantity", 0)))
+    thrown = int(entry.get("thrown_away") or 0)
+    stock_text = f"{stock}" + (f"(-{thrown})" if thrown else "")
     return (f"#{entry['id']:<4} {entry['expiration_date']}  "
-            f"{entry['status']:<15} {entry['quantity']:>4} units  "
+            f"{entry['status']:<15} {stock_text:>8} "
             f"{entry.get('location', 'backstock'):<9} "
             f"{entry['upc']:<14} {entry['title'] or '(unknown product)'}"
             + (f" [{entry['source_db']}]" if entry["source_db"] else ""))
@@ -59,8 +62,11 @@ def _print_list(store, catalog, search="", source_db=None):
     print(f"{'id':<5} {'expires':<10} {'status':<15} {'stock':>5}  "
           f"{'location':<9} {'upc':<14} product")
     for e in rows:
+        stock = int(e.get("remaining_quantity", e.get("quantity", 0)))
+        thrown = int(e.get("thrown_away") or 0)
+        stock_text = str(stock) + (f"(-{thrown})" if thrown else "")
         print(f"{e['id']:<5} {e['expiration_date']:<10} {e['status']:<15} "
-              f"{e['quantity']:>5}  {e.get('location', 'backstock'):<9} "
+              f"{stock_text:>8}  {e.get('location', 'backstock'):<9} "
               f"{e['upc']:<14} "
               f"{e['title'] or '(unknown product)'}"
               + (f" [{e['source_db']}]" if e["source_db"] else ""))
@@ -178,6 +184,7 @@ HELP = """Commands while at the UPC> prompt:
   stats                         totals
   search <text>                 search entries
   delete <id>                   delete an entry
+  throw <id> <units>            mark units thrown away (0 clears; row struck through)
   export <file.csv|.json>       export all entries
   email                         send the expiring report email now
   sync                          upload the database to the cloud repo
@@ -243,6 +250,27 @@ def interactive(store, catalog) -> int:
                 print(f"Deleted entry #{parts[1]}.")
             else:
                 print(f"No entry #{parts[1]}.")
+            continue
+        if low.startswith("throw"):
+            parts = raw.split()
+            if (len(parts) != 3 or not parts[1].isdigit()
+                    or not parts[2].isdigit()):
+                print("Usage: throw <id> <units>")
+                continue
+            try:
+                rec = store.update_entry(int(parts[1]),
+                                         thrown_away=int(parts[2]))
+            except ValueError as exc:
+                print(f"Not updated: {exc}")
+                continue
+            if not rec:
+                print(f"No entry #{parts[1]}.")
+                continue
+            if int(rec.get("thrown_away") or 0):
+                print(f"Entry #{rec['id']}: {rec['thrown_away']} of "
+                      f"{rec['quantity']} unit(s) marked thrown away.")
+            else:
+                print(f"Entry #{rec['id']}: thrown-away mark cleared.")
             continue
         if low.startswith("export"):
             parts = raw.split(maxsplit=1)

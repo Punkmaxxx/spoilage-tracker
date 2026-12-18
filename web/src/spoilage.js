@@ -39,7 +39,9 @@ export function redFlagItems(entries, today, threshold = DEFAULT_RED_FLAG_UNITS)
   const min = Number(threshold) > 0 ? Number(threshold) : DEFAULT_RED_FLAG_UNITS;
   const grouped = new Map();
   for (const e of entries || []) {
-    const qty = Number(e.quantity || 0);
+    const qty = e.remaining_quantity != null
+      ? Math.max(0, Number(e.remaining_quantity) || 0)
+      : Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0));
     if (qty <= 0) continue;
     const offset = e.days_until != null && Number.isFinite(Number(e.days_until))
       ? Number(e.days_until) : daysFromToday(today, e.expiration_date);
@@ -94,6 +96,8 @@ const ENTRY_SELECT = `
   LEFT JOIN reference_products p ON p.upc = e.upc`;
 
 export function mapEntry(row) {
+  const quantity = Number(row.quantity || 0);
+  const thrownAway = Number(row.thrown_away || 0);
   return {
     id: Number(row.id),
     upc: row.upc,
@@ -104,8 +108,10 @@ export function mapEntry(row) {
     source_db: row.source_db || row.product_source || "",
     location: normalizeLocation(row.location || "backstock"),
     entry_mode: row.entry_mode || "delivery",
+    thrown_away: thrownAway,
+    remaining_quantity: Math.max(0, quantity - thrownAway),
     expiration_date: row.expiration_date,
-    quantity: Number(row.quantity || 0),
+    quantity,
     recorded_at: row.recorded_at || "",
     updated_at: row.updated_at || "",
     rev: Number(row.rev || 0),
@@ -194,11 +200,14 @@ export async function handleCreateEntry(request, env, auth = null) {
     return apiError("not_in_reference", "UPC/EAN is not in the reference database.", 404);
   }
   const today = todayInTZ(env.STORE_TZ);
-  let expDate, qty, location;
+  let expDate, qty, location, thrownAway;
   try {
     expDate = normalizeDateInput(body.expiration_date, today);
     qty = parseQuantity(body.quantity);
     location = normalizeLocation(body.location);
+    thrownAway = body.thrown_away !== undefined && body.thrown_away !== null
+      ? parseQuantity(body.thrown_away) : 0;
+    if (thrownAway > qty) throw new Error(`Thrown away units cannot exceed the entry's units (${qty}).`);
   } catch (err) {
     return apiError("bad_input", err.message, 400);
   }
@@ -207,14 +216,16 @@ export async function handleCreateEntry(request, env, auth = null) {
   const actor = actorLabel(auth);
   const result = await env.DB.prepare(
     `INSERT INTO expirations (upc, expiration_date, quantity, source_db, location,
-                              entry_mode, recorded_at, updated_at, client_key, rev,
-                              deleted, created_by, updated_by)
-     VALUES (?, ?, ?, ?, ?, 'delivery', ?, ?, NULL, ?, 0, ?, ?)`)
-    .bind(upc, expDate, qty, product.source || "", location, now, now, rev, actor, actor).run();
+                              entry_mode, thrown_away, recorded_at, updated_at, client_key,
+                              rev, deleted, created_by, updated_by)
+     VALUES (?, ?, ?, ?, ?, 'delivery', ?, ?, ?, NULL, ?, 0, ?, ?)`)
+    .bind(upc, expDate, qty, product.source || "", location, thrownAway,
+      now, now, rev, actor, actor).run();
   const id = result.meta?.last_row_id;
   const entry = await getEntry(env, id);
   await logActivity(env, auth, "add-checkin", {
-    target: upc, detail: `checked in ${product.title || upc} · qty ${qty} · expires ${expDate} · ${location}`,
+    target: upc, detail: `checked in ${product.title || upc} · qty ${qty} · expires ${expDate} · ${location}`
+      + (thrownAway > 0 ? ` · ${thrownAway} thrown away` : ""),
   });
   const resp = { entry };
   await rememberOp(env, opId, resp);
@@ -278,10 +289,10 @@ export async function handleInventoryCheck(request, env, auth = null) {
     stmts.push(
       env.DB.prepare(
         `INSERT INTO expirations (upc, expiration_date, quantity, source_db, location,
-                                  entry_mode, recorded_at, updated_at, client_key, rev,
-                                  deleted, created_by, updated_by, field_updates)
-         VALUES (?, ?, ?, ?, ?, 'inventory', ?, ?, NULL, ?, 0, ?, ?, '{}')`
-      ).bind(upc, lot.expiration_date, lot.quantity, product.source || "", location,
+                                entry_mode, thrown_away, recorded_at, updated_at, client_key, rev,
+                                deleted, created_by, updated_by, field_updates)
+        VALUES (?, ?, ?, ?, ?, 'inventory', 0, ?, ?, NULL, ?, 0, ?, ?, '{}')`
+        ).bind(upc, lot.expiration_date, lot.quantity, product.source || "", location,
         now, now, rev, actor, actor),
     );
   }
@@ -331,8 +342,16 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
     }
     if (body.quantity !== undefined) updates.quantity = parseQuantity(body.quantity);
     if (body.location !== undefined) updates.location = normalizeLocation(body.location);
+    if (body.thrown_away !== undefined) updates.thrown_away = parseQuantity(body.thrown_away);
   } catch (err) {
     return apiError("bad_input", err.message, 400);
+  }
+  const nextQty = updates.quantity !== undefined ? updates.quantity : Number(existing.quantity || 0);
+  const nextThrown = updates.thrown_away !== undefined
+    ? updates.thrown_away : Number(existing.thrown_away || 0);
+  if (nextThrown > nextQty) {
+    return apiError("bad_input",
+      `Thrown away units cannot exceed the entry's units (${nextQty}).`, 400);
   }
   const keys = Object.keys(updates);
   if (!keys.length) return apiError("bad_input", "Nothing to update.", 400);
@@ -387,8 +406,15 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
   const entry = await getEntry(env, id);
   const notices = (!force && hasBaseRev)
     ? otherFieldNotices(existing.field_updates, baseRev, keys) : [];
-  await logActivity(env, auth, "edit-checkin", {
-    target: entry.upc, detail: `edited entry #${id}${force ? " (forced)" : ""}: ${keys.join(", ")}` +
+  const onlyThrown = keys.length === 1 && keys[0] === "thrown_away";
+  const action = onlyThrown ? "throw-away" : "edit-checkin";
+  const editDetail = onlyThrown
+    ? (updates.thrown_away > 0
+      ? `marked entry #${id} thrown away: ${updates.thrown_away} unit(s)`
+      : `cleared thrown-away mark for entry #${id}`)
+    : `edited entry #${id}${force ? " (forced)" : ""}: ${keys.join(", ")}`;
+  await logActivity(env, auth, action, {
+    target: entry.upc, detail: editDetail +
       (notices.length ? ` · also changed elsewhere: ${notices.map((n) => `${n.label}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ")}` : ""),
   });
   const resp = { entry };
@@ -438,7 +464,9 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
 export async function queryReport(env, today, days) {
   const end = addDaysIso(today, days);
   const res = await env.DB.prepare(
-    `${ENTRY_SELECT} WHERE e.deleted = 0 AND e.expiration_date >= ? AND e.expiration_date <= ?
+    `${ENTRY_SELECT}
+     WHERE e.deleted = 0 AND e.expiration_date >= ? AND e.expiration_date <= ?
+       AND (e.quantity - COALESCE(e.thrown_away, 0)) > 0
      ORDER BY e.expiration_date ASC, e.upc ASC, e.id ASC`)
     .bind(today, end).all();
   return (res.results || []).map(mapEntry);

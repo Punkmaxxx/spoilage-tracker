@@ -21,9 +21,9 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_spoilage`: **29 offline tests**; desktop GUI
-  verified under Xvfb (delivery dialog, inventory-check lot loop, report,
-  recipients).
+- `python3 -m unittest test_spoilage`: **30 offline tests**; desktop GUI
+  verified under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
+  dialog/strikethrough, report, recipients), plus browser flow checks.
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
@@ -32,7 +32,9 @@
   - D1 tables: `inventory_databases`, `inventory_products` (incl.
     `field_updates` per-field editor metadata), `inventory_categories`
     (60 presets + custom), `expirations` (incl. `field_updates`, `location`,
-    `entry_mode`), `report_recipients` (admin email running list), `users`,
+    `entry_mode`), `thrown_away` (units thrown away; >0 shown struck through,
+    remaining stock used in reports), `report_recipients` (admin email
+    running list), `users`,
     `activity_log` (incl. `device` label), `sync_ops`, `meta`, and the
     `reference_products` view (unique UPC, first-wins by database sort order)
     used by Spoilage Tracker.
@@ -264,6 +266,47 @@
   recipient save, Send email → mock Brevo) and desktop Xvfb GUI smoke
   (`STAGE1_GUI_OK`: dialogs/loop/report/recipients). See production deploy
   line below for migration 0006 + Worker version.
+- **Thrown-away tracking** (2026-12-18) — migration
+  `0007_thrown_away.sql` adds `expirations.thrown_away INTEGER NOT NULL
+  DEFAULT 0`; local `spoilage.db` auto-migrates it. Desktop toolbar2
+  **Thrown away…** (`ThrowawayDialog`, popup asks "How many units were thrown
+  away?", prefilled with full `quantity` when unmarked or current
+  `thrown_away` when marked; 0 clears) and web toolbar **Thrown away…**
+  (`#throwModal`/`#throwInput`; validation error above units). Saves are
+  absolute totals via existing per-field PATCH `{thrown_away, base_fields:
+  {thrown_away}, base_rev}` (conflicts show Keep/Force; offline delivery
+  entries store thrown_away in pending POST body and replay via
+  `handleCreateEntry`, which accepts optional `thrown_away`; offline PATCH
+  queues in outbox). Rows with `thrown_away > 0` stay listed with
+  **strikethrough** (desktop Treeview tag `thrown` using overstrike font;
+  web `tr.thrown td { text-decoration: line-through }`) and show remaining
+  stock (`remaining_quantity = quantity - thrown_away`): desktop Stock
+  `N (-thrown)`, CLI `N(-thrown)`, web `N (X thrown)`. Thrown units are
+  subtracted from current-stock summaries, location stock, delivery popup
+  totals, inventory check counts, report/red-flag quantities, and export
+  fields `thrown_away`/`remaining_quantity`; fully thrown entries
+  (`remaining_quantity <= 0`) stay in the active table struck through but are
+  excluded from `/api/report`, `queryReport`, desktop expiring entries and
+  email/daily reports. Validation rejects `thrown_away > quantity`, negative/
+  non-integer values, or lowering `quantity` below an existing `thrown_away`
+  (400 `bad_input` desktop ValueError). Server activity uses action
+  `throw-away` (`marked entry #id thrown away: N unit(s)` / `cleared
+  thrown-away mark for entry #id`; device label preserved). Report text/HTML
+  lines for partial throws show remaining units + `(N thrown away)`. CLI
+  interactive adds `throw <id> <units>`. Tests: Python `test_spoilage`
+  30/30 (fill/partial/full/clear, stock/report/red-flag remaining, validation,
+  old-schema migration); Node `npm test` 27/27 incl. thrown-away report
+  remaining/red flag/HTML stock. Verified local wrangler-dev integration
+  (`THROW_AWAY_INTEGRATION_OK`: partial list/report/email dry remaining,
+  full excluded from report but kept in list, validation 400s, clear,
+  create-with-thrown_away, conflict/force field label "Thrown away", activity
+  `throw-away` + device), browser flow on `/spoilage/` (popup prefill, >qty
+  error, partial row class `thrown` + computed `line-through`, stock
+  `6 (4 thrown)`, report remaining/notes, full thrown absent from report,
+  clear 0 restores row), desktop Xvfb GUI (`THROW_AWAY_GUI_OK`: dialog
+  prefill/validation, Treeview thrown tag + overstrike font, stock
+  `6 (-4)` / `0 (-10)` / `10`, report notes, clear). Production deploy line
+  below records migration 0007 + Worker version.
 - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -291,7 +334,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v9`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v10`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) via shared `/outbox.js`
@@ -325,6 +368,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inve
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_users_attribution_conflict.sql # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thrown_away.sql # once
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler deploy
 ```
@@ -339,16 +383,16 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (stage one: modes, 7-day report/red flags,
-admin recipients/send email, color tables): `e6894833-00c4-4f78-9996-bcc67b4ac2bb`
-(supersedes per-field conflicts version
-`1de27f80-f80f-4aec-b0e8-bd50d4271b31`; D1 migrations 0005 and 0006 applied
-remote). Tests: `cd web && npm test` (Node built-in test runner, 26 tests)
-plus `python3 -m unittest test_spoilage` (29). Production verified after
-deploy: `/spoilage/` serves new UI, shell v9, `/api/meta` reports
-`report_days: 6`, `red_flag_units: 12`, `red_flag_days: [3,4]`;
-`/api/report` returns `days: 6` + `red_flags`; `/api/report/recipients`
-returns empty stored list + env fallback (source `env`).
+Current deployed Worker version (thrown-away tracking: strikethrough rows,
+remaining stock/report math, popup + conflict validation):
+`c8c9da6d-ed12-4cd7-b6e8-88c0760fcf62` (supersedes stage-one version
+`e6894833-00c4-4f78-9996-bcc67b4ac2bb`; D1 migrations 0005, 0006, and 0007
+applied remote). Tests: `cd web && npm test` (Node built-in test runner, 27
+tests) plus `python3 -m unittest test_spoilage` (30). Production verification
+after deploy: `/spoilage/` serves thrown-away button/modal + shell v10;
+`/api/expirations` mapped rows include `thrown_away` and
+`remaining_quantity`; GET `/api/meta` and `/api/report` still return
+`report_days: 6`, `red_flag_units: 12`, `red_flags`.
 
 ## Files that matter
 
@@ -369,10 +413,10 @@ returns empty stored list + env fallback (source `env`).
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v9`) |
-| `web/migrations/0001_init.sql` ... `0006_stage_one_improvements.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v10`) |
+| `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `web/public/outbox.js` | shared offline outbox + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 26 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients |
+| `web/tests/` | Node tests (`npm test`, 27 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients + thrown-away remaining |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls

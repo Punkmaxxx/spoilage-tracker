@@ -307,13 +307,14 @@ def daily_report_html(entries: list[dict], today: date | None = None,
             extra = " · ".join(html.escape(str(x)) for x in
                                (e.get("brand"), e.get("source_db")) if x)
             location = html.escape(str(e.get("location") or "backstock"))
+            stock = int(e.get("remaining_quantity", e.get("quantity", 0)))
             parts.append(
                 f"<tr{row_style}><td{cell_style}>{status_label}</td>"
                 f"<td{cell_style}>{title}</td>"
                 f"<td{cell_style}>{upc}</td>"
                 f"<td{cell_style}>{extra}</td>"
                 f"<td{cell_style}>{location}</td>"
-                f"<td class='qty'{cell_style}>{int(e.get('quantity') or 0)}</td></tr>")
+                f"<td class='qty'{cell_style}>{stock}</td></tr>")
         parts.append("</table>")
     parts.append("</div></body></html>")
     return "".join(parts)

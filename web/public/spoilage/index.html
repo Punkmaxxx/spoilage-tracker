@@ -63,6 +63,7 @@
       <div class="toolbar-actions">
         <button id="editBtn" class="btn" type="button" disabled>Edit entry…</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
+        <button id="throwBtn" class="btn" type="button" disabled>Thrown away…</button>
         <button id="reportBtn" class="btn" type="button">Expiring report…</button>
         <button id="sendEmailBtn" class="btn" type="button">Send email</button>
         <button id="recipientsBtn" class="btn" type="button">Report recipients…</button>
@@ -145,6 +146,23 @@
           <button type="submit" id="entrySaveBtn" class="btn primary">Save entry</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Mark thrown away modal -->
+  <div id="throwModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="throwTitle">
+    <div class="modal-card card throw-card">
+      <h2 id="throwTitle">Mark thrown away</h2>
+      <div id="throwEntryInfo" class="product-line"></div>
+      <div class="rule"></div>
+      <label for="throwInput">How many units were thrown away?</label>
+      <input id="throwInput" type="number" min="0" step="1" inputmode="numeric">
+      <p id="throwHint" class="hint"></p>
+      <div id="throwError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="throwCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="throwSaveBtn" class="btn primary" type="button">Confirm thrown away</button>
+      </div>
     </div>
   </div>
 

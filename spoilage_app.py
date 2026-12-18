@@ -165,7 +165,7 @@ SORT_KEYS = {
     "title": lambda r: (r.get("title") or "").lower(),
     "brand": lambda r: (r.get("brand") or "").lower(),
     "category": lambda r: (r.get("category") or "").lower(),
-    "stock": lambda r: int(r.get("quantity") or 0),
+    "stock": lambda r: int(r.get("remaining_quantity", r.get("quantity") or 0)),
     "source": lambda r: (r.get("source_db") or "").lower(),
     "logged": lambda r: r.get("recorded_at") or "",
 }
@@ -362,6 +362,107 @@ class ExpiryDialog(tk.Toplevel):
         btn.bind("<Enter>", lambda e: btn.configure(bg=MAC["separator"]))
         btn.bind("<Leave>", lambda e: btn.configure(bg=MAC["card"]))
         return btn
+
+
+# ── Thrown away dialog ───────────────────────────────────────────────
+
+class ThrowawayDialog(tk.Toplevel):
+    """Modal popup asking how many units were thrown away for an entry.
+
+    ``on_save(units) -> (ok, payload)``; units is the absolute number
+    thrown away for this entry (0 clears the mark). Confirming marks the
+    row as thrown/struck-through in the table.
+    """
+
+    def __init__(self, parent, product: dict, entry: dict, on_save):
+        super().__init__(parent)
+        self.product = product
+        self.entry = entry
+        self.on_save = on_save
+        self.result = None
+        title = product.get("title") or "(no title)"
+        self.title(f"Thrown away — {title[:55]}")
+        self.configure(bg=MAC["card"])
+        self.geometry("540x340")
+        self.resizable(False, False)
+        self.transient(parent)
+        fam = font_family("font")
+        mono = font_family("mono")
+
+        outer = tk.Frame(self, bg=MAC["card"], padx=22, pady=18)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Mark thrown away", font=(fam, 17, "bold"),
+                 fg=MAC["text"], bg=MAC["card"]).pack(anchor="w")
+        bits = [title]
+        for key in ("brand", "category", "size"):
+            if product.get(key):
+                bits.append(str(product[key]))
+        tk.Label(outer, text=" · ".join(bits), font=(fam, 11),
+                 fg=MAC["secondary"], bg=MAC["card"], justify="left",
+                 wraplength=490, anchor="w").pack(anchor="w", pady=(4, 0))
+        tk.Label(outer, text=f"UPC/EAN  {product.get('upc', '')}",
+                 font=(mono, 11), fg=MAC["text"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(3, 0))
+        qty = int(entry.get("quantity") or 0)
+        thrown = int(entry.get("thrown_away") or 0)
+        remaining = max(0, qty - thrown)
+        tk.Label(outer,
+                 text=(f"Expires {entry.get('expiration_date', '')} · "
+                       f"{qty} unit(s) total · {remaining} remaining · "
+                       f"{thrown} thrown away"),
+                 font=(fam, 10), fg=MAC["secondary"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(4, 0))
+        tk.Frame(outer, bg=MAC["separator"], height=1).pack(
+            fill="x", pady=(10, 10))
+
+        tk.Label(outer, text="How many units were thrown away?",
+                 font=(fam, 13, "bold"), fg=MAC["text"],
+                 bg=MAC["card"]).pack(anchor="w")
+        self.qty_var = tk.StringVar(
+            value=str(thrown if thrown > 0 else qty))
+        self.qty_entry = ttk.Entry(outer, textvariable=self.qty_var, width=12)
+        self.qty_entry.pack(anchor="w", pady=(6, 0))
+        tk.Label(outer,
+                 text=(f"Enter 0–{qty}. Confirm marks this row with "
+                       "strikethrough; enter 0 to clear the mark."),
+                 font=(fam, 10), fg=MAC["secondary"], bg=MAC["card"],
+                 justify="left", wraplength=490, anchor="w").pack(
+            anchor="w", pady=(6, 0))
+        self.err_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.err_var, font=(fam, 11),
+                 fg=MAC["red"], bg=MAC["card"], justify="left",
+                 wraplength=490, anchor="w").pack(anchor="w", pady=(10, 0))
+
+        btns = tk.Frame(outer, bg=MAC["card"])
+        btns.pack(fill="x", side="bottom", pady=(10, 0))
+        ExpiryDialog._mac_button(btns, "Confirm thrown away",
+                                 self._submit, primary=True).pack(side="right")
+        ExpiryDialog._mac_button(btns, "Cancel", self.destroy).pack(
+            side="right", padx=(0, 8))
+        self.bind("<Return>", self._submit)
+        self.bind("<KP_Enter>", self._submit)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.after(20, self.qty_entry.focus_set)
+
+    def _submit(self, event=None):
+        try:
+            units = parse_quantity(self.qty_var.get())
+        except ValueError as exc:
+            self.err_var.set(str(exc))
+            return "break"
+        max_units = int(self.entry.get("quantity") or 0)
+        if units > max_units:
+            self.err_var.set(
+                f"Thrown away units cannot exceed the entry's units "
+                f"({max_units}).")
+            return "break"
+        ok, payload = self.on_save(units)
+        if not ok:
+            self.err_var.set(str(payload))
+            return "break"
+        self.result = payload
+        self.destroy()
+        return "break"
 
 
 # ── Inventory check dialog (location -> total -> lots loop) ──────────
@@ -776,7 +877,7 @@ class SpoilageApp:
         ("title", "Product", 190),
         ("brand", "Brand", 96),
         ("category", "Category", 116),
-        ("stock", "Stock", 56),
+        ("stock", "Stock", 88),
         ("location", "Location", 86),
         ("source", "Source", 78),
         ("logged", "Logged", 76),
@@ -888,6 +989,9 @@ class SpoilageApp:
         self.sync_btn.pack(side="left", padx=(0, 4))
         self._mac_button(toolbar2, "↻ Reload",
                          self._reload_reference).pack(side="left", padx=(0, 4))
+        self._mac_button(toolbar2, "Thrown away…",
+                         self._throw_away_selected).pack(side="left",
+                                                          padx=(0, 4))
 
         tk.Frame(root, bg=MAC["separator"], height=1).pack(
             fill="x", padx=24, pady=(2, 0))
@@ -964,6 +1068,9 @@ class SpoilageApp:
                                 foreground="#9A3412")
         self.tree.tag_configure("two_days", background="#FEF9C3",
                                 foreground="#854D0E")
+        self._strike_font = tkfont.Font(family=font_family("font"), size=11,
+                                        overstrike=1)
+        self.tree.tag_configure("thrown", font=self._strike_font)
 
         # Activity log
         log_wrap = tk.Frame(root, bg=MAC["bg"])
@@ -1069,11 +1176,16 @@ class SpoilageApp:
                 tags = (level,)
             else:
                 tags = ("even" if idx % 2 == 0 else "odd",)
+            if int(r.get("thrown_away") or 0) > 0:
+                tags = tags + ("thrown",)
+            stock = int(r.get("remaining_quantity", r["quantity"]))
+            thrown = int(r.get("thrown_away") or 0)
+            stock_text = str(stock) + (f" (-{thrown})" if thrown else "")
             self.tree.insert(
                 "", "end", iid=str(r["id"]), tags=tags,
                 values=(r["status"], r["expiration_date"], r["upc"],
                         r["title"] or "(unknown product)", r["brand"],
-                        r["category"], r["quantity"],
+                        r["category"], stock_text,
                         str(r.get("location") or "backstock"),
                         r["source_db"],
                         _format_logged(r["recorded_at"])))
@@ -1346,6 +1458,61 @@ class SpoilageApp:
             self.refresh_list()
         else:
             self._log("Inventory check cancelled — nothing changed.")
+        try:
+            self.scan_entry.focus_set()
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+    def _throw_away_selected(self):
+        entry_id = self._selected_id()
+        if entry_id is None:
+            self._log("Select an expiration entry first, then mark it thrown away.")
+            return
+        row = self.store.get_entry(entry_id)
+        if not row:
+            self._log(f"Entry #{entry_id} no longer exists.")
+            self.refresh_list()
+            return
+        product = self.catalog.lookup(row["upc"])
+        if not product:
+            product = {"upc": row["upc"], "title": "", "brand": "",
+                       "category": "", "size": "",
+                       "source": row.get("source_db") or ""}
+
+        def on_save(units: int):
+            try:
+                rec = self.store.update_entry(entry_id, thrown_away=units)
+            except ValueError as exc:
+                return False, str(exc)
+            if rec is None:
+                return False, "This entry no longer exists."
+            return True, rec
+
+        self._modal_open = True
+        dlg = ThrowawayDialog(self.root, product, row, on_save)
+        self._center_dialog(dlg)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.wait_window()
+        self._modal_open = False
+        self._buf, self._times = [], []
+        saved = dlg.result
+        if saved is not None:
+            title = product.get("title") or row["upc"]
+            thrown = int(saved.get("thrown_away") or 0)
+            if thrown > 0:
+                self._log(
+                    f"Marked thrown away: entry #{entry_id} {title} — "
+                    f"{thrown} of {int(saved.get('quantity') or 0)} unit(s) "
+                    f"thrown away ({max(0, int(saved.get('quantity') or 0) - thrown)} remaining)")
+            else:
+                self._log(f"Cleared thrown-away mark for entry #{entry_id} {title}.")
+            self.refresh_list(prefer_id=entry_id)
+        else:
+            self._log("Thrown away cancelled — nothing changed.")
         try:
             self.scan_entry.focus_set()
             self.root.update_idletasks()

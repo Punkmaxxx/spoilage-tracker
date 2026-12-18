@@ -240,6 +240,7 @@ tbody tr.level-today td { background: #fee2e2 !important; color: #991b1b; }
 tbody tr.level-tomorrow td { background: #ffedd5 !important; color: #9a3412; }
 tbody tr.level-two_days td { background: #fef9c3 !important; color: #854d0e; }
 tbody tr.level-soon td, tbody tr.level-upcoming td { background: transparent; }
+tbody tr.thrown td { text-decoration: line-through; text-decoration-thickness: 2px; }
 tbody tr.selected td { outline: 1px solid var(--accent); }
 
 td.stock, th.stock { text-align: right; }
@@ -321,6 +322,10 @@ td.empty-title { color: #999; }
 .recipients-card p.hint { margin: 4px 0 8px; }
 #recipientsSource { min-height: 16px; color: var(--text); }
 #recipientsList { margin: 4px 0 0; font-family: var(--mono); }
+.throw-card { width: min(520px, 100%); }
+.throw-card label { display: block; font-size: 15px; font-weight: 600; margin: 4px 0 6px; }
+.throw-card input { width: 140px; font-size: 18px; }
+.throw-card p.hint { margin: 6px 0 0; }
 
 .modal-buttons {
   display: flex;

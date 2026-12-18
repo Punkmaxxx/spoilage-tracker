@@ -190,6 +190,68 @@ class TestSpoilageStore(TempDirCase):
         self.assertIsNone(store.get_entry(b["id"]))
         store.close()
 
+    def test_thrown_away_units_remaining_and_reports(self):
+        store = self._store()
+        a = store.add_entry("036000291452", TODAY.isoformat(), 10, "Dairy",
+                            today=TODAY)
+        self.assertEqual(a["thrown_away"], 0)
+        rec = store.update_entry(a["id"], thrown_away=4, today=TODAY)
+        self.assertEqual(rec["quantity"], 10)
+        self.assertEqual(rec["thrown_away"], 4)
+        enriched = sd.enrich_entry(rec, None, TODAY)
+        self.assertEqual(enriched["quantity"], 10)
+        self.assertEqual(enriched["thrown_away"], 4)
+        self.assertEqual(enriched["remaining_quantity"], 6)
+        # remaining stock excludes thrown units
+        self.assertEqual(store.current_stock("036000291452"), 6)
+        self.assertEqual(store.stock_by_location("036000291452"),
+                         {"total": 6, "shelf": 0, "backstock": 6})
+        # exports and reports carry thrown_away + remaining_quantity, use remaining
+        exported = sd.export_rows([enriched])
+        self.assertEqual(exported[0]["thrown_away"], 4)
+        self.assertEqual(exported[0]["remaining_quantity"], 6)
+        self.assertIn("thrown_away", exported[0])
+        items = sd.expiring_entries(store, None, today=TODAY)
+        self.assertEqual(len(items), 1)
+        text = sd.daily_report_text(items, today=TODAY)
+        self.assertIn("6 units", text)
+        self.assertIn("(4 thrown away)", text)
+        self.assertNotIn("10 units", text)
+
+        # partial/full/cleared thrown amounts and red-flag remaining math
+        f = store.add_entry("036000291452",
+                            (TODAY + timedelta(days=3)).isoformat(), 15,
+                            "Dairy", today=TODAY)
+        flags = sd.red_flag_items(
+            sd.expiring_entries(store, None, today=TODAY), TODAY, 12)
+        self.assertEqual([x["units"] for x in flags], [15])
+        store.update_entry(f["id"], thrown_away=3, today=TODAY)
+        flags = sd.red_flag_items(
+            sd.expiring_entries(store, None, today=TODAY), TODAY, 12)
+        self.assertEqual([x["units"] for x in flags], [12])
+        store.update_entry(f["id"], thrown_away=15, today=TODAY)
+        flags = sd.red_flag_items(
+            sd.expiring_entries(store, None, today=TODAY), TODAY, 12)
+        self.assertEqual(flags, [])
+        self.assertEqual(len(sd.expiring_entries(store, None, today=TODAY)), 1)
+        # clearing the mark restores stock/report visibility
+        cleared = store.update_entry(f["id"], thrown_away=0, today=TODAY)
+        self.assertEqual(cleared["thrown_away"], 0)
+        self.assertEqual(len(sd.expiring_entries(store, None, today=TODAY)), 2)
+
+        # validation: cannot exceed entry units, or lower quantity below thrown
+        store.update_entry(f["id"], thrown_away=9, today=TODAY)
+        with self.assertRaises(ValueError):
+            store.update_entry(f["id"], thrown_away=16, today=TODAY)
+        with self.assertRaises(ValueError):
+            store.update_entry(f["id"], thrown_away=-1, today=TODAY)
+        with self.assertRaises(ValueError):
+            store.update_entry(f["id"], thrown_away="many", today=TODAY)
+        with self.assertRaises(ValueError):
+            store.update_entry(f["id"], quantity=5, today=TODAY)
+        self.assertEqual(store.get_entry(f["id"])["quantity"], 15)
+        store.close()
+
     def test_validation_rejects_bad_input(self):
         store = self._store()
         with self.assertRaises(ValueError):
@@ -765,7 +827,11 @@ class TestSync(TempDirCase):
         row = store.list_entries()[0]
         self.assertEqual(row["location"], "backstock")
         self.assertEqual(row["entry_mode"], "delivery")
+        self.assertEqual(row["thrown_away"], 0)
         self.assertEqual(store.current_stock("036000291452"), 4)
+        marked = store.update_entry(row["id"], thrown_away=1, today=TODAY)
+        self.assertEqual(marked["thrown_away"], 1)
+        self.assertEqual(store.current_stock("036000291452"), 3)
         store.close()
 
     def test_build_bundle(self):

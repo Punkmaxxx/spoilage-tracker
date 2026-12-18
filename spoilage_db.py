@@ -355,6 +355,7 @@ CREATE TABLE IF NOT EXISTS expirations (
     source_db       TEXT DEFAULT '',            -- reference database label
     location        TEXT NOT NULL DEFAULT 'backstock', -- shelf | backstock
     entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
+    thrown_away     INTEGER NOT NULL DEFAULT 0, -- units thrown away/spoiled
     recorded_at     TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -367,7 +368,8 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 EXPORT_FIELDS = ("upc", "title", "brand", "category", "size",
-                 "location", "entry_mode", "expiration_date", "days_until",
+                 "location", "entry_mode", "thrown_away", "remaining_quantity",
+                 "expiration_date", "days_until",
                  "status", "quantity", "source_db",
                  "recorded_at", "updated_at", "id")
 
@@ -408,6 +410,10 @@ class SpoilageStore:
             self.conn.execute(
                 "ALTER TABLE expirations ADD COLUMN entry_mode TEXT NOT NULL "
                 "DEFAULT 'delivery'")
+        if "thrown_away" not in cols:
+            self.conn.execute(
+                "ALTER TABLE expirations ADD COLUMN thrown_away INTEGER NOT NULL "
+                "DEFAULT 0")
 
     # -- validation helpers ---------------------------------------------
     @staticmethod
@@ -453,9 +459,11 @@ class SpoilageStore:
 
     def update_entry(self, entry_id: int, expiration_date=None,
                      quantity=None, today: date | None = None,
-                     location=None) -> dict | None:
-        """Change the date, stock and/or location of an existing entry.
+                     location=None, thrown_away=None) -> dict | None:
+        """Change date, stock, location and/or thrown-away units of an entry.
 
+        ``thrown_away`` is the absolute number of units thrown away (0 clears
+        the thrown/strikethrough mark; cannot exceed the entry's units).
         Returns the updated row, or None when the entry does not exist.
         """
         with self._lock:
@@ -472,6 +480,15 @@ class SpoilageStore:
                 updates["quantity"] = parse_quantity(quantity)
             if location is not None:
                 updates["location"] = normalize_location(location)
+            if thrown_away is not None:
+                updates["thrown_away"] = parse_quantity(thrown_away)
+            next_qty = updates.get("quantity", int(row["quantity"] or 0))
+            next_thrown = updates.get(
+                "thrown_away", int(row["thrown_away"] or 0))
+            if next_thrown > next_qty:
+                raise ValueError(
+                    "Thrown away units cannot exceed the entry's units "
+                    f"({next_qty}).")
             if updates:
                 updates["updated_at"] = now_iso()
                 sets = ", ".join(f"{col} = ?" for col in updates)
@@ -554,17 +571,19 @@ class SpoilageStore:
             row_loc = normalize_location(r.get("location"))
             if loc and row_loc != loc:
                 continue
-            total += int(r.get("quantity") or 0)
+            total += max(0, int(r.get("quantity") or 0)
+                         - int(r.get("thrown_away") or 0))
         return total
 
     def stock_by_location(self, upc: str) -> dict:
-        """Return {'total': N, 'shelf': N, 'backstock': N} for a product."""
+        """Return {'total': N, 'shelf': N, 'backstock': N} for remaining stock."""
         upc = self._check_upc(upc)
         out = {"total": 0, "shelf": 0, "backstock": 0}
         for r in self.list_entries():
             if r["upc"] != upc:
                 continue
-            qty = int(r.get("quantity") or 0)
+            qty = max(0, int(r.get("quantity") or 0)
+                      - int(r.get("thrown_away") or 0))
             loc = normalize_location(r.get("location"))
             out[loc] += qty
             out["total"] += qty
@@ -654,6 +673,9 @@ def enrich_entry(row: dict, catalog: ReferenceCatalog | None,
     today = today or date.today()
     prod = catalog.lookup(row["upc"]) if catalog else None
     label, level = expiry_status(row["expiration_date"], today)
+    quantity = int(row["quantity"] or 0)
+    thrown_away = int(row.get("thrown_away") or 0)
+    remaining = max(0, quantity - thrown_away)
     return {
         "id": int(row["id"]),
         "upc": row["upc"],
@@ -664,8 +686,10 @@ def enrich_entry(row: dict, catalog: ReferenceCatalog | None,
         "source_db": row.get("source_db") or (prod or {}).get("source") or "",
         "location": normalize_location(row.get("location")),
         "entry_mode": row.get("entry_mode") or "delivery",
+        "thrown_away": thrown_away,
+        "remaining_quantity": remaining,
         "expiration_date": row["expiration_date"],
-        "quantity": int(row["quantity"] or 0),
+        "quantity": quantity,
         "days_until": days_until(row["expiration_date"], today),
         "status": label,
         "level": level,
@@ -699,7 +723,9 @@ def expiring_entries(store: SpoilageStore, catalog: ReferenceCatalog | None,
     """Enriched entries expiring today through today + days_ahead."""
     today = today or date.today()
     out = [enrich_entry(r, catalog, today) for r in store.list_entries()]
-    out = [e for e in out if 0 <= e["days_until"] <= days_ahead]
+    out = [e for e in out
+           if 0 <= e["days_until"] <= days_ahead
+           and int(e.get("remaining_quantity", e.get("quantity", 0))) > 0]
     out.sort(key=lambda e: (e["expiration_date"], e["upc"], e["id"]))
     return out
 
@@ -716,7 +742,11 @@ def red_flag_items(entries: list[dict], today: date | None = None,
     threshold = red_flag_threshold(threshold)
     grouped: dict[str, dict] = {}
     for e in entries:
-        qty = int(e.get("quantity") or 0)
+        if e.get("remaining_quantity") is not None:
+            qty = int(e.get("remaining_quantity") or 0)
+        else:
+            qty = max(0, int(e.get("quantity") or 0)
+                      - int(e.get("thrown_away") or 0))
         if qty <= 0:
             continue
         days = e.get("days_until")
@@ -805,7 +835,10 @@ def daily_report_text(entries: list[dict], today: date | None = None,
         for e in items:
             bits = [e.get("title") or "(unknown product)"]
             extra = [str(x) for x in (e.get("brand"), e.get("source_db")) if x]
-            line = f"  • {bits[0]} — {e['quantity']} units — UPC {e['upc']}"
+            qty = int(e.get("remaining_quantity", e.get("quantity", 0)))
+            line = f"  • {bits[0]} — {qty} units — UPC {e['upc']}"
+            if int(e.get("thrown_away") or 0) > 0:
+                line += f" ({int(e['thrown_away'])} thrown away)"
             if extra:
                 line += " · " + " · ".join(extra)
             lines.append(line)

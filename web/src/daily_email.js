@@ -89,7 +89,10 @@ export function buildReportText(entries, today, daysAhead, redFlags = null, thre
     if (!items.length) lines.push("  (none)");
     for (const e of items) {
       const extras = [e.brand, e.source_db].filter(Boolean).map(String);
-      let line = `  • ${e.title || "(unknown product)"} — ${e.quantity} units — UPC ${e.upc}`;
+      const qty = Number(e.remaining_quantity != null
+        ? e.remaining_quantity : Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0)));
+      let line = `  • ${e.title || "(unknown product)"} — ${qty} units — UPC ${e.upc}`;
+      if (Number(e.thrown_away || 0) > 0) line += ` (${Number(e.thrown_away)} thrown away)`;
       if (extras.length) line += " · " + extras.join(" · ");
       lines.push(line);
     }
@@ -162,10 +165,12 @@ export function buildReportHtml(entries, today, daysAhead, redFlags = null, thre
       const upc = escHtml(e.upc || "");
       const extra = [e.brand, e.source_db].filter(Boolean).map(escHtml).join(" · ");
       const location = escHtml(e.location || "backstock");
+      const stock = Number(e.remaining_quantity != null
+        ? e.remaining_quantity : Math.max(0, Number(e.quantity || 0) - Number(e.thrown_away || 0)));
       parts.push(`<tr${rowStyle}><td${cellStyle}>${statusLabel}</td>`
         + `<td${cellStyle}>${title}</td><td${cellStyle}>${upc}</td>`
         + `<td${cellStyle}>${extra}</td><td${cellStyle}>${location}</td>`
-        + `<td class='qty'${cellStyle}>${Number(e.quantity || 0)}</td></tr>`);
+        + `<td class='qty'${cellStyle}>${stock}</td></tr>`);
     }
     parts.push("</table>");
   }

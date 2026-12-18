@@ -16,6 +16,11 @@ modes:
    asks for an expiration date + unit count until all counted units are
    assigned. That location's stored lots are replaced with the physical count.
 
+Spoiled stock can be **marked thrown away**: selecting an entry and pressing
+**Thrown away…** opens a popup asking *how many units were thrown away*; on
+confirm the row stays visible with **strikethrough**, stock/report quantities
+subtract the thrown units, and fully thrown entries drop out of reports.
+
 Each entry goes into a spoilage store and shows up in an **expiration status
 list** (Expired / Today / Tomorrow / In N days). The **expiring report** covers
 the coming week (7 days: today + next 6) and flags large quantities expiring in
@@ -54,9 +59,22 @@ Python GUI DB
   product/brand/UPC/category/source; **Reference database** dropdown filters by
   aisle. A header red-flag notice appears when a product has ≥12 units expiring
   in days 3-4.
+- **Mark thrown away** — select an entry and press **Thrown away…**; a popup
+  asks **How many units were thrown away?** (prefilled with the full entry
+  quantity when unmarked, or the current thrown amount when already marked;
+  enter 0 to clear the mark). Confirm writes `thrown_away` (cannot exceed the
+  entry's units), keeps the row visible with **strikethrough** in the table,
+  shows remaining stock as `N (-thrown)` in the desktop Stock column and CLI
+  list (and `N (X thrown)` in the web table), and logs the change. Partial throws reduce current
+  stock, report quantities and red-flag counts by the thrown units; fully
+  thrown entries are excluded from reports/email while remaining struck
+  through in the active table. Desktop and web both count thrown units out of
+  stock summaries, the delivery popup and inventory checks. The CLI supports
+  `throw <id> <units>` (0 clears).
 - **Edit / delete entries** — double-click a row (or **Edit entry…**) to
   change its expiration date, stock or location in the same popup; **Delete**
-  asks for confirmation.
+  asks for confirmation. Lowering stock below an existing thrown amount is
+  rejected.
 - **Expiring report** — **Expiring report…** opens a copyable plain-text
   report for the **coming week (7 days: today + next 6)**, including a
   **🚩 RED FLAG — plan a sale** notice for products with a large amount of
@@ -222,8 +240,11 @@ Workflow:
    count is below the total, the dialog refreshes for another lot (showing
    assigned/remaining and the lots added so far); Save happens automatically
    once all units are assigned and replaces that location's stored lots.
-6. Repeat for the delivery/check. Double-click a row to edit its date/stock/
-   location; select + **Delete** removes it (with confirmation).
+6. Repeat for the delivery/check. To record spoiled units: select a row and
+   press **Thrown away…**, enter how many units were thrown away, and confirm —
+   the row becomes struck through and stock counts drop by that amount. Double-
+   click a row to edit its date/stock/location; select + **Delete** removes it
+   (with confirmation).
 7. **Expiring report…** shows the plain-text list for the coming 7-day week
    with red-flag notices and a **Copy text** button.
 8. **Export ▾** writes CSV or JSON of the currently filtered list; the
@@ -591,9 +612,12 @@ product remembers its source database label, which is stored with the entry
 | > 7 | `In N days` | alternating rows |
 
 - **Expiring report / daily email body:** entries whose expiration date is
-  **today through today + 6 days** (7-day coming week). Grouped under
-  `Today`, `Tomorrow`, `In 2 days`, … `In 6 days`. Already-expired entries
-  are excluded from that report but counted in the header stats (`N expired`).
+  **today through today + 6 days** (7-day coming week), using remaining
+  quantity after `thrown_away` and excluding fully thrown entries. Grouped
+  under `Today`, `Tomorrow`, `In 2 days`, … `In 6 days`. Already-expired
+  entries are excluded from that report but counted in the header stats
+  (`N expired`). Partially thrown lines note `(N thrown away)`; remaining
+  units drive stock totals, current-stock popups and red-flag counts.
 - **Red-flag notice:** products with a **large amount of units expiring in
   3-4 days** (aggregated per UPC across those two days; default ≥ 12 units,
   configurable with `RED_FLAG_UNITS` on the Worker or
@@ -622,7 +646,8 @@ CREATE TABLE expirations (
     source_db       TEXT DEFAULT '',            -- reference database label
     location        TEXT NOT NULL DEFAULT 'backstock', -- shelf | backstock
     entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
-    recorded_at     TEXT NOT NULL,              -- ISO 8601 UTC
+    thrown_away     INTEGER NOT NULL DEFAULT 0, -- units thrown away/spoiled
+    recorded_at     TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
 
@@ -641,9 +666,9 @@ name in barcode-inventory shows up here automatically.
 
 | File | Purpose |
 |---|---|
-| `spoilage_app.py` | Tkinter GUI: scanner-burst detection, mode selector, status table, `ExpiryDialog` (delivery date + units + location + current stock), `InventoryCheckDialog` (location → total → lot loop), `RecipientsDialog`, `ReportDialog`, export, reference filter |
-| `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting, `--report` / `--list` / `--stats` / `--export`, `--email`, `--daemon`, `--sync` |
-| `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, location/inventory-check replacement, current stock, status rules, red-flag grouping, daily report text, export rows |
+| `spoilage_app.py` | Tkinter GUI: scanner-burst detection, mode selector, status table (color + strikethrough thrown tags), `ExpiryDialog` (delivery date + units + location + current stock), `InventoryCheckDialog` (location → total → lot loop), `ThrowawayDialog` (units thrown away), `RecipientsDialog`, `ReportDialog`, export, reference filter |
+| `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting plus `throw <id> <units>`, `--report` / `--list` / `--stats` / `--export`, `--email`, `--daemon`, `--sync` |
+| `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, location/inventory-check replacement, thrown-away tracking + remaining quantity, current stock, status rules, red-flag grouping, daily report text, export rows |
 | `spoilage_mail.py` | SMTP config (`spoilage-mail.json`/env), plain+HTML report email, send, daily-schedule helpers |
 | `spoilage_sync.py` | Local bundle (db snapshot + reference/report files) and GitHub Contents API upload; config/token resolution |
 | `spoilage-mail.example.json` | Template for git-ignored `spoilage-mail.json` |
@@ -658,8 +683,8 @@ name in barcode-inventory shows up here automatically.
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v   # 29 offline tests
-cd web && npm test                     # 26 Node tests (fields/lookup/outbox + stage-one report/recipients)
+python3 -m unittest test_spoilage -v   # 30 offline tests
+cd web && npm test                     # 27 Node tests (fields/lookup/outbox + stage-one/throw-away report/recipients)
 ```
 
 ## Notes & limits

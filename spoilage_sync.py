@@ -7,7 +7,7 @@ API — no git install needed:
 
     spoilage.db      consistent SQLite snapshot (entries + meta)
     reference.json   product catalogue snapshot (labels + products)
-    report.json      today + next 2 days expiring rows (export fields)
+    report.json      coming 7-day week expiring rows (export fields incl. thrown_away)
     report.txt       the same report as plain text (email body)
 
 The app then calls :func:`sync_now` automatically when changes are pending

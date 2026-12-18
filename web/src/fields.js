@@ -23,10 +23,11 @@ export const FIELD_LABELS = {
   expiration_date: "Expiration date",
   quantity: "Stock / inventory",
   location: "Location",
+  thrown_away: "Thrown away",
 };
 
 const PRICE_FIELDS = new Set(["lowest_price", "highest_price"]);
-const QTY_FIELDS = new Set(["quantity_on_hand", "quantity"]);
+const QTY_FIELDS = new Set(["quantity_on_hand", "quantity", "thrown_away"]);
 
 export function fieldLabel(field) {
   return FIELD_LABELS[field] || String(field || "");
