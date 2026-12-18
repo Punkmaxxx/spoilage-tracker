@@ -58,8 +58,10 @@ Python GUI DB
 - **Cloud daily email** — the D1-backed Worker endpoint (`/api/run-daily-email`,
   Brevo HTTP API) is the primary daily sender with a GitHub Actions workflow
   in the data repo (no laptop needed); it falls back to the older snapshot
-  SMTP sender until the Worker's Brevo API key is configured. Can be triggered
-  manually, including dry-run previews.
+  SMTP sender if the D1 endpoint is unavailable or unconfigured. Brevo domain
+  authentication (`spoiled-rotten.date`) is completed in production and the
+  Worker `BREVO_API_KEY` secret is installed. Can be triggered manually,
+  including dry-run previews.
 - **Separate spoilage store** — runtime entries live in `spoilage.db` next
   to the scripts (git-ignored), never touching the scanner app's product
   databases.
@@ -414,23 +416,32 @@ curl -X POST -H "Authorization: Bearer $CRON_SECRET" \
 - The email content (today/tomorrow/in N days headings, bullets, HTML tables,
   subject `<prefix> — <date> (N items expiring)`) mirrors the desktop report.
 - The workflow tries D1 first; if the endpoint is unavailable or unconfigured
-  (for example before `BREVO_API_KEY` is set), it falls back to the original
+  (for example if `BREVO_API_KEY` is missing), it falls back to the original
   data-repo snapshot + `spoilage_cli.py --email` SMTP path if those secrets
   exist. Dry-run manual trigger: `gh workflow run daily-email.yml -R
-  Punkmaxxx/spoilage-tracker-data -f dry_run=true`.
-- **Domain authentication (`spoiled-rotten.date` in Brevo):** run
-  `python3 web/scripts/setup_brevo_domain.py`. It needs a Brevo API v3 key
-  saved at git-ignored `.brevo-api-key` (or env `BREVO_API_KEY`) and a
-  Cloudflare DNS API token (Zone:Read + DNS:Edit for this zone) saved at
-  git-ignored `.cloudflare-dns-token` (or env `CLOUDFLARE_DNS_TOKEN`). The
-  script creates/reads the Brevo domain config, publishes the DKIM at
-  `mail._domainkey.spoiled-rotten.date`, Brevo verification code, DMARC at
-  `_dmarc.spoiled-rotten.date` and SPF `v=spf1 include:spf.brevo.com ~all`
-  via Cloudflare DNS, waits for DoH visibility, then calls Brevo's
-  authenticate endpoint and reports `authenticated: true`. It never prints
-  credentials. **Status:** script and D1 endpoint are implemented/deployed;
-  completing Brevo domain authentication awaits the two local credential
-  files above.
+  Punkmaxxx/spoilage-tracker-data -f dry_run=true`; real send:
+  `gh workflow run daily-email.yml -R Punkmaxxx/spoilage-tracker-data`.
+- **Domain authentication (`spoiled-rotten.date` in Brevo):** completed in
+  production 2026-12-18. Run `python3 web/scripts/setup_brevo_domain.py` with
+  a Brevo API v3 key saved at git-ignored `.brevo-api-key` (or env
+  `BREVO_API_KEY`) and a Cloudflare DNS API token (Zone:Read + DNS:Edit for
+  this zone) saved at git-ignored `.cloudflare-dns-token` (or env
+  `CLOUDFLARE_DNS_TOKEN`). Brevo's current v3 API takes `{"name": domain}` on
+  `POST /v3/senders/domains` (not `domain`) and returns dual **CNAME** DKIM
+  records (`dkim1Record` at `brevo1._domainkey` → `b1.spoiled-rotten-date.dkim.brevo.com`,
+  `dkim2Record` at `brevo2._domainkey` → `b2.spoiled-rotten-date.dkim.brevo.com`,
+  plus the classic TXT `dkim_record` fallback); the script publishes those,
+  the `brevo-code:…` TXT at the root, DMARC at `_dmarc`
+  (`v=DMARC1; p=none; rua=mailto:rua@dmarc.brevo.com`) and SPF at the root
+  (`v=spf1 include:spf.brevo.com ~all`) via Cloudflare DNS, checks DoH
+  visibility by record type, then calls Brevo's authenticate endpoint. It
+  never prints credentials. **Production status:** DNS records created and
+  visible via DoH; Brevo authenticate succeeded (`verified: true`,
+  `authenticated: true`, all `dns_status` true); Worker secret
+  `BREVO_API_KEY` installed (dry-run `brevo_key_configured: true`); real send
+  workflow `50220864664` returned `sent: true` + `messageId`
+  `<202612180356.60015671733@smtp-relay.mailin.fr>` and Brevo's event log
+  shows it **delivered and opened** for the configured recipient.
 
 **Fallback/desktop SMTP secrets (existing legacy path, never in chat/code):**
 

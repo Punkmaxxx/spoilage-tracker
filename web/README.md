@@ -137,20 +137,32 @@ is unavailable/unconfigured it falls back to the old snapshot + SMTP path.
 Local isolated-D1 + mock-Brevo test: `DAILY_EMAIL_D1_BREVO_OK` (401 no/wrong
 token; dry reply count 3, escaping, deleted/+3 excluded, today/tomorrow/+2
 headings; POST payload sender/to/subject/textContent/htmlContent; missing key
-503). Production workflow dry-run passed on deployed Worker version
-`0a90033c-8c07-40c0-a40b-a1ef6aec61d5` (2 items expiring, config shows
-`brevo_key_configured:false` pending key).
+503). Production workflow dry-run run `50220815293` (after installing
+`BREVO_API_KEY`) returned HTTP 200 with `brevo_key_configured: true`, count 2,
+subject `"Spoilage report — 2026-12-17 (2 items expiring)"`, and real send run
+`50220864664` returned `sent: true` with `messageId`
+`<202612180356.60015671733@smtp-relay.mailin.fr>`; Brevo's event log shows it
+delivered and opened for the configured recipient.
 
-**Brevo domain authentication:** `scripts/setup_brevo_domain.py` gets/creates
-the Brevo domain config, upserts the DKIM (`mail._domainkey`), Brevo
-verification code, DMARC (`_dmarc`) and SPF TXT records in Cloudflare DNS,
-waits for DNS-over-HTTPS visibility, then calls Brevo
-`PUT /v3/senders/domains/spoiled-rotten.date/authenticate` and reports
-`authenticated`. Credentials are read without printing from git-ignored
-`.brevo-api-key` (or env `BREVO_API_KEY`) and `.cloudflare-dns-token` (or env
-`CLOUDFLARE_DNS_TOKEN`, Cloudflare token needs Zone:Read + DNS:Edit). The
-script is committed; **domain auth is pending those two credential files** —
-DNS currently has no SPF/DKIM/DMARC records.
+**Brevo domain authentication (completed 2026-12-18):**
+`scripts/setup_brevo_domain.py` gets/creates the Brevo domain config, upserts
+its DNS records in Cloudflare DNS, waits for DNS-over-HTTPS visibility, then
+calls Brevo `PUT /v3/senders/domains/spoiled-rotten.date/authenticate` and
+reports `authenticated`. Brevo's current v3 API takes `{"name": …}` on
+`POST /v3/senders/domains` and returns dual CNAME DKIM records
+(`dkim1Record` @ `brevo1._domainkey` → `b1.spoiled-rotten-date.dkim.brevo.com`,
+`dkim2Record` @ `brevo2._domainkey` → `b2.spoiled-rotten-date.dkim.brevo.com`,
+plus legacy TXT `dkim_record` fallback); the script handles both TXT and CNAME,
+publishes the DKIM CNAMEs, `brevo-code:…` TXT at root, DMARC at `_dmarc`
+(`v=DMARC1; p=none; rua=mailto:rua@dmarc.brevo.com`) and SPF at root
+(`v=spf1 include:spf.brevo.com ~all`), and checks DoH by record type.
+Production state: records created/visible, Brevo reports `verified: true,
+authenticated: true` with all `dns_status` true, Worker secret
+`BREVO_API_KEY` installed (dry-run shows `brevo_key_configured: true`).
+Credentials are read without printing from git-ignored `.brevo-api-key` (or
+env `BREVO_API_KEY`; must be the `xkeysib-…` v3 key, not the `xsmtpsib-…`
+SMTP key) and `.cloudflare-dns-token` (or env `CLOUDFLARE_DNS_TOKEN`,
+Cloudflare token needs Zone:Read + DNS:Edit).
 
 Mutation endpoints accept an optional `op_id` in the body (or `X-Op-Id`
 header); replaying the same `op_id` returns the cached result without applying

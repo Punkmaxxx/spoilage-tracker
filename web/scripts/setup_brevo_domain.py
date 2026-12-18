@@ -74,47 +74,49 @@ def api(url: str, method: str = "GET", headers: dict | None = None,
 
 def clean_host(host: str, domain: str) -> str:
     h = str(host or "").strip().strip(".").lower()
-    if not h or h in (domain, f"{domain}."):
+    if not h or h == "@" or h in (domain, f"{domain}."):
         return domain
     if h.endswith("." + domain):
         return h
-    if h in ("mail._domainkey", "_dmarc"):
-        return f"{h}.{domain}"
     return f"{h}.{domain}"
 
 
 def brevo_records(config: dict, domain: str) -> list[dict]:
-    """Turn a Brevo domain config into TXT records for Cloudflare."""
+    """Turn a Brevo domain config into DNS records for Cloudflare.
+
+    Handles both the classic TXT DKIM setup (``dkim_record``) and Brevo's
+    newer dual CNAME DKIM setup (``dkim1Record`` / ``dkim2Record``).  Brevo
+    records include ``host_name``, ``type`` (TXT or CNAME) and ``value``.
+    """
     dns_records = config.get("dns_records") or {}
     out: list[dict] = []
 
-    def add(key: str, host_name: str, value: str, match: str):
-        val = str(value or "").strip()
-        if not val:
-            return
+    for key, rec in dns_records.items():
+        if not isinstance(rec, dict) or not rec:
+            continue
+        value = str(rec.get("value") or "").strip()
+        if not value:
+            continue
+        low = str(key).lower()
+        if low == "brevo_code":
+            match = "brevo-code"
+        elif low == "dmarc_record":
+            match = "_dmarc"
+        elif low == "spf_record":
+            match = "spf"
+        else:
+            match = str(key)
+        rtype = str(rec.get("type") or "TXT").strip().upper() or "TXT"
         out.append({
-            "key": key,
-            "name": clean_host(host_name, domain),
-            "type": "TXT",
-            "content": val,
+            "key": str(key),
+            "name": clean_host(rec.get("host_name") or "", domain),
+            "type": rtype,
+            "content": value,
             "match": match,
         })
 
-    for key in ("spf_record", "dkim_record", "brevo_code", "dmarc_record"):
-        rec = dns_records.get(key) or {}
-        if not rec and key == "brevo_code" and isinstance(dns_records.get("brevo_code"), str):
-            rec = {"type": "TXT", "host_name": domain,
-                   "value": dns_records.get("brevo_code")}
-        if rec:
-            match = key
-            if key == "brevo_code":
-                match = "brevo-code"
-            elif key == "dmarc_record":
-                match = "_dmarc"
-            add(key, rec.get("host_name") or "", rec.get("value") or "", match)
-
     # Standard Brevo SPF (present at the root) if the API did not return one.
-    if not any(r["key"] == "spf_record" for r in out):
+    if not any(r["key"].lower() == "spf_record" for r in out):
         out.append({
             "key": "spf_record",
             "name": domain,
@@ -142,12 +144,16 @@ def upsert_cloudflare_record(token: str, zone_id: str, desired: dict,
                              existing: list[dict]) -> str:
     name = desired["name"].lower()
     content = desired["content"]
-    want = normalize_txt(content)
-    matches = [r for r in existing if r.get("type") == "TXT"
+    rtype = str(desired.get("type") or "TXT").upper()
+    is_txt = rtype == "TXT"
+    want = normalize_txt(content) if is_txt else content.strip().rstrip(".").lower()
+    matches = [r for r in existing if str(r.get("type") or "").upper() == rtype
                and str(r.get("name") or "").strip(".").lower() == name]
     match_key = desired["match"]
     chosen = None
-    if match_key == "spf":
+    if not is_txt:
+        chosen = matches[0] if matches else None
+    elif match_key == "spf":
         chosen = next((r for r in matches
                        if normalize_txt(r.get("content", "")).lower().startswith("v=spf1")), None)
         if chosen is not None:
@@ -174,9 +180,15 @@ def upsert_cloudflare_record(token: str, zone_id: str, desired: dict,
     else:
         chosen = matches[0] if matches else None
 
-    if chosen is not None and normalize_txt(chosen.get("content", "")) == want:
+    cur_val = ""
+    if chosen is not None:
+        cur_raw = str(chosen.get("content", ""))
+        cur_val = normalize_txt(cur_raw) if is_txt else cur_raw.strip().rstrip(".").lower()
+    if chosen is not None and cur_val == want:
         return "already present"
-    payload = {"type": "TXT", "name": desired["name"], "content": content, "ttl": 1}
+    payload = {"type": rtype, "name": desired["name"], "content": content, "ttl": 1}
+    if rtype == "CNAME":
+        payload["proxied"] = False
     if chosen is not None:
         rid = chosen["id"]
         status, data = cf_request(token, f"/zones/{zone_id}/dns_records/{rid}",
@@ -193,13 +205,17 @@ def upsert_cloudflare_record(token: str, zone_id: str, desired: dict,
     return action
 
 
-def doh_txt(name: str) -> list[str]:
-    url = DOH + "?" + urllib.parse.urlencode({"name": name, "type": "TXT"})
+def doh_records(name: str, rtype: str = "TXT") -> list[str]:
+    url = DOH + "?" + urllib.parse.urlencode({"name": name, "type": rtype})
     req = urllib.request.Request(url, headers={"accept": "application/dns-json"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             d = json.loads(resp.read().decode())
-        return [normalize_txt(a.get("data", "")) for a in (d.get("Answer") or [])]
+        if rtype == "TXT":
+            return [normalize_txt(a.get("data", ""))
+                    for a in (d.get("Answer") or [])]
+        return [str(a.get("data", "")).strip().rstrip(".").lower()
+                for a in (d.get("Answer") or [])]
     except Exception:
         return []
 
@@ -213,15 +229,21 @@ def wait_for_dns(records: list[dict], timeout: float = 90.0) -> bool:
     while True:
         missing = []
         for rec in records:
-            vals = doh_txt(rec["name"])
-            expected = compact_txt(rec["content"])
-            if not any(compact_txt(v) == expected for v in vals):
+            rtype = str(rec.get("type") or "TXT").upper()
+            vals = doh_records(rec["name"], rtype)
+            if rtype == "TXT":
+                expected = compact_txt(rec["content"])
+                ok = any(compact_txt(v) == expected for v in vals)
+            else:
+                expected = str(rec["content"]).strip().rstrip(".").lower()
+                ok = any(v == expected for v in vals)
+            if not ok:
                 missing.append(rec)
         if not missing:
             return True
         if time.time() >= deadline:
             for rec in missing:
-                print(f"  DNS not yet visible: {rec['key']} at {rec['name']}")
+                print(f"  DNS not yet visible: {rec['key']} ({rec['type']}) at {rec['name']}")
             return False
         time.sleep(5)
 
@@ -243,8 +265,10 @@ def main() -> int:
     status, config = api(f"{BREVO_BASE}/senders/domains/{DOMAIN}", headers=bh)
     if status == 404:
         print("Adding domain to Brevo ...")
+        # Brevo's v3 create-domain endpoint takes {"name": ...} (a "domain"
+        # field is ignored and rejected as EMPTY_DOMAIN).
         status, config = api(f"{BREVO_BASE}/senders/domains", method="POST",
-                             headers=bh, body={"domain": DOMAIN})
+                             headers=bh, body={"name": DOMAIN})
         if status not in (200, 201):
             print("Brevo add-domain failed:", status,
                   config.get("message") or config.get("error") or sorted(config.keys()))
@@ -253,9 +277,9 @@ def main() -> int:
         print("Brevo get-domain failed:", status,
               config.get("message") or config.get("error") or sorted(config.keys()))
         return 1
-    print("Brevo domain status:", {k: config.get(k) for k in ("domain", "verified", "authenticated")})
+    print("Brevo domain status:", {k: config.get(k) for k in ("domain", "domain_name", "verified", "authenticated")})
     records = brevo_records(config, DOMAIN)
-    if not any(r["key"] == "dkim_record" for r in records):
+    if not any("dkim" in str(r["key"]).lower() for r in records):
         print("Brevo response did not include a DKIM record; keys:",
               sorted(((config.get("dns_records") or {}).keys())))
         return 1
@@ -267,7 +291,7 @@ def main() -> int:
               zdata.get("errors") if isinstance(zdata, dict) else zdata)
         return 1
     zone_id = zdata["result"][0]["id"]
-    status, rdata = cf_request(cf_token, f"/zones/{zone_id}/dns_records?type=TXT&per_page=100")
+    status, rdata = cf_request(cf_token, f"/zones/{zone_id}/dns_records?per_page=100")
     if status != 200 or not rdata.get("success"):
         print("Cloudflare DNS list failed:", status,
               rdata.get("errors") if isinstance(rdata, dict) else rdata)
@@ -275,10 +299,10 @@ def main() -> int:
     existing = rdata.get("result") or []
     for rec in records:
         action = upsert_cloudflare_record(cf_token, zone_id, rec, existing)
-        print(f"Cloudflare TXT {rec['key']} @ {rec['name']}: {action}")
+        print(f"Cloudflare {rec['type']} {rec['key']} @ {rec['name']}: {action}")
         # Refresh list after create/update
         if action in ("created", "updated"):
-            status, rdata = cf_request(cf_token, f"/zones/{zone_id}/dns_records?type=TXT&per_page=100")
+            status, rdata = cf_request(cf_token, f"/zones/{zone_id}/dns_records?per_page=100")
             existing = rdata.get("result") or []
 
     # 3. Wait for DNS visibility
