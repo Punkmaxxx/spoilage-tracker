@@ -79,8 +79,9 @@
     migration `0004_users_attribution_conflict.sql` (applied remote manually —
     remote D1 has no d1_migrations table; local applied via file execute too)
     adds `users` (legacy `admin` + seeded `zack` admin / `boone` staff / `ira`
-    readonly with temporary PBKDF2 passwords + `must_change_password=1`;
-    never commit temp passwords/hashes), `created_by`/`updated_by` on
+    admin — Ira promoted from read-only 2026-12-18 — with temporary PBKDF2
+    passwords + `must_change_password=1`; never commit temp passwords/hashes),
+    `created_by`/`updated_by` on
     inventory_products + expirations, `activity_log`. `src/users.js` handles
     case-insensitive username / case-sensitive password login, first-login
     forced change-password view, header Change password modal, `/api/session`
@@ -216,16 +217,11 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`.
 
 ## Next steps / ideas
 
-- Desktop Python auto-sync/outbox daemon every 30-60s (manual Sync Data
-  additive push/pull/merge + backed-up wipe-refresh now exists in
-  `barcode-inventory/cloud_sync.py`); local SQLite remains the offline copy.
-  Desktop needs a live pull loop + conflict notices for same-field edits.
-- Multi-user follow-ups: employee/device attribution + audit history, conflict
-  UI/optimistic version checks, per-user quotas if the team grows.
+- Spoilage tracker feature expansion (pending user priorities).
 - Point daily email/report at D1 and authenticate `spoiled-rotten.date` in
   Brevo (SPF/DKIM) now that the domain exists.
 - Optional camera barcode fallback on phones, PWA install manifest/icons,
-  structured changelog per device, conflict UI when desktop edits collide.
+  structured changelog per device.
 - Keep refactoring lookup/category rule parity between Python and JS; add
   tests for `web/src` lookup mapping and offline outbox behavior if the
   project grows.
