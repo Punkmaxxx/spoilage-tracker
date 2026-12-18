@@ -71,6 +71,11 @@ Python GUI DB
   through in the active table. Desktop and web both count thrown units out of
   stock summaries, the delivery popup and inventory checks. The CLI supports
   `throw <id> <units>` (0 clears).
+- **Mobile web camera scanner (web-only)** — opening `/spoilage/` or
+  `/inventory/` on a phone/tablet (Android/iOS detection, including iPadOS
+  desktop-mode) shows a prominent **Scan with camera** button; on desktop the
+  button is removed from the DOM entirely. See the mobile scanner section
+  below.
 - **Edit / delete entries** — double-click a row (or **Edit entry…**) to
   change its expiration date, stock or location in the same popup; **Delete**
   asks for confirmation. Lowering stock below an existing thrown amount is
@@ -163,6 +168,56 @@ One Cloudflare Worker + D1 backend now serves both apps:
 
 See `web/README.md` for the D1 schema, API endpoints, deploy/seed commands and
 the sync design.
+
+**Mobile camera barcode scanning + mobile web redesign (web only):**
+
+- Both web apps detect a mobile browser/system (Android, iPhone/iPad/iPod,
+  iPadOS MacIntel + touch, mobile UA/`userAgentData.mobile`) and add
+  `is-mobile` to `<html>/<body>`. Only then does the **Scan with camera**
+  button (`#cameraScanBtn`) exist; on desktop the app removes it from the DOM
+  entirely. Desktop layouts/tools are unchanged.
+- Tapping the button opens a shared full-screen overlay (`public/camera-scan.js`
+  + `camera-scan.css`) with a live rear-camera preview, centered rounded
+  viewfinder + animated scan line, status/last-scan feedback, **Done/Cancel**,
+  plus **Light** (torch) and **Flip camera** buttons when the device/browser
+  reports support. It asks for camera permission through `getUserMedia` from
+  the click gesture (HTTPS required; localhost works for dev). Denied/busy/
+  missing/insecure errors show a recovery panel with iPhone/iPad and Android
+  permission steps + **Try again**.
+- Decoding prefers the browser's native **BarcodeDetector** (Chrome/Edge on
+  Android) and falls back to a self-hosted **ZXing-C++ WebAssembly**
+  `barcode-detector` ponyfill (`public/vendor/barcode-detector.js` +
+  `zxing_reader.wasm`, cached by the service worker) for iOS Safari/Firefox.
+  Supported formats: UPC-A, UPC-E, EAN-13, EAN-8, Code 128, Code 39, ITF.
+  GS1 zero-prefixed EAN-13 values are normalized to 12-digit UPC-A to match
+  the reference databases; only digit codes (6-24 digits) are accepted.
+- **Spoilage:** camera mode is single-scan — on a detection the overlay closes
+  and the normal reference-lookup flow opens the delivery or inventory-check
+  dialog for that product. **Inventory:** camera mode is continuous — scans
+  feed the normal scan queue (add/increment, Audit catalog, or Audit inventory
+  single-scan popup); the overlay stays open with the last result/qty from the
+  app's notice line, increments scan count, and the same barcode is ignored
+  while it remains in view (re-accepted only after leaving the frame for
+  ~0.9 s) so a stationary item cannot double-increment. Camera scanning uses
+  the normal online/offline queue and permissions; no new Worker API/schema
+  change was needed.
+- **Mobile layout:** compact sticky header with app nav pills and stats,
+  scan card with segmented mode toggle, large full-width blue **Scan with
+  camera** button, manual input + Enter row, search + mobile sort bar, stacked
+  two-column card list instead of the wide table (status/time/product/brand/
+  stock/location/source/UPC + inline category select in inventory), and a
+  fixed bottom action bar with horizontally scrollable thumb-friendly
+  actions (desktop still has the toolbar). Modals become bottom sheets with
+  single-column fields and 16px inputs (prevents iOS zoom); safe-area padding
+  for notches/home indicators; login card and audit/DB controls are
+  phone-sized. `apple-mobile-web-app-*`/viewport-fit meta tags added.
+- Tests/verification: real Chrome/WebKit-pipeline decode of an actual EAN-13
+  barcode PNG (normalized to UPC-A `036000291452`) through the WASM fallback
+  and through a mocked native `BarcodeDetector`; spoilage delivery modal and
+  inventory-check modal opened from camera scans; inventory continuous mode
+  incremented quantity once while holding the barcode 2.5 s; permission-denied
+  panel + **Try again**; cancel/Done cleanup; desktop screenshot checks show
+  the camera button absent and the original table layout intact.
 
 **Offline + local device backups:** both web apps are offline-capable (service
 worker shell cache plus `localStorage` state/catalogue snapshots). Offline
@@ -733,14 +788,17 @@ name in barcode-inventory shows up here automatically.
 | `spoilage.db` | Runtime spoilage entries (created on first use, git-ignored) |
 | `web/` | Unified Cloudflare Worker + D1 cloud apps (spoilage + inventory), offline PWA assets, sync API — live at https://spoiled-rotten.date; see `web/README.md` |
 | `web/public/outbox.js` | Shared offline outbox + device-label helper (classic script) |
-| `web/tests/` | Node test suite (`npm test`): per-field conflict logic, lookup mapping/parity, offline outbox |
+| `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
+| `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
+| `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
+| `web/tests/` | Node test suite (`npm test`, 32 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, camera mobile detection/normalization/error copy |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
 python3 -m unittest test_spoilage -v   # 32 offline tests
-cd web && npm test                     # 28 Node tests (fields/lookup/outbox + stage-one/throw-away report/recipients + sync mapping)
+cd web && npm test                     # 32 Node tests (fields/lookup/outbox/report + camera mobile/normalization)
 ```
 
 ## Notes & limits

@@ -253,7 +253,7 @@
         document.body.classList.remove("modal-open");
       }
       if (state.authed && el.scanInput && state.permissions && state.permissions.canWriteSpoilage) {
-        setTimeout(() => el.scanInput.focus(), 20);
+        focusScanInput(20);
       }
       scheduleActivityRefresh();
     } catch (err) {
@@ -514,6 +514,30 @@
         th.classList.remove("sorted");
       }
     }
+    updateMobileSort();
+  }
+
+  function populateMobileSort() {
+    if (!el.mobileSortSelect) return;
+    el.mobileSortSelect.textContent = "";
+    for (const col of COLUMNS) {
+      const opt = document.createElement("option");
+      opt.value = col.key;
+      opt.textContent = col.label;
+      el.mobileSortSelect.appendChild(opt);
+    }
+    updateMobileSort();
+  }
+
+  function updateMobileSort() {
+    if (!el.mobileSortSelect) return;
+    el.mobileSortSelect.value = state.sortCol;
+    if (el.mobileSortDirBtn) {
+      el.mobileSortDirBtn.textContent = state.sortDesc ? "↓" : "↑";
+      el.mobileSortDirBtn.setAttribute("aria-label",
+        state.sortDesc ? "Sorted descending — tap for ascending" : "Sorted ascending — tap for descending");
+      el.mobileSortDirBtn.title = state.sortDesc ? "Descending" : "Ascending";
+    }
   }
 
   function updateStats() {
@@ -526,7 +550,7 @@
       if (d >= 0 && d <= reportDays) expiring += 1;
     }
     el.stats.textContent =
-      `${state.entries.length} entries · ${units} units · ` +
+      `${state.entries.length} ${state.entries.length === 1 ? "entry" : "entries"} · ${units} ${units === 1 ? "unit" : "units"} · ` +
       `${expiring} expiring in next ${reportDays + 1} days · ${expired} expired`;
   }
 
@@ -571,20 +595,21 @@
       const stockText = thrown > 0
         ? `${remaining} (${thrown} thrown)` : String(e.quantity ?? 0);
       const cells = [
-        { text: e._status, className: "status-cell" },
-        { text: e.expiration_date },
-        { text: e.upc },
-        { text: e.title || "(unknown product)", className: e.title ? "" : "empty-title" },
-        { text: e.brand || "" },
-        { text: e.category || "" },
-        { text: stockText, className: "stock" },
-        { text: e.location || "backstock" },
-        { text: e.source_db || "" },
-        { text: formatLogged(e.recorded_at) },
+        { text: e._status, className: "status-cell", label: "" },
+        { text: e.expiration_date, label: "" },
+        { text: e.upc, label: "" },
+        { text: e.title || "(unknown product)", className: e.title ? "" : "empty-title", label: "" },
+        { text: e.brand || "", label: "" },
+        { text: e.category || "", label: "" },
+        { text: stockText, className: "stock", label: "Stock" },
+        { text: e.location || "backstock", label: "Location" },
+        { text: e.source_db || "", label: "Source" },
+        { text: formatLogged(e.recorded_at), label: "Logged" },
       ];
       for (const c of cells) {
         const td = document.createElement("td");
         if (c.className) td.className = c.className;
+        td.dataset.label = c.label || "";
         td.textContent = c.text;
         tr.appendChild(td);
       }
@@ -738,7 +763,7 @@
       flushOutbox();
       loadActivity();
     }
-    if (state.permissions && state.permissions.canWriteSpoilage) el.scanInput.focus();
+    if (state.permissions && state.permissions.canWriteSpoilage) focusScanInput(20);
   }
 
   function enterOfflineFromCache(cached) {
@@ -1819,7 +1844,24 @@
     el.scanBtn.addEventListener("click", onScanSubmit);
     el.scanInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
+      if (document.body.classList.contains("is-mobile")) {
+        el.scanInput.setAttribute("enterkeyhint", "search");
+      }
     });
+    if (el.cameraScanBtn) el.cameraScanBtn.addEventListener("click", openCameraScanner);
+    if (el.mobileSortSelect) {
+      el.mobileSortSelect.addEventListener("change", () => {
+        state.sortCol = el.mobileSortSelect.value;
+        state.sortDesc = false;
+        render();
+      });
+    }
+    if (el.mobileSortDirBtn) {
+      el.mobileSortDirBtn.addEventListener("click", () => {
+        state.sortDesc = !state.sortDesc;
+        render();
+      });
+    }
 
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
@@ -1881,6 +1923,7 @@
         }
         return;
       }
+      if (document.body.classList.contains("camera-open")) return;
       const tgt = ev.target;
       if (tgt === el.scanInput) {
         if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
@@ -1930,6 +1973,7 @@
       "editBtn", "deleteBtn", "throwBtn", "reportBtn", "refreshBtn",
       "sendEmailBtn", "recipientsBtn", "modeDeliveryBtn", "modeInventoryBtn", "scanModeHint",
       "redFlagBanner", "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
+      "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn",
       "searchInput", "notice", "entriesTable", "headRow",
       "entriesBody", "emptyState", "entryModal", "entryModalTitle",
       "entryProduct", "entryUpc", "entryForm", "entryDate", "entryQty",
@@ -1955,9 +1999,78 @@
     el.reportModal = $("reportModal");
   }
 
+  function isMobileUI() {
+    return document.body.classList.contains("is-mobile");
+  }
+
+  function focusScanInput(delay = 20) {
+    if (isMobileUI()) return; // phones use the big camera button; don't pop the keyboard
+    setTimeout(() => {
+      if (state.authed && el.scanInput && !el.scanInput.disabled) el.scanInput.focus();
+    }, delay);
+  }
+
+  function initMobileCamera() {
+    const CS = window.CameraScanner;
+    const mobile = Boolean(CS && typeof CS.isMobileDevice === "function" && CS.isMobileDevice());
+    if (mobile) {
+      document.documentElement.classList.add("is-mobile");
+      document.body.classList.add("is-mobile");
+      if (el.cameraScanBtn) {
+        el.cameraScanBtn.hidden = false;
+        el.cameraScanBtn.setAttribute("aria-label", "Open camera barcode scanner");
+      }
+      if (el.scanInput) {
+        el.scanInput.removeAttribute("autofocus");
+        if (document.activeElement === el.scanInput) el.scanInput.blur();
+      }
+    } else {
+      // Desktop: the camera-scan button must not exist at all.
+      document.documentElement.classList.remove("is-mobile");
+      document.body.classList.remove("is-mobile");
+      if (el.cameraScanBtn) {
+        el.cameraScanBtn.remove();
+        el.cameraScanBtn = null;
+      }
+    }
+  }
+
+  function openCameraScanner() {
+    if (!state.authed) return;
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot add spoilage entries.", true);
+      return;
+    }
+    if (state.lookingUp) {
+      notice("Still looking up the previous scan…", true);
+      return;
+    }
+    if (!window.CameraScanner || typeof window.CameraScanner.open !== "function") {
+      notice("Camera scanning is not available in this browser.", true);
+      return;
+    }
+    const inventoryMode = state.scanMode === "inventory";
+    window.CameraScanner.open({
+      title: inventoryMode ? "Scan for inventory check" : "Scan to add spoilage",
+      hint: inventoryMode
+        ? "Hold barcode in frame — next: shelf / backstock count"
+        : "Hold barcode in frame — next: date + units",
+      mode: "single",
+      onDetect: (code) => { handleCode(code); },
+      onClose: (reason) => {
+        if (reason !== "detected" && state.authed && !state.modal && el.scanInput) {
+          focusScanInput(30);
+        }
+      },
+    });
+  }
+
   async function init() {
     cacheElements();
     buildHeader();
+    initMobileCamera();
+    populateMobileSort();
     bindEvents();
     updateModeButtons();
     if ("serviceWorker" in navigator) {

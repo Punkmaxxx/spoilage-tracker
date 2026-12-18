@@ -373,6 +373,92 @@
   `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
+- **Mobile web camera barcode scanner + mobile UI redesign (web only)**
+  (2026-12-18) — both `/spoilage/` and `/inventory/` now expose a
+  **Scan with camera** button **only on mobile browsers** (Android/iOS UA,
+  iPadOS `Macintosh` + touch, `userAgentData.mobile`). Desktop detection
+  removes `#cameraScanBtn` from the DOM and none of the `body.is-mobile` CSS
+  applies; desktop tables/toolbars/modals/desktop Python apps were not
+  changed. Implementation:
+  - **`web/public/camera-scan.js`** (shared classic script, UMD-testable):
+    `isMobileDevice`, `isIOS`, `normalizeCode`, `formatError`, `canUseCamera`,
+    `CameraScanner.open/close/isOpen/setFeedback`. Overlay DOM injected on
+    demand: fixed full-screen `<video playsinline autoplay muted>` with
+    `facingMode: ideal environment` + ideal 1920×1080 (falls back to
+    `{video:true}`), centered rounded viewfinder + animated scan line, corner
+    brackets, status/last-scan/count, top X + Done/Cancel, optional **Light**
+    (torch via track capabilities/applyConstraints) and **Flip camera**
+    (enumerateDevices >1), Escape close, privacy note. `getUserMedia` is
+    called synchronously from the click gesture (iOS Safari requirement);
+    HTTPS/localhost guard; `NotAllowedError`/`SecurityError` recovery panel
+    with iPhone/iPad + Android permission steps, in-app-browser advice and
+    **Try again**; busy/missing/overconstrained/unsupported messages; errors
+    stop the stream and leave manual entry available. Closing stops all
+    tracks, clears `srcObject`, removes overlay, releases scroll lock.
+  - **Decoding:** ROI mapped from the viewfinder rect through `object-fit:
+    cover` into a ≤1280px offscreen canvas every ~120 ms. Uses native
+    `BarcodeDetector` when available with supported formats (Chrome/Edge
+    Android), else lazily loads self-hosted **`web/public/vendor/
+    barcode-detector.js`** (barcode-detector 3.2.6 IIFE) +
+    **`zxing_reader.wasm`** (zxing-wasm 3.1.9 reader, 937 KB, ZXing-C++ WASM)
+    with `prepareZXingModule({overrides.locateFile})` pointing at
+    `/vendor/zxing_reader.wasm` — covers iOS Safari/Firefox; licenses copied
+    to `public/vendor/LICENSE-barcode-detector.txt` and
+    `LICENSE-zxing-wasm.txt`. Formats:
+    UPC-A/E, EAN-13/8, Code128/39, ITF. `normalizeCode` strips spaces, accepts
+    6–24 digit retail values, and converts EAN-13 `0…` values to 12-digit
+    UPC-A (reference DB convention); nonnumeric/non-retail ignored. Raw frames
+    stay on-device; only barcode goes through existing flows.
+  - **App wiring:** `spoilage/app.js` single-scan → closes overlay then
+    `handleCode(code)` (delivery/inventory-check modal; permission + in-flight
+    lookup checks); `inventory/app.js` continuous mode for normal/Audit
+    catalog → `enqueueScan(code)` normal queue/outbox, overlay stays with
+    `notice()` feedback mirrored via `CameraScanner.setFeedback`; Audit
+    inventory is single-scan then units popup. Same code is not re-accepted
+    while it stays in the frame (`acceptedCode` held until absent for 0.9 s;
+    1.5 s per-code cooldown), different codes accepted immediately; scan
+    counter + vibration where supported. Mobile auto-focus of `#scanInput` is
+    skipped via `focusScanInput` so the keyboard does not cover the scan CTA.
+  - **Mobile UI redesign** (`web/public/camera-scan.css`, `body.is-mobile`
+    only; camera button has `hidden` by default and CSS also hides it on
+    desktop): sticky compact header with nav pills/stats/account links;
+    scanner card (segmented mode toggle → full-width blue **Scan with camera**
+    → manual input+Enter → hint); search + mobile sort row
+    (`#mobileSortSelect`/`#mobileSortDirBtn` shared `sortCol`/`sortDesc` state,
+    populated from `COLUMNS`); stacked two-column table cards for
+    `#entriesTable` (status/expires → product → brand/category → stock/
+    location → source/logged → UPC; inventory status/qty → title → brand/size
+    → category select → UPC/last scanned; desktop cell color overrides and
+    data-labels) instead of a 940px table; fixed bottom action bar
+    (`toolbar-actions` solid backdrop, horizontally scrollable/snap,
+    high-contrast enabled/disabled); bottom-sheet modals with single-column
+    fields and 16px inputs; audit/DB controls phone-sized; login card; safe
+    area insets; `viewport-fit=cover` +
+    `mobile-web-app-capable`/`apple-mobile-web-app-*` meta; stats grammar
+    (`1 unit`/`1 entry`). Desktop CSS unchanged.
+  - **Service worker v12:** `spoiled-rotten-shell-v12` network-first shell now
+    pre-caches `/camera-scan.js`, `/camera-scan.css`,
+    `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm` so the scanner
+    and WASM decoder work offline. No Worker JS/routes or D1 migration
+    changed (static assets only + `index.html` links/scripts/meta/buttons).
+  - **Verification:** Node `camera.test.mjs` 4 new tests (Android/iPhone/
+    iPadOS/Firefox/desktop detection, EAN13→UPC12 normalization, permission/
+    busy/missing copy, API surface) → `npm test` **32/32**. Local wrangler +
+    D1 browser checks in emulated iPhone/Android (390×844) and Linux desktop
+    (1280×900): real EAN-13 PNG decoded via the vendored WASM path to
+    `036000291452` and via a mocked native BarcodeDetector; spoilage delivery
+    modal and inventory-check modal opened; camera Cancel closes; permission-
+    denied panel shows iOS steps + Try again; inventory continuous mode
+    incremented Whole Milk qty once while held 2.5 s (status `… qty 1`),
+    Done closed overlay; desktop removes button, hidden mobile sort, tables
+    remain `<table>` 940px min-width. Production (mobile iPhone UA, logged
+    out login page): `body.is-mobile`, `#cameraScanBtn` present/unhidden,
+    direct overlay test decoded EAN-13 → `036000291452` using production WASM,
+    service worker installed `spoiled-rotten-shell-v12` containing camera +
+    vendor assets, offline reload served cached shell/login; production
+    desktop UA: button absent on both apps, tables unchanged. Deployed Worker
+    version: `531ae475-a84a-4452-b64b-79e2ee7311d7` (supersedes
+    `683b79f7-1712-42ba-9ecd-cdb5ec22d9cb`).
 - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -400,8 +486,8 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v11`, network-first online + cached
-  offline fallback), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v12`, network-first online + cached
+  offline fallback, camera/vendor assets pre-cached), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) via shared `/outbox.js`
@@ -451,17 +537,20 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (desktop↔D1 spoilage sync + network-first
-shell v11): `683b79f7-1712-42ba-9ecd-cdb5ec22d9cb` (supersedes
-`c8c9da6d-ed12-4cd7-b6e8-88c0760fcf62`; D1 migrations 0005, 0006, and 0007
+Current deployed Worker version (mobile camera scanner + mobile web redesign + network-first shell v12): `531ae475-a84a-4452-b64b-79e2ee7311d7` (supersedes
+`683b79f7-1712-42ba-9ecd-cdb5ec22d9cb`; D1 migrations 0005, 0006, and 0007
 applied remote; no new D1 migration needed — `client_key` existed from 0001).
-Tests: `cd web && npm test` (Node built-in test runner, 28 tests) plus
+Tests: `cd web && npm test` (Node built-in test runner, 32 tests) plus
 `python3 -m unittest test_spoilage` (32). Production verification after
-deploy: `/spoilage/` shell v11 hashes match local assets; `/api/expirations`
-returns 3 entries with thrown_away 24/12/0 and remaining_quantity 0/0/12;
-desktop↔D1 CLI sync idempotent (0 changes, 3 cloud entries); offline reload
-served cached shell. `client_key` is now actively set (desk-… on desktop,
-legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
+deploy: `/spoilage/` + `/inventory/` serve shell v12, camera assets + vendor
+decoder hashes match local (WASM `application/wasm`), mobile iPhone UA shows
+the camera button and decodes an EAN-13 PNG via production WASM to UPC-A
+`036000291452`, offline reload serves cached shell, desktop UA removes the
+camera button and keeps desktop tables; `/api/expirations` still returns 3
+entries with thrown_away 24/12/0 and remaining_quantity 0/0/12; desktop↔D1 CLI
+sync idempotent (0 changes, 3 cloud entries). `client_key` is actively set
+(desk-… on desktop, legacy adoption preserved ids 1/2; web row 3 still blank
+until its next sync).
 
 ## Files that matter
 
@@ -482,10 +571,12 @@ legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v11`, network-first online + cached offline fallback) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v12`, network-first online + cached offline fallback; pre-caches camera + vendor decoder/WASM) |
+| `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
+| `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 28 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields |
+| `web/tests/` | Node tests (`npm test`, 32 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, camera mobile detection/normalization/error copy |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
@@ -548,7 +639,8 @@ legacy adoption preserved ids 1/2; web row 3 still blank until its next sync).
   authenticated, Worker `BREVO_API_KEY` installed, dry-run + real send
   verified delivered/opened. Local `.brevo-api-key`/`.cloudflare-dns-token`
   remain for re-running `setup_brevo_domain.py` if DNS ever needs re-checking.
-- Optional camera barcode fallback on phones, PWA install manifest/icons,
-  structured per-device changelog, per-field recent-editor hints.
+- Mobile camera barcode scanner + mobile web redesign done (2026-12-18,
+  web-only); PWA install manifest/icons, structured per-device changelog,
+  per-field recent-editor hints remain nice-to-haves.
 - Keep refactoring lookup/category rule parity between Python and JS; run
   `cd web && npm test` and both Python suites when touching rules.

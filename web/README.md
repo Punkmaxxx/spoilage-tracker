@@ -5,8 +5,8 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 | URL | App |
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
-| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog & Audit inventory modes (own toolbar row), Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table |
+| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email; mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, Audit catalog & Audit inventory modes (own toolbar row), Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; mobile card/bottom-sheet layout |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -105,7 +105,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v11` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v12` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -357,12 +357,100 @@ last-write-wins (different fields merge; same field latest wins). D1 serializes
 writes; additive Sync Data never overwrites cloud values, and desktop
 sync uses `cloud_sync.py` with the same additive endpoints.
 
+**Mobile browser UI + camera barcode scanner (web only):**
+
+- **Detection / visibility:** `public/camera-scan.js` (`isMobileDevice`) checks
+  the UA for Android, iPhone/iPad/iPod, mobile/Mobi, Windows Phone etc., plus
+  iPadOS desktop-mode (`Macintosh` + `maxTouchPoints > 1`) and
+  `navigator.userAgentData.mobile`. When mobile, each app adds `is-mobile` to
+  `<html>/<body>` and unhides `#cameraScanBtn` (**Scan with camera**); on
+  desktop `initMobileCamera` removes that button from the DOM and none of the
+  `body.is-mobile` CSS applies. Desktop table/toolbar/modal layouts are
+  unchanged. No desktop Python app changes.
+- **Overlay (`CameraScanner.open`)**: full-screen fixed overlay with `<video
+  playsinline muted autoplay>` (`facingMode: ideal environment`, ideal
+  1920×1080 with a `video:true` fallback), centered rounded viewfinder +
+  animated scan line, title/hint/status/last-scan/count, **Done/Cancel** (X
+  also closes), **Light** torch toggle (only if the track reports
+  `capabilities.torch`), **Flip camera** (only if `enumerateDevices` lists >1
+  video input). `camera-open` locks background scroll; app modals (`z-index`
+  above the camera) pause the decode loop via `modal-open`. Escape closes when
+  no app modal is open. Closing stops every media track, clears `srcObject`,
+  removes the overlay and fires `onClose(reason)`; a single-scan detection
+  closes first then invokes `onDetect(code, meta)`.
+- **Camera permission / errors:** `getUserMedia` is called synchronously from
+  the camera-button click gesture (iOS Safari gesture requirement) and the
+  browser prompts for permission; HTTPS (or localhost) is required via
+  `isSecureContext` + `navigator.mediaDevices` checks. `NotAllowedError`/
+  `SecurityError` show a recovery panel with iPhone/iPad (aA/lock → Website
+  Settings → Camera → Allow, Safari settings) and Android (address-bar lock/
+  tune → Permissions → Camera) steps, in-app-browser advice, and **Try again**;
+  `NotFoundError`, `NotReadableError` (busy), `OverconstrainedError` and
+  insecure/unsupported contexts get their own messages. Errors stop the
+  stream, keep the manual barcode field available, and **Close** dismisses.
+- **Decoding:** ROI is mapped from the viewfinder rect through `object-fit:
+  cover` to the video frame, drawn to an offscreen canvas (≤1280px wide) every
+  ~120 ms and decoded with: native `BarcodeDetector` when present + supported
+  (Chrome/Edge Android), otherwise lazily loaded vendored
+  `BarcodeDetectionAPI` ponyfill (`/vendor/barcode-detector.js` + ZXing-C++
+  `/vendor/zxing_reader.wasm` via `prepareZXingModule({overrides.locateFile})`)
+  for iOS Safari/Firefox. Formats: `upc_a`, `upc_e`, `ean_13`, `ean_8`,
+  `code_128`, `code_39`, `itf`. `normalizeCode` trims spaces, requires 6–24
+  digits by default, and strips the GS1 leading `0` from `ean_13` values
+  (zero-prefixed UPC-A) to the 12-digit UPC-A used by the reference catalogue;
+  non-numeric/non-retail values are ignored. Raw camera frames never leave
+  the device; only the scanned barcode enters the existing flows.
+- **App integration:** `/spoilage/` opens the scanner in single mode — a
+  detection closes the overlay and calls `handleCode(code)`, which opens the
+  existing delivery popup or inventory-check modal (permissions/`lookingUp`
+  checked before opening; read-only accounts notice). `/inventory/` uses
+  continuous mode for normal scanning and Audit catalog: each detection goes
+  through `enqueueScan(code)` → normal scan queue/outbox → server/offline path,
+  while the overlay stays open and mirrors the app's `notice()` message in the
+  overlay status (e.g. `036000291452 — Whole Milk · qty 1`). Audit inventory
+  uses single mode and closes before the units-on-hand popup opens (unknown
+  UPCs notify). The same code is not re-accepted while it stays in the frame:
+  `acceptedCode` is held until it has been absent for ~0.9 s
+  (`SAME_CODE_ABSENT_MS`), with a 1.5 s per-code cooldown; a different barcode
+  scans immediately. Continuous mode increments the overlay scan counter.
+  Vibration fires where supported (`navigator.vibrate`). Camera scans use the
+  existing role checks, offline queue and conflict handling.
+- **Mobile layout redesign (`body.is-mobile` only):** sticky compact header
+  with pill nav links, title, stats and compact account links; full-width
+  scanner card (mode toggle → big blue **Scan with camera** → manual input +
+  Enter → hint), search field, mobile sort row (`#mobileSortSelect` +
+  `#mobileSortDirBtn` wired to the same `sortCol`/`sortDesc` state as the
+  desktop headers, populated from `COLUMNS` in both apps), stacked two-column
+  table cards (`#entriesTable` rendered as grid cards with `data-label` meta
+  and status color accents instead of a 940px horizontal table), fixed bottom
+  action bar (`toolbar-actions` horizontally scrollable/snap, solid backdrop,
+  distinct disabled styling), bottom-sheet modals with single-column fields
+  and 16px inputs (no iOS auto-zoom), larger touch targets, safe-area insets,
+  landing/login card styles, and `mobile-web-app-capable`/`apple-mobile-web-app-*`/
+  `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
+  skipped so the keyboard does not pop over the camera CTA; manual field still
+  works via tap/scan. Desktop CSS is untouched.
+- **Service worker:** shell cache `spoiled-rotten-shell-v12` pre-caches
+  `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
+  `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
+  camera scanner and WASM fallback work offline after the shell installs.
+- **Tests/verification:** `tests/camera.test.mjs` covers mobile UA/iPadOS/
+  desktop detection, EAN-13→UPC-A normalization, error copy, API surface.
+  Browser verification: real EAN-13 PNG decoded via the vendored WASM path to
+  UPC-A `036000291452` (and via a mocked native `BarcodeDetector`) with the
+  spoilage delivery modal and inventory-check modal opening; inventory
+  continuous scan incremented once (2.5 s held, status showed qty) then closed
+  with Done; cancel closes; permission-denied panel + Try again; iPhone and
+  Android emulation screenshots; desktop check confirms the button is removed
+  and the table stays a standard `<table>` (940px min-width).
+
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v11`
+  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v12`
   with **network-first** fetch so online devices always pick up new shell
-  assets immediately after a deploy, cache as offline fallback).
+  assets immediately after a deploy, cache as offline fallback; also caches
+  the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
   Each app also stores its last server state in `localStorage`:
   `spoilage_local_cache_v1`, `spoilage_catalog_v1` (full reference catalogue),
   `inventory_local_cache_v1` (per aisle database). Delivery check-in works
@@ -410,9 +498,11 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v11`, network-first + offline fallback; includes `/outbox.js`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v12`, network-first + offline fallback; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
-| `tests/` | Node test suite (`npm test`, 28 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs` |
+| `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
+| `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
+| `tests/` | Node test suite (`npm test`, 32 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs` |
 | `migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
@@ -450,7 +540,7 @@ Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (28 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (32 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -462,7 +552,9 @@ recipient helpers (`src/spoilage.js` red flags/7-day defaults/location
 normalization + `src/daily_email.js` 7-day text/HTML color tables, red-flag
 banner, recipient parsing/validation/report days, thrown-away remaining
 stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
-`report.test.mjs`). Python desktop suites live in the sibling repos
-(`python3 -m unittest test_spoilage` → 32 tests incl. cloud sync push/pull/
-conflict/tombstone/guard; `barcode-inventory`
+`report.test.mjs`), and the mobile camera scanner (`isMobileDevice` iPhone/
+Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
+copy, API surface — `camera.test.mjs`). Python desktop suites live in the
+sibling repos (`python3 -m unittest test_spoilage` → 32 tests incl. cloud sync
+push/pull/conflict/tombstone/guard; `barcode-inventory`
 `python3 -m unittest test_inventory` → 101 tests).

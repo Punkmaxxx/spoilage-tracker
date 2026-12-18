@@ -251,7 +251,7 @@
         state.editing = null;
         document.body.classList.remove("modal-open");
       }
-      if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+      if (state.authed && el.scanInput) focusScanInput(20);
       scheduleActivityRefresh();
       if (state.scanQueue.length && !state.scanning) processQueue();
       else if (state.authed && navigator.onLine && !state.offlineMode && !state.modal) {
@@ -276,6 +276,9 @@
     el.notice.textContent = message || "";
     el.notice.className = "notice" + (isError ? " error" : "");
     clearTimeout(noticeTimer);
+    if (message && window.CameraScanner && CameraScanner.isOpen && CameraScanner.isOpen()) {
+      CameraScanner.setFeedback(message, isError);
+    }
     if (message) noticeTimer = setTimeout(() => {
       el.notice.textContent = "";
       el.notice.className = "notice";
@@ -471,6 +474,30 @@
         th.classList.remove("sorted");
       }
     }
+    updateMobileSort();
+  }
+
+  function populateMobileSort() {
+    if (!el.mobileSortSelect) return;
+    el.mobileSortSelect.textContent = "";
+    for (const col of COLUMNS) {
+      const opt = document.createElement("option");
+      opt.value = col.key;
+      opt.textContent = col.label;
+      el.mobileSortSelect.appendChild(opt);
+    }
+    updateMobileSort();
+  }
+
+  function updateMobileSort() {
+    if (!el.mobileSortSelect) return;
+    el.mobileSortSelect.value = state.sortCol;
+    if (el.mobileSortDirBtn) {
+      el.mobileSortDirBtn.textContent = state.sortDesc ? "↓" : "↑";
+      el.mobileSortDirBtn.setAttribute("aria-label",
+        state.sortDesc ? "Sorted descending — tap for ascending" : "Sorted ascending — tap for descending");
+      el.mobileSortDirBtn.title = state.sortDesc ? "Descending" : "Ascending";
+    }
   }
 
   function updateDbSelect() {
@@ -489,8 +516,8 @@
   function updateStats() {
     const label = (state.databases.find((d) => d.slug === state.dbSlug) || {}).label || "—";
     el.stats.textContent =
-      `${label} · ${state.stats.products} products · ` +
-      `${state.stats.units} units · ${state.stats.identified} identified`;
+      `${label} · ${state.stats.products} ${state.stats.products === 1 ? "product" : "products"} · ` +
+      `${state.stats.units} ${state.stats.units === 1 ? "unit" : "units"} · ${state.stats.identified} identified`;
   }
 
   function updateActionButtons() {
@@ -728,7 +755,7 @@
     state.editing = null;
     document.body.classList.remove("modal-open");
     if (state.authed && state.queuedCurrent) scheduleQueuePoll(150);
-    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+    if (state.authed && el.scanInput) focusScanInput(20);
   }
 
   function categorySelectValue(category) {
@@ -1231,7 +1258,7 @@
         ? "Audit catalog mode ON — UPCs already in the current database are ignored (qty unchanged); new UPCs are added once and queued for lookup."
         : "Audit catalog mode OFF — normal scanning (existing quantities increment).");
     }
-    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+    if (state.authed && el.scanInput) focusScanInput(20);
   }
 
   function setInventoryAuditMode(flag, announce = true) {
@@ -1243,7 +1270,7 @@
         ? "Audit inventory mode ON — scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scan the next UPC to save and advance."
         : "Audit inventory mode OFF — normal scanning.");
     }
-    if (state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+    if (state.authed && el.scanInput) focusScanInput(20);
   }
 
   function resetAuditKeyRun() {
@@ -1262,7 +1289,7 @@
       state.editing = null;
       document.body.classList.remove("modal-open");
     }
-    if (focus && state.authed && el.scanInput) setTimeout(() => el.scanInput.focus(), 20);
+    if (focus && state.authed && el.scanInput) focusScanInput(20);
   }
 
   function openInventoryAuditPopup(product) {
@@ -1699,7 +1726,7 @@
     await loadState();
     flushOutbox();
     loadActivity();
-    el.scanInput.focus();
+    focusScanInput(20);
     scheduleQueuePoll(80);
   }
 
@@ -2109,7 +2136,7 @@
       state.dbSlug = el.dbSelect.value;
       state.selectedUpc = null;
       localStorage.setItem("inv_db_slug", state.dbSlug);
-      try { await loadState(state.dbSlug); el.scanInput.focus(); }
+      try { await loadState(state.dbSlug); focusScanInput(20); }
       catch (err) { notice(`Could not load database: ${err.message}`, true); }
     });
 
@@ -2182,7 +2209,24 @@
     el.scanBtn.addEventListener("click", onScanSubmit);
     el.scanInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
+      if (document.body.classList.contains("is-mobile")) {
+        el.scanInput.setAttribute("enterkeyhint", "search");
+      }
     });
+    if (el.cameraScanBtn) el.cameraScanBtn.addEventListener("click", openCameraScanner);
+    if (el.mobileSortSelect) {
+      el.mobileSortSelect.addEventListener("change", () => {
+        state.sortCol = el.mobileSortSelect.value;
+        state.sortDesc = false;
+        render();
+      });
+    }
+    if (el.mobileSortDirBtn) {
+      el.mobileSortDirBtn.addEventListener("click", () => {
+        state.sortDesc = !state.sortDesc;
+        render();
+      });
+    }
 
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
@@ -2213,7 +2257,7 @@
         closeModal();
         await loadState(res.database.slug);
         notice(`Created database "${res.database.label}".`);
-        el.scanInput.focus();
+        focusScanInput(20);
       } catch (err) {
         el.newDbError.textContent = (err && err.offline)
           ? "Creating a database needs a connection."
@@ -2265,6 +2309,7 @@
         }
         return;
       }
+      if (document.body.classList.contains("camera-open")) return;
       const tgt = ev.target;
       if (tgt === el.scanInput) {
         if (ev.key === "Enter") { ev.preventDefault(); onScanSubmit(); }
@@ -2304,6 +2349,82 @@
     });
   }
 
+  function isMobileUI() {
+    return document.body.classList.contains("is-mobile");
+  }
+
+  function focusScanInput(delay = 20) {
+    if (isMobileUI()) return; // phones use the camera button; don't pop the keyboard
+    setTimeout(() => {
+      if (state.authed && el.scanInput && !el.scanInput.disabled) el.scanInput.focus();
+    }, delay);
+  }
+
+  function initMobileCamera() {
+    const CS = window.CameraScanner;
+    const mobile = Boolean(CS && typeof CS.isMobileDevice === "function" && CS.isMobileDevice());
+    if (mobile) {
+      document.documentElement.classList.add("is-mobile");
+      document.body.classList.add("is-mobile");
+      if (el.cameraScanBtn) {
+        el.cameraScanBtn.hidden = false;
+        el.cameraScanBtn.setAttribute("aria-label", "Open camera barcode scanner");
+      }
+      if (el.scanInput) {
+        el.scanInput.removeAttribute("autofocus");
+        if (document.activeElement === el.scanInput) el.scanInput.blur();
+      }
+    } else {
+      // Desktop: the camera-scan button must not exist at all.
+      document.documentElement.classList.remove("is-mobile");
+      document.body.classList.remove("is-mobile");
+      if (el.cameraScanBtn) {
+        el.cameraScanBtn.remove();
+        el.cameraScanBtn = null;
+      }
+    }
+  }
+
+  function openCameraScanner() {
+    if (!state.authed) return;
+    if (!state.dbSlug) {
+      notice("Create or select a database first.", true);
+      return;
+    }
+    if (!window.CameraScanner || typeof window.CameraScanner.open !== "function") {
+      notice("Camera scanning is not available in this browser.", true);
+      return;
+    }
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (state.inventoryAuditMode && !perms.canAuditInventory) {
+      notice("Your permission level cannot use Audit inventory mode.", true);
+      return;
+    }
+    if (state.role === "readonly" && !state.auditMode && !state.inventoryAuditMode) {
+      notice("Read-only accounts can only scan in Audit catalog mode (shelf audit).", true);
+      return;
+    }
+    if (!state.auditMode && !state.inventoryAuditMode && !perms.canWriteInventory) {
+      notice("Your permission level cannot add inventory — turn on Audit catalog mode to scan.", true);
+      return;
+    }
+    const single = state.inventoryAuditMode;
+    const hint = single
+      ? "Hold barcode in frame — next: units on hand"
+      : (state.auditMode
+        ? "Audit catalog: new UPCs added once; existing ignored"
+        : "Hold barcode in frame; scans add up — tap Done");
+    window.CameraScanner.open({
+      title: single ? "Audit units on hand" : (state.auditMode ? "Audit catalog" : "Scan for inventory"),
+      hint,
+      mode: single ? "single" : "continuous",
+      onDetect: (code) => { enqueueScan(code); },
+      onClose: (reason) => {
+        if (reason !== "detected" && state.authed) focusScanInput(30);
+      },
+    });
+  }
+
   function cacheElements() {
     const ids = [
       "loginView", "loginForm", "loginUsername", "loginPassword", "loginError",
@@ -2313,6 +2434,7 @@
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
       "headRow", "entriesBody", "emptyState",
@@ -2339,6 +2461,8 @@
   async function init() {
     cacheElements();
     buildHeader();
+    initMobileCamera();
+    populateMobileSort();
     bindEvents();
     setAuditMode(false, false);
     setInventoryAuditMode(false, false);
