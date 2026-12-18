@@ -146,8 +146,21 @@ label { font-size: 13px; color: var(--text); }
   gap: 8px 10px;
   margin-bottom: 4px;
 }
-.toolbar-group { display: flex; align-items: center; gap: 8px; }
+.toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.toolbar-label { font-size: 13px; color: var(--secondary); font-weight: 600; }
+.toolbar.audit-row { margin-top: 0; margin-bottom: 6px; }
+.btn.sync-data-btn { font-weight: 700; color: var(--accent); }
+.btn.sync-data-btn:hover { background: var(--accent-soft, #e8f0ff); }
+.sync-data-card { width: min(640px, 100%); }
+.sync-options { display: flex; flex-direction: column; gap: 9px; margin: 10px 0 6px; }
+.sync-option { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 14px; }
+.sync-option input { margin: 3px 0 0; flex: none; }
+.sync-option span { display: block; }
+.sync-option strong { display: block; color: var(--text); }
+.sync-option small { display: block; color: var(--secondary); line-height: 1.35; margin-top: 1px; }
+.sync-info { margin: 6px 0 2px; }
+.sync-status { min-height: 18px; margin: 8px 0 2px; font-size: 13px; color: var(--text); white-space: pre-wrap; }
 .toolbar-actions select, .toolbar-actions input { min-height: 34px; }
 .export-group { display: flex; gap: 6px; }
 

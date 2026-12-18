@@ -14,10 +14,13 @@
 | **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
-## Current state (handoff snapshot — 2026-12-16)
+## Current state (handoff snapshot — 2026-12-17)
 
 - Working tree clean on `main`; `README.md` + `web/README.md` + this HANDOFF
   describe the unified cloud apps.
+- **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
+  app, and shared D1 database — is meant for multiple employees at once.
+  Every change must be safe for concurrent writes and timely refresh.
 - `python3 -m unittest test_spoilage`: **25 offline tests**; desktop GUI
   verified under Xvfb historically.
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
@@ -54,6 +57,24 @@
     GitHub Actions workflow). Clear/delete DB and delete product prune queue
     markers. Label rename keeps the same slug, so queue entries follow
     automatically.
+  - **Sync Data + multi-user backend** (2026-12-17): toolbar audit buttons
+    moved to a second `.toolbar.audit-row` below database selector; top row has
+    **Sync Data** button + `#syncDataModal` (merge/push/pull/wipe; additive
+    cache push via `/api/sync/inventory/add` in 80-row batches, pull via
+    `/api/sync/inventory/export`, wipe rebuilds localStorage snapshots from
+    cloud after confirm; info line; SW cache `spoiled-rotten-shell-v6`).
+    `src/sync.js` adds `handleSyncInventoryExport` and
+    `handleSyncInventoryAdd` (INSERT OR IGNORE / ON CONFLICT DO NOTHING only;
+    never overwrites existing rows/quantities; concurrency-safe). `src/index.js`
+    routes both; `inventory_products.js` `handleScan` now uses one atomic
+    `INSERT ... ON CONFLICT DO UPDATE` (normal scans increment atomically;
+    audit scans conditional `WHERE deleted=1` upsert + ignored response on
+    concurrent active row) after local concurrency tests passed two parallel
+    scans (qty 2) and one-added/one-ignored audit race. Web `/inventory/`
+    auto-refresh is verified 30s (new remote item appeared in 7s test phase);
+    spoilage web also auto-refreshes 30s and skips open modals/hidden tabs.
+    Deployed Worker Version `bf915245-6115-409b-b0ec-fb9aaf1006c0`;
+    live Sync Data layout/modal smoke passed; temp prod DBs cleaned.
   - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -81,7 +102,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v5`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v6`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) replayed with idempotent
@@ -168,8 +189,12 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`.
 
 ## Next steps / ideas
 
-- Desktop Python ↔ D1 bidirectional sync adapter (outbox + change feed) for
-  inventory and spoilage; local SQLite remains the offline copy.
+- Desktop Python auto-sync/outbox daemon every 30-60s (manual Sync Data
+  additive push/pull/merge + backed-up wipe-refresh now exists in
+  `barcode-inventory/cloud_sync.py`); local SQLite remains the offline copy.
+  Desktop needs a live pull loop + conflict notices for same-field edits.
+- Multi-user follow-ups: employee/device attribution + audit history, conflict
+  UI/optimistic version checks, per-user quotas if the team grows.
 - Point daily email/report at D1 and authenticate `spoiled-rotten.date` in
   Brevo (SPF/DKIM) now that the domain exists.
 - Optional camera barcode fallback on phones, PWA install manifest/icons,

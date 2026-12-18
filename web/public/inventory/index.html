@@ -44,10 +44,9 @@
         <select id="dbSelect" aria-label="Inventory database"></select>
         <button id="newDbBtn" class="btn" type="button">+ New database</button>
         <button id="manageDbBtn" class="btn" type="button">Manage databases…</button>
+        <button id="syncDataBtn" class="btn sync-data-btn" type="button" title="Sync local catalog copy with the cloud catalog: add local new items, bring cloud new items, merge both ways, or wipe local and refresh from cloud">Sync Data</button>
       </div>
       <div class="toolbar-actions">
-        <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup">Audit catalog</button>
-        <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="editBtn" class="btn" type="button" disabled>Edit product…</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
         <button id="addCatBtn" class="btn" type="button">+ Add category</button>
@@ -56,6 +55,14 @@
           <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
           <button id="exportJsonBtn" class="btn" type="button">Export JSON</button>
         </div>
+      </div>
+    </div>
+    <div class="toolbar audit-row">
+      <div class="toolbar-group">
+        <span class="toolbar-label">Audit modes:</span>
+        <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup">Audit catalog</button>
+        <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
+        <span class="hint">Audit catalog ignores existing UPCs · Audit inventory opens a units-on-hand popup</span>
       </div>
     </div>
 
@@ -202,6 +209,31 @@
       <p class="hint">Press Enter to save · auto-saves in 5 seconds · scanning next UPC saves &amp; advances</p>
       <div class="modal-buttons">
         <button id="inventoryAuditSave" type="button" class="btn primary">Save (Enter)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sync Data modal -->
+  <div id="syncDataModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="syncDataTitle">
+    <div class="modal-card card sync-data-card">
+      <h2 id="syncDataTitle">Sync Data</h2>
+      <p class="hint">How do you want to sync this browser's local catalog copy with the cloud catalog?</p>
+      <div class="sync-options">
+        <label class="sync-option"><input type="radio" name="syncMode" value="merge" checked>
+          <span><strong>Merge both ways (recommended)</strong><small>Add local new items to cloud AND bring cloud new items into local. Existing items are never overwritten; cloud quantities are untouched.</small></span></label>
+        <label class="sync-option"><input type="radio" name="syncMode" value="push">
+          <span><strong>Add local new items to cloud only</strong><small>Upload cached items/databases missing from the cloud. Existing cloud items and quantities are not changed.</small></span></label>
+        <label class="sync-option"><input type="radio" name="syncMode" value="pull">
+          <span><strong>Bring cloud new items into local only</strong><small>Download items/databases scanned on another device that are missing from your local copy. Existing local items and quantities are not changed.</small></span></label>
+        <label class="sync-option"><input type="radio" name="syncMode" value="wipe">
+          <span><strong>Wipe local &amp; refresh from cloud</strong><small>Discard this browser's local cache/unsynced changes, then completely replace the local copy with the cloud catalog (recovery/corruption). Cloud data is untouched.</small></span></label>
+      </div>
+      <div id="syncDataInfo" class="hint sync-info"></div>
+      <div id="syncDataError" class="error" role="alert"></div>
+      <div id="syncDataStatus" class="sync-status" aria-live="polite"></div>
+      <div class="modal-buttons">
+        <button id="syncDataCancel" type="button" class="btn">Close</button>
+        <button id="syncDataRun" type="button" class="btn primary">Run Sync</button>
       </div>
     </div>
   </div>

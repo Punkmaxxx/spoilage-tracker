@@ -155,6 +155,12 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/sync/inventory" && method === "POST") {
     return sync.handleSyncInventory(request, env);
   }
+  if (path === "/api/sync/inventory/export" && method === "GET") {
+    return sync.handleSyncInventoryExport(env);
+  }
+  if (path === "/api/sync/inventory/add" && method === "POST") {
+    return sync.handleSyncInventoryAdd(request, env);
+  }
 
   return apiError("not_found", "API route not found.", 404);
 }

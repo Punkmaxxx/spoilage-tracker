@@ -56,6 +56,7 @@
   let queuePollBusy = false;
   let inventoryAudit = null;
   let auditKeyRun = { lastT: 0, digits: [], startValue: "", scanner: false, scannerDigits: [] };
+  let syncBusy = false;
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -511,7 +512,7 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal]) {
       if (m) m.classList.add("hidden");
     }
     state.modal = null;
@@ -1249,6 +1250,323 @@
     notice("Offline — using local backup copy.");
   }
 
+  // -----------------------------------------------------------------------
+  // Sync Data (local copy <-> cloud catalog; additive safe merges)
+  // -----------------------------------------------------------------------
+  function calcSyncStats(products) {
+    let identified = 0;
+    let units = 0;
+    for (const p of products || []) {
+      if (p.lookup_status === "found" || p.title || p.brand) identified += 1;
+      units += Number(p.quantity_on_hand || 0);
+    }
+    return { products: (products || []).length, identified, units };
+  }
+
+  function normalizeCloudProduct(p) {
+    const out = {
+      db_slug: p.db_slug,
+      upc: String(p.upc),
+      quantity_on_hand: Number(p.quantity_on_hand || 0),
+      lowest_price: (p.lowest_price === null || p.lowest_price === undefined || p.lowest_price === "") ? null : Number(p.lowest_price),
+      highest_price: (p.highest_price === null || p.highest_price === undefined || p.highest_price === "") ? null : Number(p.highest_price),
+      lookup_status: p.lookup_status === "found" ? "found" : "not_found",
+      lookup_sources: p.lookup_sources || "",
+      last_scanned_at: p.last_scanned_at || "",
+      created_at: p.created_at || "",
+      updated_at: p.updated_at || "",
+      rev: Number(p.rev || 0),
+    };
+    for (const f of ["title", "brand", "manufacturer", "description", "category",
+      "gpc_category", "size", "model", "color", "image_url", "currency",
+      "serving_size", "allergens", "ingredients", "nutriments"]) {
+      out[f] = p[f] === null || p[f] === undefined ? "" : String(p[f]);
+    }
+    return out;
+  }
+
+  function collectLocalSyncPayload() {
+    if (state.dbSlug) cacheState(state.dbSlug);
+    const map = readLocal(CACHE_KEY, {});
+    const dbMap = new Map();
+    const prodMap = new Map();
+    const cats = new Set();
+    for (const [slug, snap] of Object.entries(map)) {
+      if (!snap || typeof snap !== "object") continue;
+      for (const d of snap.databases || []) {
+        if (d && d.slug) dbMap.set(d.slug, { slug: d.slug, label: d.label || d.slug, sort_order: d.sort_order || 0 });
+      }
+      for (const c of snap.categories || []) if (c) cats.add(String(c));
+      for (const p of snap.products || []) {
+        if (!p || !p.upc) continue;
+        const db = p.db_slug || snap.db_slug || slug;
+        if (!db) continue;
+        prodMap.set(`${db}|${p.upc}`, { ...p, db_slug: db, upc: String(p.upc) });
+      }
+    }
+    if (state.dbSlug) {
+      for (const d of state.databases || []) {
+        if (d && d.slug) dbMap.set(d.slug, { slug: d.slug, label: d.label || d.slug, sort_order: d.sort_order || 0 });
+      }
+      for (const c of state.categories || []) if (c) cats.add(String(c));
+      for (const p of state.products || []) {
+        if (!p || !p.upc) continue;
+        prodMap.set(`${state.dbSlug}|${p.upc}`, { ...p, db_slug: state.dbSlug, upc: String(p.upc) });
+      }
+    }
+    return {
+      databases: [...dbMap.values()],
+      categories: [...cats],
+      products: [...prodMap.values()],
+    };
+  }
+
+  async function postLocalAdditions(payload) {
+    const products = payload.products || [];
+    const chunks = [];
+    for (let i = 0; i < products.length; i += 80) chunks.push(products.slice(i, i + 80));
+    if (!chunks.length) chunks.push([]);
+    const totals = { databases_added: 0, databases_skipped: 0, categories_added: 0, products_added: 0, products_skipped: 0 };
+    for (let i = 0; i < chunks.length; i += 1) {
+      const res = await api("/api/sync/inventory/add", {
+        method: "POST",
+        body: {
+          databases: i === 0 ? payload.databases : [],
+          categories: i === 0 ? payload.categories : [],
+          products: chunks[i],
+        },
+      });
+      for (const key of Object.keys(totals)) totals[key] += Number(res[key] || 0);
+    }
+    return totals;
+  }
+
+  async function syncPushLocal() {
+    const payload = collectLocalSyncPayload();
+    return postLocalAdditions(payload);
+  }
+
+  function mergeCloudIntoCache(cloud) {
+    const dbs = cloud.databases || [];
+    const cats = cloud.categories || [];
+    const cloudProducts = cloud.products || [];
+    if (state.dbSlug) cacheState(state.dbSlug);
+    const map = readLocal(CACHE_KEY, {});
+    const bySlug = {};
+    for (const cp of cloudProducts) {
+      if (!cp || !cp.db_slug || !cp.upc) continue;
+      (bySlug[cp.db_slug] = bySlug[cp.db_slug] || []).push(cp);
+    }
+    let addedProducts = 0;
+    let addedDbs = 0;
+    let addedCats = 0;
+    for (const d of dbs) {
+      const slug = d.slug;
+      if (!slug) continue;
+      let snap = map[slug];
+      if (!snap) {
+        snap = { databases: [], categories: [], db_slug: slug, products: [], stats: { products: 0, identified: 0, units: 0 }, ts: Date.now() };
+        map[slug] = snap;
+        addedDbs += 1;
+      }
+      if (!Array.isArray(snap.products)) snap.products = [];
+      const have = new Set(snap.products.map((p) => p.upc));
+      for (const cp of bySlug[slug] || []) {
+        const prod = normalizeCloudProduct(cp);
+        if (!have.has(prod.upc)) {
+          snap.products.push(prod);
+          have.add(prod.upc);
+          addedProducts += 1;
+        }
+      }
+      snap.databases = dbs;
+      snap.categories = cats;
+      snap.db_slug = slug;
+      snap.stats = calcSyncStats(snap.products);
+      snap.ts = Date.now();
+    }
+    writeLocal(CACHE_KEY, map);
+    if (state.dbSlug && map[state.dbSlug]) {
+      const snap = map[state.dbSlug];
+      const have = new Set(state.products.map((p) => p.upc));
+      for (const p of snap.products) {
+        if (!have.has(p.upc)) {
+          state.products.push(p);
+          have.add(p.upc);
+        }
+      }
+      const dbBySlug = new Map((state.databases || []).map((d) => [d.slug, d]));
+      for (const d of dbs) {
+        if (d && d.slug && !dbBySlug.has(d.slug)) {
+          state.databases.push(d);
+          dbBySlug.set(d.slug, d);
+        }
+      }
+      const catSet = new Set(state.categories || []);
+      for (const c of cats) {
+        if (c && !catSet.has(c)) {
+          state.categories.push(c);
+          catSet.add(c);
+          addedCats += 1;
+        }
+      }
+      recomputeStats();
+      updateDbSelect();
+      render();
+      cacheState(state.dbSlug);
+    }
+    return {
+      databases_seen: dbs.length,
+      databases_added: addedDbs,
+      categories_added: addedCats,
+      products_added: addedProducts,
+      products_skipped: Math.max(0, cloudProducts.length - addedProducts),
+    };
+  }
+
+  async function syncPullLocal(cloud) {
+    const data = cloud || await api("/api/sync/inventory/export");
+    return mergeCloudIntoCache(data);
+  }
+
+  async function syncWipeRefresh() {
+    const cloud = await api("/api/sync/inventory/export");
+    const dbs = cloud.databases || [];
+    const cats = cloud.categories || [];
+    const cloudProducts = cloud.products || [];
+    const oldMap = readLocal(CACHE_KEY, {});
+    const oldSlugs = new Set(Object.keys(oldMap));
+    const bySlug = {};
+    for (const cp of cloudProducts) {
+      if (!cp || !cp.db_slug || !cp.upc) continue;
+      (bySlug[cp.db_slug] = bySlug[cp.db_slug] || []).push(cp);
+    }
+    const map = {};
+    const active = new Set();
+    for (const d of dbs) {
+      if (!d.slug) continue;
+      active.add(d.slug);
+      const products = (bySlug[d.slug] || []).map(normalizeCloudProduct);
+      map[d.slug] = {
+        databases: dbs, categories: cats, db_slug: d.slug,
+        products, stats: calcSyncStats(products), ts: Date.now(),
+      };
+    }
+    writeLocal(CACHE_KEY, map);
+    saveOutbox([]);
+    setOffline(false);
+    state.databases = dbs;
+    state.categories = cats;
+    const wanted = dbs.some((d) => d.slug === state.dbSlug) ? state.dbSlug : ((dbs[0] && dbs[0].slug) || "");
+    state.dbSlug = wanted;
+    if (wanted) localStorage.setItem("inv_db_slug", wanted);
+    let removed = 0;
+    for (const slug of oldSlugs) if (!active.has(slug)) removed += 1;
+    if (wanted) {
+      if (!(await loadState(wanted))) {
+        state.products = [];
+        updateDbSelect();
+        render();
+      }
+    } else {
+      state.products = [];
+      recomputeStats();
+      updateDbSelect();
+      render();
+    }
+    return {
+      databases_replaced: dbs.length,
+      products_imported: cloudProducts.length,
+      categories_loaded: cats.length,
+      local_dbs_removed: removed,
+    };
+  }
+
+  async function prepareLocalForSync() {
+    if (!navigator.onLine) throw new Error("Sync Data needs an internet connection.");
+    await flushOutbox();
+    if (outbox().length) throw new Error("Some offline changes are still pending; reconnect and try again before syncing.");
+    if (state.dbSlug) cacheState(state.dbSlug);
+  }
+
+  function summarizeSyncResult(mode, res) {
+    if (mode === "push") {
+      return `Push complete: ${res.products_added || 0} new product(s) added to cloud, ${res.products_skipped || 0} already present/skipped; ${res.databases_added || 0} new database(s), ${res.categories_added || 0} category(ies) added; ${res.databases_skipped || 0} database(s) already existed.`;
+    }
+    if (mode === "pull") {
+      return `Pull complete: ${res.products_added || 0} cloud product(s) added locally, ${res.products_skipped || 0} already present/skipped; ${res.databases_added || 0} new database(s), ${res.categories_added || 0} category(ies) added.`;
+    }
+    if (mode === "merge") {
+      const p = res.push || {};
+      const l = res.pull || {};
+      return `Merge complete: pushed ${p.products_added || 0} local new product(s) to cloud (${p.products_skipped || 0} skipped), pulled ${l.products_added || 0} cloud new product(s) locally (${l.products_skipped || 0} skipped); databases added: cloud +${p.databases_added || 0}, local +${l.databases_added || 0}; categories added: cloud +${p.categories_added || 0}, local +${l.categories_added || 0}.`;
+    }
+    return `Wipe local & refresh complete: ${res.databases_replaced || 0} database(s) and ${res.products_imported || 0} product(s) loaded from cloud; categories: ${res.categories_loaded || 0}; ${res.local_dbs_removed || 0} extra local cached DB(s) removed.`;
+  }
+
+  function updateSyncDataInfo() {
+    if (!el.syncDataInfo) return;
+    const map = readLocal(CACHE_KEY, {});
+    const slugs = new Set(Object.keys(map));
+    if (state.dbSlug) slugs.add(state.dbSlug);
+    let cachedProducts = 0;
+    for (const snap of Object.values(map)) cachedProducts += (snap.products || []).length;
+    const pending = outbox().length;
+    const net = navigator.onLine ? "online" : "offline";
+    el.syncDataInfo.textContent = `Cloud: ${net} · local backup: ${slugs.size} database(s), ${cachedProducts} cached product(s) · pending offline ops: ${pending}`;
+  }
+
+  function openSyncDataModal() {
+    state.modal = "syncData";
+    el.syncDataError.textContent = "";
+    el.syncDataStatus.textContent = "";
+    const mergeRadio = document.querySelector('input[name="syncMode"][value="merge"]');
+    if (mergeRadio) mergeRadio.checked = true;
+    updateSyncDataInfo();
+    showModal(el.syncDataModal);
+  }
+
+  async function runSyncData() {
+    if (syncBusy) return;
+    const picked = document.querySelector('input[name="syncMode"]:checked');
+    const mode = picked ? picked.value : "merge";
+    if (mode === "wipe" && !window.confirm("Wipe this browser's local backup and unsynced changes, then completely replace the local copy with the cloud catalog? Cloud data is not affected.")) {
+      return;
+    }
+    syncBusy = true;
+    el.syncDataRun.disabled = true;
+    el.syncDataError.textContent = "";
+    el.syncDataStatus.textContent = "Syncing…";
+    try {
+      let res;
+      if (mode === "push") {
+        await prepareLocalForSync();
+        res = await syncPushLocal();
+      } else if (mode === "pull") {
+        res = await syncPullLocal();
+      } else if (mode === "merge") {
+        await prepareLocalForSync();
+        const push = await syncPushLocal();
+        const pull = await syncPullLocal();
+        res = { push, pull };
+      } else {
+        res = await syncWipeRefresh();
+      }
+      const summary = summarizeSyncResult(mode, res);
+      el.syncDataStatus.textContent = summary;
+      updateSyncDataInfo();
+      notice("Sync Data — " + summary);
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : String(err);
+      el.syncDataError.textContent = msg;
+      el.syncDataStatus.textContent = "";
+      notice(`Sync Data failed: ${msg}`, true);
+    } finally {
+      syncBusy = false;
+      el.syncDataRun.disabled = false;
+    }
+  }
+
   function bindEvents() {
     el.loginForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -1284,6 +1602,9 @@
       setTimeout(() => el.newDbLabel.focus(), 30);
     });
     el.manageDbBtn.addEventListener("click", openManageModal);
+    el.syncDataBtn.addEventListener("click", openSyncDataModal);
+    el.syncDataCancel.addEventListener("click", closeModal);
+    el.syncDataRun.addEventListener("click", runSyncData);
 
     el.auditBtn.addEventListener("click", () => setAuditMode(!state.auditMode));
     el.inventoryAuditBtn.addEventListener("click", () => setInventoryAuditMode(!state.inventoryAuditMode));
@@ -1410,7 +1731,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -1466,8 +1787,9 @@
   function cacheElements() {
     const ids = [
       "loginView", "loginForm", "loginPassword", "loginError",
-      "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn",
+      "appView", "stats", "logoutBtn", "dbSelect", "newDbBtn", "manageDbBtn", "syncDataBtn",
       "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
       "headRow", "entriesBody", "emptyState",
       "productModal", "productModalTitle", "productModalUpc", "productModalMeta",

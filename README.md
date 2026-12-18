@@ -79,9 +79,16 @@ One Cloudflare Worker + D1 backend now serves both apps:
   catalog toggle** (ignore existing UPCs with no qty/lookup change; add new
   UPCs once), **Audit inventory toggle** (per-item units-on-hand popup,
   prefilled absolute stock, Enter or 5-second auto-save, scan next UPC to save
-  and advance), database management (new/rename/copy/clear/delete), export.
-  Switching/creating databases never drops a lookup backlog; audit modes stay
-  active across database switches.
+  and advance), **Sync Data modal** (add local new items to cloud, bring cloud
+  new items into local, merge both ways additive-only, or wipe local backup
+  and refresh from cloud), database management (new/rename/copy/clear/delete),
+  export. Audit buttons sit on their own row below the database selector; Sync
+  Data is on the top toolbar row. Switching/creating databases never drops a
+  lookup backlog; audit modes stay active across database switches.
+  **Multi-user rule:** the whole system (inventory + spoilage + D1) is meant
+  for multiple employees at once; web apps auto-refresh cloud state every 30s
+  and cloud scans use atomic upserts/additive sync so concurrent writes do not
+  collide or overwrite each other.
 - **`/`** — landing page linking both apps. Both share the same login session,
   database, and reference catalogue (the `reference_products` view reads the
   active inventory databases, so inventory additions are immediately available

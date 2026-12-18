@@ -6,7 +6,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
 | `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog & Audit inventory modes, online lookup, inline category picker in the main table |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog & Audit inventory modes (own toolbar row), Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -62,6 +62,8 @@ POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups
 POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
+POST   /api/sync/inventory/add          additive-only Sync Data push (missing DBs/categories/products; never overwrites)
+GET    /api/sync/inventory/export       active catalog snapshot (databases + categories + products + rev) for Sync Data pull
 ```
 
 Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
@@ -95,7 +97,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v5`. **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v6`. **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -124,6 +126,37 @@ POST /api/sync/inventory             bulk upsert snapshot {databases, categories
 files into `/api/sync/inventory` (used to seed production; also usable as a
 local backup uploader).
 
+## Sync Data and multi-user operation
+
+**Layout:** top toolbar row = Database selector, `+ New database`,
+`Manage databases…`, **Sync Data**; a second `.toolbar.audit-row` below it
+holds the audit mode buttons (`Audit catalog`, `Audit inventory`).
+
+**Sync Data modal (`#syncDataModal`, `state.modal === "syncData"`):**
+- **Merge both ways (default):** flush pending outbox → additive push of local
+  cached additions → pull cloud new items into local cache/current table.
+- **Add local new items to cloud only:** `POST /api/sync/inventory/add`,
+  batches of 80 cached products; existing cloud rows/quantities are untouched.
+- **Bring cloud new items into local only:** `GET /api/sync/inventory/export`;
+  adds missing products/databases/categories to `localStorage` snapshots and
+  the current table without removing local-only rows.
+- **Wipe local & refresh from cloud:** confirmation required; discards local
+  cache/outbox and rebuilds all cached database snapshots from the active cloud
+  export, then reloads the current database. Cloud is never modified.
+- Info line shows online state, cached database/product counts and pending
+  outbox ops; errors are shown in the modal and notices section.
+
+**Concurrency/refresh behaviour:** inventory and spoilage web apps auto-refresh
+from D1 every 30 seconds when authenticated, tab visible and no modal open
+(inventory also waits for scan queue/lookup busy to drain). Cloud scans use an
+atomic `INSERT ... ON CONFLICT DO UPDATE` on `inventory_products`, so two
+employees scanning the same brand-new UPC simultaneously produce quantity 2
+with no UNIQUE failure/lost count; audit scans use a conditional upsert and
+one concurrent audit add is ignored. Product PATCH writes are field-level
+last-write-wins (different fields merge; same field latest wins). D1 serializes
+writes; additive Sync Data never overwrites cloud values, and desktop
+sync uses `cloud_sync.py` with the same additive endpoints.
+
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
@@ -137,9 +170,10 @@ local backup uploader).
   outbox replays with its original `op_id`, then state refreshes from D1.
 - Logging out clears that device's cached data and outbox.
 - `Export JSON` gives a manual full snapshot; the desktop Python apps remain
-  local-first SQLite copies (local backups are their own files). They are not
-  yet wired for automatic two-way sync, but the change feed plus idempotent
-  mutation endpoints are ready for a desktop sync adapter.
+  local-first SQLite copies (local backups are their own files). Desktop
+  `barcode-inventory` now has **Sync Data** manual additive push/pull/merge and
+  backed-up wipe-refresh via the endpoints above (`cloud_sync.py`, git-ignored
+  `cloud-sync.json`), but does not yet auto-poll cloud changes every 30s.
 
 ## Layout
 
@@ -152,9 +186,9 @@ local backup uploader).
 | `src/inventory_products.js` | scan / edit / delete / relookup + per-database lookup queue drain |
 | `src/lookup.js` | lookup providers, inference, measures, brand normalization |
 | `src/catalog.js` | generated 60 categories + 66 category rules |
-| `src/sync.js` | change feed + bulk inventory import |
+| `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
-| `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS |
+| `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (Sync Data modal, audit row, offline cache/outbox) |
 | `public/sw.js` | service worker shell cache |
 | `migrations/0001_init.sql`, `0002_inventory.sql` | D1 schema + inventory/sync migration |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |

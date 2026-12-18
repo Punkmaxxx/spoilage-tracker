@@ -68,10 +68,10 @@ export async function handleScan(request, env) {
       return apiError("bad_input", "Invalid quantity delta.", 400);
     }
   }
+  const auditMode = body.audit === true;
   const existing = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
-  const auditMode = body.audit === true;
   if (auditMode && existing && Number(existing.deleted || 0) === 0) {
     // Audit catalog mode: existing active UPCs are ignored completely (no
     // quantity change, no timestamp bump, no lookup).
@@ -83,29 +83,60 @@ export async function handleScan(request, env) {
     await rememberOp(env, opId, resp);
     return json(resp);
   }
+
+  // Multi-user-safe write: one atomic upsert instead of SELECT-then-INSERT,
+  // so two employees scanning/creating the same UPC concurrently cannot hit
+  // a UNIQUE constraint error or lose an increment.
   const now = nowIso();
   const rev = await nextRev(env);
-  if (existing) {
-    await env.DB.prepare(
-      `UPDATE inventory_products
-       SET quantity_on_hand = CASE WHEN deleted = 1 THEN ? ELSE quantity_on_hand + ? END,
-           last_scanned_at = ?, updated_at = ?, rev = ?, deleted = 0
-       WHERE db_slug = ? AND upc = ?`
-    ).bind(delta, delta, now, now, rev, dbSlug, upc).run();
+  const cols = ["db_slug", "upc", ...TEXT_FIELDS, "lookup_status", "lookup_sources",
+    "quantity_on_hand", "last_scanned_at", "created_at", "updated_at", "rev", "deleted"];
+  const placeholders = cols.map(() => "?").join(", ");
+  const values = [
+    dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""), "not_found", "",
+    delta, now, now, now, rev, 0,
+  ];
+  if (auditMode) {
+    // Add only when absent or previously deleted; an active row appearing
+    // concurrently leaves it untouched and reports audit-ignored.
+    const up = await env.DB.prepare(
+      `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})
+       ON CONFLICT(db_slug, upc) DO UPDATE SET
+         quantity_on_hand = excluded.quantity_on_hand,
+         last_scanned_at = excluded.last_scanned_at,
+         updated_at = excluded.updated_at,
+         rev = excluded.rev,
+         deleted = 0
+       WHERE inventory_products.deleted = 1`
+    ).bind(...values).run();
+    if (!Number(up.meta?.changes || 0)) {
+      const rowNow = await env.DB.prepare(
+        "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+      ).bind(dbSlug, upc).first();
+      const resp = {
+        product: mapProduct(rowNow),
+        lookup: { queued: false, attempted: false, found: rowNow && rowNow.lookup_status === "found", source: "", had_error: false },
+        audit: { ignored: true, added: false },
+      };
+      await rememberOp(env, opId, resp);
+      return json(resp);
+    }
   } else {
-    const cols = ["db_slug", "upc", ...TEXT_FIELDS, "lookup_status", "lookup_sources",
-      "quantity_on_hand", "last_scanned_at", "created_at", "updated_at", "rev", "deleted"];
-    const placeholders = cols.map(() => "?").join(", ");
-    const values = [
-      dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""), "not_found", "",
-      delta, now, now, now, rev, 0,
-    ];
     await env.DB.prepare(
-      `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})`
+      `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})
+       ON CONFLICT(db_slug, upc) DO UPDATE SET
+         quantity_on_hand = CASE WHEN inventory_products.deleted = 1 THEN excluded.quantity_on_hand ELSE inventory_products.quantity_on_hand + excluded.quantity_on_hand END,
+         last_scanned_at = excluded.last_scanned_at,
+         updated_at = excluded.updated_at,
+         rev = excluded.rev,
+         deleted = 0`
     ).bind(...values).run();
   }
 
-  const needLookup = !existing || existing.lookup_status !== "found" || Number(existing.deleted || 0) === 1;
+  const finalRow = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const needLookup = !finalRow || finalRow.lookup_status !== "found";
   const lookup = { queued: false, attempted: false, found: false, source: "", had_error: false };
   if (needLookup) {
     // Persist a per-database pending marker and return immediately; the
@@ -119,9 +150,6 @@ export async function handleScan(request, env) {
     lookup.queued = true;
     if (Number(qres.meta?.changes || 0) > 0) lookup.enqueued = true;
   }
-  const finalRow = await env.DB.prepare(
-    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
-  ).bind(dbSlug, upc).first();
   const resp = { product: mapProduct(finalRow), lookup };
   if (auditMode) resp.audit = { ignored: false, added: true };
   await rememberOp(env, opId, resp);
