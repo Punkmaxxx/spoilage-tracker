@@ -103,7 +103,36 @@
     production auth API `PROD_AUTH_VERIFY_OK` (admin legacy, temp users
     forced change, read-only/staff roles, rotated token). Worker deployed
     Version `f68a3607-5dbb-4d9c-b360-46713edcd375`; SW shell v7.
-  - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
+  - **D1 daily email + Brevo domain-auth setup** (2026-12-18): new
+  `web/src/daily_email.js` (`handleRunDailyEmail`, report text/HTML builders
+  mirroring `spoilage_mail.py`, `POST https://api.brevo.com/v3/smtp/email`,
+  `BREVO_API_BASE` test override). Protected public route
+  `GET/POST /api/run-daily-email` requires `Bearer CRON_SECRET`, supports
+  `?dry=1` (returns subject/text/html/count/config) and `?days=N`; responses
+  200 / 401 / 503 `server_not_configured` (CRON_SECRET/BREVO_API_KEY/
+  DAILY_EMAIL_TO) / 502 `email_failed`. `spoilage.js` exports `queryReport`
+  used by both `/api/report` and daily email. `wrangler.toml` vars
+  `DAILY_EMAIL_FROM="Spoilage Tracker <spoilage@spoiled-rotten.date>"`,
+  `DAILY_EMAIL_SUBJECT_PREFIX="Spoilage report"`; production secret
+  `DAILY_EMAIL_TO` installed; `BREVO_API_KEY` pending. Isolated-D1 + mock
+  Brevo test `DAILY_EMAIL_D1_BREVO_OK` verified 401, dry count 3 (deleted
+  and +3 excluded, HTML escaping, headings), real POST sender/to/subject/text/html
+  payload match, missing-key 503. Data repo commit `f31acf5` rewrites
+  `.github/workflows/daily-email.yml`: primary calls D1 endpoint (existing
+  `CRON_SECRET`), `dry_run` workflow input, fallback snapshot SMTP steps only
+  when D1 fails; production dry-run workflow run `50208513223` succeeded
+  (`HTTP 200`, count 2, `brevo_key_configured: false`; fallback steps skipped).
+  Added `web/scripts/setup_brevo_domain.py`: reads `.brevo-api-key` /
+  `.cloudflare-dns-token` (or env) without printing, creates/gets Brevo
+  domain config, upserts DKIM `mail._domainkey`, Brevo code, DMARC `_dmarc`,
+  SPF `v=spf1 include:spf.brevo.com ~all` via Cloudflare DNS API, checks DoH,
+  `PUT /senders/domains/{domain}/authenticate` and reports verified/auth.
+  Current DNS has no SPF/DKIM/DMARC/MX TXT records (checked DoH); domain auth
+  blocked on user-supplied local credential files. `.gitignore` adds
+  `.brevo-api-key`, `.cloudflare-dns-token`. Worker deployed version
+  `0a90033c-8c07-40c0-a40b-a1ef6aec61d5`; SW unchanged v7 (only API code
+  changed).
+- **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
     qty/timestamps/lookup/queue when the UPC is an active row in that DB;
@@ -154,9 +183,14 @@ SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.da
 npx wrangler deploy
 ```
 
-Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`. Don't commit
-`.dev.vars`, `seed.sql`, or credentials. Worker routes/custom domains:
-`spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
+Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`,
+`DAILY_EMAIL_TO`; pending `BREVO_API_KEY` (Brevo v3 API key `xkeysib-…`, NOT
+the `xsmtpsib-…` SMTP key). Vars: `STORE_TZ`, `REPORT_DAYS`,
+`DAILY_EMAIL_FROM`, `DAILY_EMAIL_SUBJECT_PREFIX`. Don't commit
+`.dev.vars`, `seed.sql`, `.brevo-api-key`, `.cloudflare-dns-token`, or any
+credentials. Worker routes/custom domains: `spoiled-rotten.date`,
+`www.spoiled-rotten.date`; `workers_dev = false`. Deployed daily-email code
+Worker version `0a90033c-8c07-40c0-a40b-a1ef6aec61d5`.
 
 ## Files that matter
 
@@ -167,7 +201,9 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`.
 | `spoilage_mail.py` / `spoilage_sync.py` | Brevo SMTP email + GitHub data-repo sync |
 | `web/src/index.js` | Worker router + cookie login |
 | `web/src/util.js` | dates, quantities, sync revision, auth, op cache |
-| `web/src/spoilage.js` | expiry + reference catalog handlers |
+| `web/src/spoilage.js` | expiry + reference catalog handlers (`queryReport` shared with daily email) |
+| `web/src/daily_email.js` | D1 daily report text/HTML + Brevo HTTP email endpoint |
+| `web/scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup script (credential files git-ignored) |
 | `web/src/inventory.js` | inventory databases/categories/state |
 | `web/src/inventory_products.js` | scan/edit/delete/relookup + lookup-queue drain/status |
 | `web/src/lookup.js` | provider chain + inference/measures |
@@ -210,16 +246,25 @@ Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`.
 - Scanning in browsers needs page focus (HID keyboard-wedge bursts + Enter),
   and the web app treats modal `<select>` clicks specially so row-click
   re-render doesn't close a category dropdown.
-- Daily email runs from the private data repo snapshot (GitHub Actions), not
-  from D1; if moving it to D1 later, use Brevo HTTP API (Workers can't SMTP).
+- Daily email now calls the D1 Worker endpoint (`/api/run-daily-email`,
+  `src/daily_email.js`, Brevo HTTP API) from the data-repo GitHub Actions
+  workflow, with automatic fallback to the old snapshot SMTP path until
+  `BREVO_API_KEY` is configured/domain is authenticated. Workers cannot use
+  SMTP; use Brevo v3 HTTP API with `xkeysib-…` API key (`xsmtpsib-…` SMTP key
+  returns 401). `?dry=1` previews; workflow_dispatch `dry_run=true` tests
+  safely. Domain auth requires local credential files `.brevo-api-key` and
+  `.cloudflare-dns-token` (never commit; `.gitignore` updated).
 - Never commit real SMTP/API creds; `spoilage-mail.json`/`spoilage-sync.json`/
   `.dev.vars`/`seed.sql` are ignored. Verify credentials stayed out of diffs.
 
 ## Next steps / ideas
 
 - Spoilage tracker feature expansion (pending user priorities).
-- Point daily email/report at D1 and authenticate `spoiled-rotten.date` in
-  Brevo (SPF/DKIM) now that the domain exists.
+- Finish Brevo domain authentication for `spoiled-rotten.date`: save Brevo
+  API v3 key to `.brevo-api-key` and Cloudflare DNS token (Zone:Read +
+  DNS:Edit) to `.cloudflare-dns-token`, then run
+  `python3 web/scripts/setup_brevo_domain.py`; set Worker secret
+  `BREVO_API_KEY` and send a real D1 daily email test.
 - Optional camera barcode fallback on phones, PWA install manifest/icons,
   structured changelog per device.
 - Keep refactoring lookup/category rule parity between Python and JS; add

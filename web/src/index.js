@@ -9,6 +9,7 @@ import * as inv from "./inventory.js";
 import * as invprod from "./inventory_products.js";
 import * as sync from "./sync.js";
 import * as users from "./users.js";
+import * as daily from "./daily_email.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -58,6 +59,9 @@ async function handleApi(request, env, url, ctx) {
   }
   if (path === "/api/run-cron" && (method === "GET" || method === "POST")) {
     return handleRunCron(request, env, ctx);
+  }
+  if (path === "/api/run-daily-email" && (method === "GET" || method === "POST")) {
+    return daily.handleRunDailyEmail(request, env, url);
   }
 
   // --- everything below needs a session cookie or the machine SYNC_TOKEN ----

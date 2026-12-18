@@ -12,3 +12,7 @@ reference/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# local credential files for Brevo/Cloudflare setup scripts
+.brevo-api-key
+.cloudflare-dns-token

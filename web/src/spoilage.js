@@ -221,16 +221,20 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
   return json(resp);
 }
 
-export async function handleReport(env, url) {
-  const today = todayInTZ(env.STORE_TZ);
-  const rawDays = url.searchParams.get("days");
-  const days = Math.max(0, Math.min(30,
-    Number.parseInt(rawDays ?? env.REPORT_DAYS ?? "2", 10) || 0));
+export async function queryReport(env, today, days) {
   const end = addDaysIso(today, days);
   const res = await env.DB.prepare(
     `${ENTRY_SELECT} WHERE e.deleted = 0 AND e.expiration_date >= ? AND e.expiration_date <= ?
      ORDER BY e.expiration_date ASC, e.upc ASC, e.id ASC`)
     .bind(today, end).all();
-  const entries = (res.results || []).map(mapEntry);
+  return (res.results || []).map(mapEntry);
+}
+
+export async function handleReport(env, url) {
+  const today = todayInTZ(env.STORE_TZ);
+  const rawDays = url.searchParams.get("days");
+  const days = Math.max(0, Math.min(30,
+    Number.parseInt(rawDays ?? env.REPORT_DAYS ?? "2", 10) || 0));
+  const entries = await queryReport(env, today, days);
   return json({ today, days, count: entries.length, entries });
 }

@@ -55,9 +55,11 @@ Python GUI DB
   latest reports upload to a private GitHub data repo automatically when
   changes are pending and a connection is available (retries while the app
   stays open) and once more just before the app exits.
-- **Cloud daily email** — a GitHub Actions workflow in the data repo runs
-  daily, sends the same report by SMTP from GitHub's runner (no laptop
-  needed), and can be triggered manually.
+- **Cloud daily email** — the D1-backed Worker endpoint (`/api/run-daily-email`,
+  Brevo HTTP API) is the primary daily sender with a GitHub Actions workflow
+  in the data repo (no laptop needed); it falls back to the older snapshot
+  SMTP sender until the Worker's Brevo API key is configured. Can be triggered
+  manually, including dry-run previews.
 - **Separate spoilage store** — runtime entries live in `spoilage.db` next
   to the scripts (git-ignored), never touching the scanner app's product
   databases.
@@ -119,7 +121,8 @@ workflow in the private data repo pings the Worker's protected
 Cloudflare cron trigger remains optional). The desktop Python apps remain
 local-first SQLite copies; wiring them to the
 cloud change feed (`/api/sync/changes`) is the next sync adapter step. The
-daily email workflow still uses the GitHub data repo snapshot.
+daily email workflow now calls the Worker's D1 report endpoint first
+(`/api/run-daily-email`) and retains the snapshot SMTP path as a fallback.
 
 ## Requirements
 
@@ -385,18 +388,48 @@ Create a git-ignored `spoilage-sync.json` next to the scripts from
   `spoilage-sync.json` exists, cloud sync is simply off and nothing leaves the
   laptop.
 
-## Cloud daily email (GitHub Actions — no laptop needed)
+## Cloud daily email (D1 report + Brevo HTTP API, GitHub Actions scheduler)
 
-The private data repo `Punkmaxxx/spoilage-tracker-data` holds a scheduled
-workflow (`.github/workflows/daily-email.yml`) that runs every day at
-**11:00 UTC (6:00 AM EST)** and on manual dispatch:
+The private data repo `Punkmaxxx/spoilage-tracker-data` runs
+`.github/workflows/daily-email.yml` every day at **11:00 UTC (6:00 AM EST)**
+and on manual dispatch. It first calls the production Worker's protected
+endpoint (source of truth = D1 `expirations` + `reference_products`):
 
-1. checks out the data repo (`spoilage.db`, `reference.json`, …),
-2. clones the public `spoilage-tracker` app repo (no token needed),
-3. runs `spoilage_cli.py --store ./spoilage.db --reference-dir ./reference.json --email`
-   with SMTP secrets from the data repo.
+```bash
+curl -X POST -H "Authorization: Bearer $CRON_SECRET" \
+  https://spoiled-rotten.date/api/run-daily-email
+# preview only (no email): add ?dry=1
+```
 
-**One-time setup — add SMTP secrets to the data repo (never in chat/code):**
+- Worker vars/secrets: `DAILY_EMAIL_FROM` (var, e.g.
+  `Spoilage Tracker <spoilage@spoiled-rotten.date>`), `DAILY_EMAIL_TO`
+  (secret, recipients), `BREVO_API_KEY` (secret, Brevo v3 API key
+  `xkeysib-…`; **not** the `xsmtpsib-…` SMTP key), `CRON_SECRET` (already
+  set). `GET/POST` requires `Authorization: Bearer <CRON_SECRET>`; `?dry=1`
+  returns subject/text/HTML/count without sending; `?days=N` overrides the
+  `REPORT_DAYS` window (default today + 2 days, `America/New_York`).
+- The email content (today/tomorrow/in N days headings, bullets, HTML tables,
+  subject `<prefix> — <date> (N items expiring)`) mirrors the desktop report.
+- The workflow tries D1 first; if the endpoint is unavailable or unconfigured
+  (for example before `BREVO_API_KEY` is set), it falls back to the original
+  data-repo snapshot + `spoilage_cli.py --email` SMTP path if those secrets
+  exist. Dry-run manual trigger: `gh workflow run daily-email.yml -R
+  Punkmaxxx/spoilage-tracker-data -f dry_run=true`.
+- **Domain authentication (`spoiled-rotten.date` in Brevo):** run
+  `python3 web/scripts/setup_brevo_domain.py`. It needs a Brevo API v3 key
+  saved at git-ignored `.brevo-api-key` (or env `BREVO_API_KEY`) and a
+  Cloudflare DNS API token (Zone:Read + DNS:Edit for this zone) saved at
+  git-ignored `.cloudflare-dns-token` (or env `CLOUDFLARE_DNS_TOKEN`). The
+  script creates/reads the Brevo domain config, publishes the DKIM at
+  `mail._domainkey.spoiled-rotten.date`, Brevo verification code, DMARC at
+  `_dmarc.spoiled-rotten.date` and SPF `v=spf1 include:spf.brevo.com ~all`
+  via Cloudflare DNS, waits for DoH visibility, then calls Brevo's
+  authenticate endpoint and reports `authenticated: true`. It never prints
+  credentials. **Status:** script and D1 endpoint are implemented/deployed;
+  completing Brevo domain authentication awaits the two local credential
+  files above.
+
+**Fallback/desktop SMTP secrets (existing legacy path, never in chat/code):**
 
 ```bash
 gh secret set -R Punkmaxxx/spoilage-tracker-data SPOILAGE_SMTP_HOST   --body "smtp.gmail.com"
@@ -420,9 +453,10 @@ of failing.
   `.github/workflows/daily-email.yml` (UTC; `0 11 * * *` = 6 AM Eastern
   Standard, 7 AM Eastern Daylight). GitHub Actions cron can start a few
   minutes late.
-- **What triggers the cloud copy being fresh:** the desktop app uploads the
-  database when changes happen / on exit. If the laptop is off, the workflow
-  sends the report from the last uploaded snapshot.
+- **What triggers the cloud copy being fresh:** the D1 path is always
+  current (no desktop upload needed). The fallback snapshot is refreshed by
+  the desktop app when changes happen / on exit. If the laptop is off and
+  the fallback is active, it sends the last uploaded snapshot.
 - GitHub Actions includes 2,000 free minutes/month on private repos; this job
   uses only a few seconds per day. Scheduled workflows in *public* repos are
   auto-disabled after 60 days without repo activity — the data repo is

@@ -30,7 +30,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 
 ## API summary
 
-Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`; `GET/POST /api/run-cron` requires `Authorization: Bearer <CRON_SECRET>` (external scheduler trigger, drains the lookup queue via the same helper as `scheduled()`).
+Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`; `GET/POST /api/run-cron` requires `Authorization: Bearer <CRON_SECRET>` (external scheduler trigger, drains the lookup queue via the same helper as `scheduled()`); `GET/POST /api/run-daily-email` also requires `Authorization: Bearer <CRON_SECRET>` (D1 daily expiring report; `?dry=1` previews without sending, `?days=N` overrides the report window).
 
 Everything else accepts the browser session cookie **or** `Authorization: Bearer <SYNC_TOKEN>`.
 
@@ -110,6 +110,47 @@ available if a `workers.dev` subdomain is created once in the dashboard
 (omit `[triggers]` until then so deploys stay green). A free 1-minute
 scheduler such as cron-job.org can also POST the same endpoint/header for
 faster unattended draining.
+
+### Daily email from D1 (Brevo HTTP API)
+
+`GET/POST /api/run-daily-email` (`src/daily_email.js`) builds the
+today/tomorrow/next-days report straight from D1 (`queryReport` shared with
+`/api/report`), renders plain text + HTML matching the desktop report, and
+sends through Brevo `POST https://api.brevo.com/v3/smtp/email` with
+`api-key: BREVO_API_KEY`. Protected by `Authorization: Bearer <CRON_SECRET>`
+(timing-safe compare); `?dry=1` returns `{subject,text,html,count,config}`
+without sending; `?days=N` overrides `REPORT_DAYS` (clamped 0..30). Responses:
+200 `{ok:true,sent:true,today,days,count,subject,messageId}`; 503
+`server_not_configured` if `CRON_SECRET`, `BREVO_API_KEY` or
+`DAILY_EMAIL_TO` is missing; 502 `email_failed` with sanitized Brevo detail.
+
+Worker config: `[vars]` `DAILY_EMAIL_FROM` (default
+`Spoilage Tracker <spoilage@spoiled-rotten.date>`) and
+`DAILY_EMAIL_SUBJECT_PREFIX`; secret `DAILY_EMAIL_TO` (comma/semicolon
+recipients); secret `BREVO_API_KEY` (Brevo **API v3** key `xkeysib-…`, not the
+SMTP relay key `xsmtpsib-…`). `BREVO_API_BASE` may override the API host for
+local tests (mock Brevo server returned 201 `{messageId}`).
+
+The private data repo workflow `.github/workflows/daily-email.yml` calls this
+endpoint first (daily schedule + manual dispatch with `dry_run` input); if it
+is unavailable/unconfigured it falls back to the old snapshot + SMTP path.
+Local isolated-D1 + mock-Brevo test: `DAILY_EMAIL_D1_BREVO_OK` (401 no/wrong
+token; dry reply count 3, escaping, deleted/+3 excluded, today/tomorrow/+2
+headings; POST payload sender/to/subject/textContent/htmlContent; missing key
+503). Production workflow dry-run passed on deployed Worker version
+`0a90033c-8c07-40c0-a40b-a1ef6aec61d5` (2 items expiring, config shows
+`brevo_key_configured:false` pending key).
+
+**Brevo domain authentication:** `scripts/setup_brevo_domain.py` gets/creates
+the Brevo domain config, upserts the DKIM (`mail._domainkey`), Brevo
+verification code, DMARC (`_dmarc`) and SPF TXT records in Cloudflare DNS,
+waits for DNS-over-HTTPS visibility, then calls Brevo
+`PUT /v3/senders/domains/spoiled-rotten.date/authenticate` and reports
+`authenticated`. Credentials are read without printing from git-ignored
+`.brevo-api-key` (or env `BREVO_API_KEY`) and `.cloudflare-dns-token` (or env
+`CLOUDFLARE_DNS_TOKEN`, Cloudflare token needs Zone:Read + DNS:Edit). The
+script is committed; **domain auth is pending those two credential files** —
+DNS currently has no SPF/DKIM/DMARC records.
 
 Mutation endpoints accept an optional `op_id` in the body (or `X-Op-Id`
 header); replaying the same `op_id` returns the cached result without applying
@@ -243,7 +284,9 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (Sync Data modal, audit row, offline cache/outbox) |
 | `public/sw.js` | service worker shell cache |
-| `migrations/0001_init.sql`, `0002_inventory.sql` | D1 schema + inventory/sync migration |
+| `migrations/0001_init.sql` ... `0004_users_attribution_conflict.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict migrations |
+| `src/daily_email.js` | D1 daily expiring report + Brevo HTTP email endpoint |
+| `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
 
 ## Deploy / update
@@ -256,6 +299,8 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0001_init
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inventory.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql
 npx wrangler secret put CRON_SECRET
+npx wrangler secret put DAILY_EMAIL_TO
+npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler secret put APP_PASSWORD
 npx wrangler secret put SESSION_SECRET

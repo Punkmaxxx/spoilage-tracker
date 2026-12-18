@@ -18,6 +18,8 @@ enabled = true
 [vars]
 STORE_TZ = "America/New_York"
 REPORT_DAYS = "2"
+DAILY_EMAIL_FROM = "Spoilage Tracker <spoilage@spoiled-rotten.date>"
+DAILY_EMAIL_SUBJECT_PREFIX = "Spoilage report"
 
 [[d1_databases]]
 binding = "DB"
