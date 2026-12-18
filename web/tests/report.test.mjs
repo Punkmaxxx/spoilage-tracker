@@ -1,0 +1,99 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  DEFAULT_REPORT_DAYS, RED_FLAG_DAYS, normalizeLocation, redFlagItems, redFlagLines,
+} from "../src/spoilage.js";
+import {
+  buildReportText, buildReportHtml, buildReportSubject, parseRecipients,
+  isValidRecipient, resolveReportDays, renderDailyReport,
+} from "../src/daily_email.js";
+
+const TODAY = "2026-12-16";
+const off = (n) => {
+  const d = new Date(Date.UTC(2026, 11, 16 + n));
+  return d.toISOString().slice(0, 10);
+};
+const entry = (upc, title, offset, quantity, extra = {}) => ({
+  id: 1, upc, title, brand: "Brand", source_db: "Dairy",
+  location: "backstock", entry_mode: "delivery",
+  expiration_date: off(offset), quantity, ...extra,
+});
+
+test("stage-one defaults: 7-day coming week and 3-4 day red flag days", () => {
+  assert.equal(DEFAULT_REPORT_DAYS, 6);
+  assert.deepEqual(RED_FLAG_DAYS, [3, 4]);
+  assert.equal(normalizeLocation(""), "backstock");
+  assert.equal(normalizeLocation("shelves"), "shelf");
+  assert.equal(normalizeLocation("Back Stock"), "backstock");
+  assert.throws(() => normalizeLocation("freezer"), /shelf.*backstock/);
+});
+
+test("redFlagItems aggregates across days 3-4 and respects threshold", () => {
+  const entries = [
+    entry("036000291452", "Whole Milk", 2, 50),
+    entry("036000291452", "Whole Milk", 3, 8),
+    entry("036000291452", "Whole Milk", 4, 5, { location: "shelf" }),
+    entry("036000291452", "Whole Milk", 3, 2),
+    entry("036000291452", "Whole Milk", 5, 40),
+    entry("012000161155", "Chips", 4, 11),
+  ];
+  const flags = redFlagItems(entries, TODAY, 12);
+  assert.equal(flags.length, 1);
+  assert.equal(flags[0].upc, "036000291452");
+  assert.equal(flags[0].units, 15);
+  assert.deepEqual(flags[0].dates, [off(3), off(4)]);
+  assert.deepEqual(flags[0].days, [3, 4]);
+  assert.equal(redFlagItems(entries, TODAY, 100).length, 0);
+  const lines = redFlagLines(flags);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /RED FLAG — plan a sale: Whole Milk — 15 units expiring in 3–4 days/);
+});
+
+test("report text and HTML cover 7 days, color-code today/tomorrow/+2, and show red flags", () => {
+  const entries = [
+    entry("036000291452", "Whole <Milk> & Co", 0, 2),
+    entry("036000291452", "Whole <Milk> & Co", 1, 3),
+    entry("036000291452", "Whole <Milk> & Co", 2, 4),
+    entry("036000291452", "Whole <Milk> & Co", 3, 8),
+    entry("036000291452", "Whole <Milk> & Co", 4, 5),
+    entry("036000291452", "Whole <Milk> & Co", 6, 7),
+  ];
+  const text = buildReportText(entries, TODAY, 6);
+  assert.match(text, /Spoilage report — 2026-12-16/);
+  assert.match(text, /RED FLAG — plan a sale: Whole <Milk> & Co — 13 units/);
+  assert.match(text, /Today — 2026-12-16  \(1 item\)/);
+  assert.match(text, /In 2 days — 2026-12-18  \(1 item\)/);
+  assert.match(text, /In 6 days — 2026-12-22  \(1 item\)/);
+
+  const html = buildReportHtml(entries, TODAY, 6, null, 12);
+  assert.match(html, /coming week \(7 days: today through 2026-12-22\)/);
+  assert.match(html, /background-color:#fee2e2/); // today red
+  assert.match(html, /background-color:#ffedd5/); // tomorrow orange
+  assert.match(html, /background-color:#fef9c3/); // in 2 days yellow
+  assert.match(html, /RED FLAG — plan a sale/);
+  assert.match(html, /<th>Location<\/th>/);
+  assert.match(html, /Whole &lt;Milk&gt; &amp; Co/);
+  assert.doesNotMatch(html, /Whole <Milk>/);
+
+  const rendered = renderDailyReport({ RED_FLAG_UNITS: "12" }, entries, TODAY, 6);
+  assert.equal(rendered.count, 6);
+  assert.equal(rendered.red_flags.length, 1);
+  assert.match(rendered.subject, /Spoilage report — 2026-12-16 \(6 items expiring\)/);
+  assert.match(buildReportSubject("Spoilage report", TODAY, 0), /none expiring/);
+});
+
+test("recipient parsing, validation and report days", () => {
+  assert.deepEqual(
+    parseRecipients("a@example.com, B@Example.com; b@example.com\nName <c@example.com>"),
+    ["a@example.com", "B@Example.com", "c@example.com"],
+  );
+  assert.equal(isValidRecipient("a@example.com"), true);
+  assert.equal(isValidRecipient("not-an-email"), false);
+  assert.equal(isValidRecipient("a@b"), false);
+  assert.equal(resolveReportDays({}, null), 6);
+  assert.equal(resolveReportDays({ REPORT_DAYS: "2" }, null), 2);
+  assert.equal(resolveReportDays({ REPORT_DAYS: "6" }, "3"), 3);
+  assert.equal(resolveReportDays({ REPORT_DAYS: "6" }, "999"), 30);
+  assert.equal(resolveReportDays({ REPORT_DAYS: "6" }, "not-a-number"), 6);
+});

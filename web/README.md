@@ -5,7 +5,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 | URL | App |
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
-| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log |
+| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, color-coded 7-day week report with red flags, admin report recipients + Send email |
 | `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner, per-database persistent lookup queue, Audit catalog & Audit inventory modes (own toolbar row), Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table |
 | `/api/*` | REST API, auth, and sync endpoints |
 
@@ -21,7 +21,8 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
 | `inventory_categories` | 60 preset categories plus custom additions |
 | `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
-| `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata) |
+| `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata, `location` shelf/backstock, `entry_mode` delivery/inventory) |
+| `report_recipients` | admin-managed running list of daily/week report email recipients (`email` PK COLLATE NOCASE, `created_at`, `created_by`) |
 | `users` | named accounts (username, display_name, role, PBKDF2 password hash/salt, must_change_password, active, legacy) |
 | `activity_log` | audit trail: at, actor, actor_role, `device`, action, db_slug, target, detail |
 | `reference_products` (view) | unique UPC product, first database by `sort_order`; used by Spoilage Tracker |
@@ -32,7 +33,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 
 ## API summary
 
-Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`; `GET/POST /api/run-cron` requires `Authorization: Bearer <CRON_SECRET>` (external scheduler trigger, drains the lookup queue via the same helper as `scheduled()`); `GET/POST /api/run-daily-email` also requires `Authorization: Bearer <CRON_SECRET>` (D1 daily expiring report; `?dry=1` previews without sending, `?days=N` overrides the report window).
+Public: `GET /api/health`, `POST /api/login`, `POST /api/logout`, `GET /api/session`; `GET/POST /api/run-cron` requires `Authorization: Bearer <CRON_SECRET>` (external scheduler trigger, drains the lookup queue via the same helper as `scheduled()`); `GET/POST /api/run-daily-email` also requires `Authorization: Bearer <CRON_SECRET>` (D1 coming-week expiring report, `?dry=1` preview, `?days=N` overrides `REPORT_DAYS`; uses D1 saved recipients when non-empty else `DAILY_EMAIL_TO`).
 
 Everything else accepts the browser session cookie **or** `Authorization: Bearer <SYNC_TOKEN>`.
 
@@ -42,10 +43,14 @@ GET    /api/meta
 GET    /api/reference/catalog     all reference products (for offline cache)
 GET    /api/products/:upc         reference match for a barcode scan
 GET    /api/expirations          list entries (?source=)
-POST   /api/expirations          create entry
-PATCH  /api/expirations/:id
+POST   /api/expirations          create delivery entry (location backstock default; entry_mode delivery)
+POST   /api/expirations/check    inventory check: atomically replace lots for upc+location {lots:[{expiration_date,quantity}], location}
+PATCH  /api/expirations/:id      date / quantity / location (per-field conflicts)
 DELETE /api/expirations/:id      soft delete (tombstone)
-GET    /api/report?days=2
+GET    /api/report?days=6        coming-week report + red_flags (default days=6 → 7 days)
+GET    /api/report/recipients    admin: stored running list + env fallback/effective
+PUT    /api/report/recipients    admin: replace recipient list {emails:[…] or text}
+POST   /api/report/send-email    admin: send coming-week report now via Brevo
 ```
 
 **Inventory**
@@ -99,7 +104,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v8`. **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v9`. **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -115,23 +120,47 @@ faster unattended draining.
 
 ### Daily email from D1 (Brevo HTTP API)
 
-`GET/POST /api/run-daily-email` (`src/daily_email.js`) builds the
-today/tomorrow/next-days report straight from D1 (`queryReport` shared with
-`/api/report`), renders plain text + HTML matching the desktop report, and
-sends through Brevo `POST https://api.brevo.com/v3/smtp/email` with
-`api-key: BREVO_API_KEY`. Protected by `Authorization: Bearer <CRON_SECRET>`
-(timing-safe compare); `?dry=1` returns `{subject,text,html,count,config}`
-without sending; `?days=N` overrides `REPORT_DAYS` (clamped 0..30). Responses:
-200 `{ok:true,sent:true,today,days,count,subject,messageId}`; 503
-`server_not_configured` if `CRON_SECRET`, `BREVO_API_KEY` or
-`DAILY_EMAIL_TO` is missing; 502 `email_failed` with sanitized Brevo detail.
+`GET/POST /api/run-daily-email` (`src/daily_email.js`) builds the **coming
+7-day week** report (default `REPORT_DAYS=6` = today + next 6; `America/New_York`)
+straight from D1 (`queryReport` shared with `/api/report`), renders plain text +
+**color-coded HTML tables** (today red `#fee2e2`, tomorrow orange `#ffedd5`, in
+2 days yellow `#fef9c3`, with a color key) plus a **red-flag banner** for
+products with large quantities expiring in days 3-4, and sends through Brevo
+`POST https://api.brevo.com/v3/smtp/email` with `api-key`. Protected by
+`Authorization: Bearer <CRON_SECRET>` (timing-safe compare); `?dry=1` returns
+`{subject,text,html,count,red_flags,config}` without sending; `?days=N`
+overrides `REPORT_DAYS` (clamped 0..30). Responses: 200
+`{ok:true,sent:true,today,days,count,subject,sent_to,recipients_source,messageId}`;
+503 `server_not_configured` if `CRON_SECRET`, `BREVO_API_KEY`, or effective
+recipients are missing; 502 `email_failed` with sanitized Brevo detail.
+`config` in dry runs reports `brevo_key_configured`, `from`, `to_count`,
+`recipients_source` (`list` or `env`), `report_days`, `red_flag_units`.
 
-Worker config: `[vars]` `DAILY_EMAIL_FROM` (default
-`Spoilage Tracker <spoilage@spoiled-rotten.date>`) and
-`DAILY_EMAIL_SUBJECT_PREFIX`; secret `DAILY_EMAIL_TO` (comma/semicolon
-recipients); secret `BREVO_API_KEY` (Brevo **API v3** key `xkeysib-…`, not the
-SMTP relay key `xsmtpsib-…`). `BREVO_API_BASE` may override the API host for
-local tests (mock Brevo server returned 201 `{messageId}`).
+**Report recipients + Send email (admin only):** `/api/report/recipients`
+GET returns `{recipients: stored, fallback: env DAILY_EMAIL_TO, effective,
+source}`; PUT/POST `{emails:[…]}` (or comma/semicolon/newline text) lowercases,
+dedupes, validates addresses (max 50), replaces the D1 list atomically via
+`env.DB.batch`, and logs `update-report-recipients`. `POST
+/api/report/send-email` sends the coming-week report now to the effective list
+(D1 list when non-empty, otherwise `DAILY_EMAIL_TO`) and logs
+`send-report-email`. Routes require `canManageRecipients` /
+`canSendReportEmail` (admin); the `/spoilage/` toolbar exposes **Report
+recipients…** (modal listing saved/effective addresses, save/error) and **Send
+email** (disabled for non-admins). Changing the list to empty falls back to
+`DAILY_EMAIL_TO`.
+
+Worker config: `[vars]` `REPORT_DAYS` (`"6"`), `RED_FLAG_UNITS` (`"12"`,
+minimum units per UPC expiring days 3-4 to raise a red flag),
+`DAILY_EMAIL_FROM` (default `Spoilage Tracker
+<spoilage@spoiled-rotten.date>`) and `DAILY_EMAIL_SUBJECT_PREFIX`; secret
+`DAILY_EMAIL_TO` (fallback comma/semicolon recipients); secret
+`BREVO_API_KEY` (Brevo **API v3** key `xkeysib-…`, not the SMTP relay key
+`xsmtpsib-…`). `BREVO_API_BASE` may override the API host for local tests
+(mock Brevo server returned 201 `{messageId}`). Local stage-one integration
+(`STAGE1_LOCAL_INTEGRATION_OK`) verified the admin list save/validation/fallback,
+Send email through mock Brevo with 3 recipients + colored HTML/red flag,
+cron dry-run `to_count`/`recipients_source`/`report_days`/`red_flag_units`,
+and activity logging.
 
 The private data repo workflow `.github/workflows/daily-email.yml` calls this
 endpoint first (daily schedule + manual dispatch with `dry_run` input); if it
@@ -196,10 +225,12 @@ local backup uploader).
   permissions}`.
 - **Roles (`users.role` / `permissionsFor`):**
   - `admin` — full read/write: metadata edits, deletes, DB/category management,
-    Sync Data additive push, spoilage delete, users; all scan/audit modes.
+    Sync Data additive push, spoilage delete, users, **report recipients list +
+    Send email**, all scan/audit modes.
   - `staff` — read/export + normal inventory scans, Audit catalog/Inventory,
-    spoilage check-ins and edits (no deletes, metadata edits, DB/category
-    management, relookup, Sync Data push).
+    spoilage check-ins, edits, and inventory checks (no deletes, metadata
+    edits, DB/category management, relookup, Sync Data push, report recipients
+    or Send email).
   - `readonly` — read/export only; sole write exception is inventory
     `audit:true` (Audit catalog shelf checks); no spoilage/quantity/metadata/
     delete/Sync Data writes. Server enforces permissions; UI disables buttons
@@ -240,10 +271,13 @@ local backup uploader).
 - **Migration:** `migrations/0004_users_attribution_conflict.sql` adds user
   table, activity log, attribution columns, legacy `admin` row;
   `migrations/0005_field_conflicts_device_labels.sql` adds `field_updates`
-  to `inventory_products` + `expirations` and `device` to `activity_log`.
+  to `inventory_products` + `expirations` and `device` to `activity_log`;
+  `migrations/0006_stage_one_improvements.sql` adds `expirations.location`
+  (default backstock), `expirations.entry_mode` (default delivery), and
+  `report_recipients`.
   Production D1 has no `d1_migrations` table; apply files with `wrangler d1
-  execute spoilage-tracker-db --remote --file=migrations/0004...` and
-  `.../0005...` (local too if dev schema pre-exists). User seed rows are
+  execute spoilage-tracker-db --remote --file=migrations/0004...`, `.../0005...`
+  and `.../0006...` (local too if dev schema pre-exists). User seed rows are
   inserted separately (never commit password hashes/temp passwords).
 - **API additions:** `POST /api/change-password`, `GET /api/activity`,
   `GET /api/users` (admin). Protected `/api/users` returns public fields only.
@@ -282,9 +316,12 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/`, CSS/JS). Each app also stores its last server
-  state in `localStorage`: `spoilage_local_cache_v1`, `spoilage_catalog_v1`
-  (full reference catalogue), `inventory_local_cache_v1` (per aisle database).
+  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v9`).
+  Each app also stores its last server state in `localStorage`:
+  `spoilage_local_cache_v1`, `spoilage_catalog_v1` (full reference catalogue),
+  `inventory_local_cache_v1` (per aisle database). Delivery check-in works
+  offline (queues in the outbox); **Inventory check requires a connection** and
+  shows an explicit notice because it atomically replaces location lots.
 - When offline (or a request fails at the network layer), the app opens from
   its local backup copy with an offline banner. Scans / expiry saves / product
   edits apply locally and are queued in `spoilage_outbox_v1` or
@@ -324,12 +361,12 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/catalog.js` | generated 60 categories + 66 category rules |
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
-| `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (Sync Data modal, audit row, offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v8`, includes `/outbox.js`) |
+| `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, recipients modal, colored table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v9`, includes `/outbox.js`) |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
-| `tests/` | Node test suite (`npm test`, 22 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs` |
-| `migrations/0001_init.sql` ... `0005_field_conflicts_device_labels.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict, per-field metadata + device migrations |
-| `src/daily_email.js` | D1 daily expiring report + Brevo HTTP email endpoint |
+| `tests/` | Node test suite (`npm test`, 26 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs` |
+| `migrations/0001_init.sql` ... `0006_stage_one_improvements.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients |
+| `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
 
@@ -344,6 +381,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inve
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_users_attribution_conflict.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
@@ -363,13 +401,17 @@ Chips 149, Dairy 275, Default 0); the reference view exposes 533 unique UPCs.
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (22 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (26 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
 `src/lookup.js` GTIN/measures/brand/category parity + mocked-fetch provider
-mapping (`fields.test.mjs`, `lookup.test.mjs`), and the shared offline outbox
+mapping (`fields.test.mjs`, `lookup.test.mjs`), the shared offline outbox
 (`public/outbox.js`: FIFO, 4xx drop, offline/401/5xx keep, op_id replay,
-concurrent flush, device label — `outbox.test.mjs`). Python desktop suites live
-in the sibling repos (`python3 -m unittest test_spoilage` → 25 tests;
-`barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).
+concurrent flush, device label — `outbox.test.mjs`), and stage-one report /
+recipient helpers (`src/spoilage.js` red flags/7-day defaults/location
+normalization + `src/daily_email.js` 7-day text/HTML color tables, red-flag
+banner, recipient parsing/validation/report days — `report.test.mjs`). Python
+desktop suites live in the sibling repos (`python3 -m unittest test_spoilage`
+→ 29 tests; `barcode-inventory` `python3 -m unittest test_inventory` → 101
+tests).

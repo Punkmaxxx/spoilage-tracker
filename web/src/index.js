@@ -97,6 +97,10 @@ async function handleApi(request, env, url, ctx) {
     if (!auth.permissions.canWriteSpoilage) return forbid();
     return spoilage.handleCreateEntry(request, env, auth);
   }
+  if (path === "/api/expirations/check" && method === "POST") {
+    if (!auth.permissions.canWriteSpoilage) return forbid();
+    return spoilage.handleInventoryCheck(request, env, auth);
+  }
   const expMatch = /^\/api\/expirations\/(\d+)$/.exec(path);
   if (expMatch) {
     const id = Number(expMatch[1]);
@@ -115,6 +119,18 @@ async function handleApi(request, env, url, ctx) {
     return spoilage.handleProductLookup(env, upc);
   }
   if (path === "/api/report" && method === "GET") return spoilage.handleReport(env, url);
+  if (path === "/api/report/recipients") {
+    if (!auth.permissions.canManageRecipients) {
+      return forbid("Admin permission is required to manage report recipients.");
+    }
+    return daily.handleReportRecipients(request, env, auth, url);
+  }
+  if (path === "/api/report/send-email" && method === "POST") {
+    if (!auth.permissions.canSendReportEmail) {
+      return forbid("Admin permission is required to send the report email.");
+    }
+    return daily.handleSendReportEmail(request, env, auth, url);
+  }
 
   // --- inventory -----------------------------------------------------------
   if (path === "/api/inventory/state" && method === "GET") {

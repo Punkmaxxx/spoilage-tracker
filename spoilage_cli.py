@@ -3,20 +3,23 @@
 
 Interactive mode scans a UPC/EAN as a typed line (keyboard-wedge scanners
 send it followed by Enter), matches the code against the barcode-inventory
-reference databases, and then asks just two questions: expiration date and
-stock / inventory.
+reference databases, and then logs a delivery entry (expiration date and
+units received; delivery adds to current stock).
 
     python3 spoilage_cli.py
     python3 spoilage_cli.py --reference-dir ../barcode-inventory/databases
 
 Reports / inspection without scanning:
 
-    python3 spoilage_cli.py --report            # today + next 2 days
+    python3 spoilage_cli.py --report            # coming week (7 days: today + 6)
     python3 spoilage_cli.py --report --days 5
     python3 spoilage_cli.py --list              # full status list
     python3 spoilage_cli.py --search milk
     python3 spoilage_cli.py --stats
     python3 spoilage_cli.py --export spoilage.csv
+
+The GUI and web apps also provide Inventory check mode (shelf/backstock
+physical counts split into expiration-date lots).
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ from spoilage_sync import SyncError, load_sync_config, sync_now
 def _fmt_table_row(entry: dict) -> str:
     return (f"#{entry['id']:<4} {entry['expiration_date']}  "
             f"{entry['status']:<15} {entry['quantity']:>4} units  "
+            f"{entry.get('location', 'backstock'):<9} "
             f"{entry['upc']:<14} {entry['title'] or '(unknown product)'}"
             + (f" [{entry['source_db']}]" if entry["source_db"] else ""))
 
@@ -53,10 +57,11 @@ def _print_list(store, catalog, search="", source_db=None):
         print("No expiration entries.")
         return
     print(f"{'id':<5} {'expires':<10} {'status':<15} {'stock':>5}  "
-          f"{'upc':<14} product")
+          f"{'location':<9} {'upc':<14} product")
     for e in rows:
         print(f"{e['id']:<5} {e['expiration_date']:<10} {e['status']:<15} "
-              f"{e['quantity']:>5}  {e['upc']:<14} "
+              f"{e['quantity']:>5}  {e.get('location', 'backstock'):<9} "
+              f"{e['upc']:<14} "
               f"{e['title'] or '(unknown product)'}"
               + (f" [{e['source_db']}]" if e["source_db"] else ""))
 
@@ -169,7 +174,7 @@ def _export(store, catalog, path, search="", source_db=None):
 HELP = """Commands while at the UPC> prompt:
   <UPC/EAN>                     match product, then log expiration date + stock
   list                          show the expiration status list
-  report [days]                 today + next N days (default 2)
+  report [days]                 coming week by default (today + 6 days; or N)
   stats                         totals
   search <text>                 search entries
   delete <id>                   delete an entry
@@ -300,7 +305,7 @@ def main(argv=None) -> int:
     parser.add_argument("--report", action="store_true",
                         help="print the expiring report (today + next N days)")
     parser.add_argument("--days", type=int, default=REPORT_DAYS,
-                        help="days ahead for --report (default 2)")
+                        help="days ahead for --report (default 6 → 7-day week)")
     parser.add_argument("--json", action="store_true",
                         help="with --report: print JSON instead of text")
     parser.add_argument("--list", action="store_true",

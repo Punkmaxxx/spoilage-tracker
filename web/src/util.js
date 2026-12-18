@@ -245,6 +245,8 @@ export function permissionsFor(role) {
     canAuditInventory: r === "admin" || r === "staff",
     canWriteSpoilage: r === "admin" || r === "staff",
     canDeleteSpoilage: r === "admin",
+    canManageRecipients: r === "admin",
+    canSendReportEmail: r === "admin",
   };
 }
 

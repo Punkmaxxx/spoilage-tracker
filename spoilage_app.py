@@ -9,16 +9,20 @@ the entry box and press Enter too.
 Unlike the scanner app (which creates new products), this app uses the
 scanner app's labeled product databases as a read-only *reference catalogue*.
 Scanning/entering a code matches a product already in that reference; when it
-matches, a popup automatically asks for just two things:
+matches, the app works in one of two modes:
 
-    • Expiration date   (e.g. 2026-12-25)
-    • Stock / inventory (units received)
+    • Delivery check-in — expiration date + units received; the dialog shows
+      the product's current stock and adds the entered units automatically.
+    • Inventory check — choose shelf vs backstock, enter total units counted,
+      then add expiration-date/unit lots until the total is assigned; that
+      location's stored lots are replaced with the physical count.
 
 Each saved entry goes into a separate spoilage SQLite store (spoilage.db) and
-appears in the expiration status list (Expired / Today / Tomorrow / In N
-days), sortable by any heading, searchable, editable (double-click) and
-exportable to CSV/JSON.  "Expiring report…" prints the daily report for
-today and the next two days — the future daily-email body.
+appears in the expiration status list (Expired / Today red / Tomorrow orange /
+In 2 days yellow / later), sortable by any heading, searchable, editable
+(double-click) and exportable to CSV/JSON.  "Expiring report…" prints the
+coming 7-day report with red-flag notices for large quantities expiring in
+3-4 days — the future daily-email body.
 """
 
 from __future__ import annotations
@@ -39,8 +43,10 @@ from spoilage_db import (APP_NAME, EXPORT_FIELDS, REPORT_DAYS,
                          ReferenceCatalog, SpoilageStore, build_entries,
                          daily_report_text, expiring_entries, export_rows,
                          filter_entries, is_valid_gtin, normalize_code,
-                         parse_date_input, parse_quantity)
-from spoilage_mail import (daily_email_due, load_mail_config,
+                         normalize_location, parse_date_input, parse_quantity,
+                         red_flag_items)
+from spoilage_mail import (DEFAULT_MAIL_CONFIG, daily_email_due,
+                           load_mail_config, save_mail_recipients,
                            send_report_email)
 from spoilage_sync import SyncError, load_sync_config, sync_now
 
@@ -188,28 +194,32 @@ def _format_logged(ts: str) -> str:
 # ── Expiration entry dialog (the 2-question popup) ───────────────────
 
 class ExpiryDialog(tk.Toplevel):
-    """Modal popup asking only: expiration date + stock / inventory.
+    """Modal delivery/expiration popup: date + units + stock summary.
 
-    Used for both a new entry (after a scanned/typed UPC matches a product
-    in the reference catalogue) and editing an existing entry.
+    Used for both a new delivery entry (after a scanned/typed UPC matches a
+    product) and editing an existing entry.  Shows the product's current
+    stock total (shelf/backstock split) and the resulting total after the
+    entered units are added; entering units automatically increases stock.
 
-    ``on_save(date_iso, quantity) -> (ok, payload)``; when ok is False,
-    payload is an error message shown inline.
+    ``on_save(date_iso, quantity, location) -> (ok, payload)``; when ok is
+    False, payload is an error message shown inline.
     """
 
-    def __init__(self, parent, product: dict, on_save, entry: dict | None = None):
+    def __init__(self, parent, product: dict, on_save, entry: dict | None = None,
+                 stock: dict | None = None):
         super().__init__(parent)
         self.product = product
         self.on_save = on_save
         self.entry = entry
         self.result = None
+        self.stock = stock or {"total": 0, "shelf": 0, "backstock": 0}
         editing = entry is not None
 
         title = product.get("title") or "(no title)"
         self.title(("Edit expiration — " if editing else "Log expiration — ")
                    + title[:60])
         self.configure(bg=MAC["card"])
-        self.geometry("580x350")
+        self.geometry("580x430")
         self.resizable(False, False)
         self.transient(parent)
 
@@ -259,10 +269,30 @@ class ExpiryDialog(tk.Toplevel):
                  fg=MAC["secondary"], bg=MAC["card"]).grid(
             row=1, column=2, sticky="w", padx=(10, 0))
 
+        tk.Label(form, text="Location", font=(fam, 12),
+                 fg=MAC["text"], bg=MAC["card"]).grid(
+            row=2, column=0, sticky="w", padx=(0, 12), pady=7)
+        self.location_var = tk.StringVar(
+            value=(entry or {}).get("location", "backstock").capitalize())
+        self.location_combo = ttk.Combobox(
+            form, textvariable=self.location_var, state="readonly", width=20,
+            values=["Backstock", "Shelf"])
+        self.location_combo.grid(row=2, column=1, sticky="ew", pady=7)
+        tk.Label(form, text="where this stock is kept (shelf / backstock)",
+                 font=(fam, 10), fg=MAC["secondary"], bg=MAC["card"]).grid(
+            row=2, column=2, sticky="w", padx=(10, 0))
+
+        self.stock_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.stock_var, font=(fam, 11, "bold"),
+                 fg=MAC["text"], bg=MAC["card"], justify="left",
+                 wraplength=530, anchor="w").pack(anchor="w", pady=(12, 0))
+        self.qty_var.trace_add("write", lambda *a: self._update_stock_hint())
+        self._update_stock_hint()
+
         self.err_var = tk.StringVar(value="")
         tk.Label(outer, textvariable=self.err_var, font=(fam, 11),
                  fg=MAC["red"], bg=MAC["card"], justify="left",
-                 wraplength=530, anchor="w").pack(anchor="w", pady=(10, 0))
+                 wraplength=530, anchor="w").pack(anchor="w", pady=(8, 0))
 
         btns = tk.Frame(outer, bg=MAC["card"])
         btns.pack(fill="x", side="bottom", pady=(10, 0))
@@ -276,14 +306,31 @@ class ExpiryDialog(tk.Toplevel):
         self.bind("<Escape>", lambda e: self.destroy())
         self.after(20, self.date_entry.focus_set)
 
+    def _update_stock_hint(self):
+        total = int(self.stock.get("total") or 0)
+        shelf = int(self.stock.get("shelf") or 0)
+        back = int(self.stock.get("backstock") or 0)
+        old_qty = int(self.entry.get("quantity") or 0) if self.entry else 0
+        base = (f"Current stock: {total} units total "
+                f"(Shelf {shelf} · Backstock {back})")
+        raw = (self.qty_var.get() or "").strip()
+        if raw.isdigit():
+            qty = int(raw)
+            after = max(0, total - old_qty + qty)
+            base += f"  →  after this entry: {after} units"
+        else:
+            base += "  →  enter units to see the new stock total"
+        self.stock_var.set(base)
+
     def _submit(self, event=None):
         try:
             date_iso = parse_date_input(self.date_var.get())
             qty = parse_quantity(self.qty_var.get())
+            location = normalize_location(self.location_var.get())
         except ValueError as exc:
             self.err_var.set(str(exc))
             return "break"
-        ok, payload = self.on_save(date_iso, qty)
+        ok, payload = self.on_save(date_iso, qty, location)
         if not ok:
             self.err_var.set(str(payload))
             return "break"
@@ -317,6 +364,356 @@ class ExpiryDialog(tk.Toplevel):
         return btn
 
 
+# ── Inventory check dialog (location -> total -> lots loop) ──────────
+
+class InventoryCheckDialog(tk.Toplevel):
+    """Modal physical inventory check workflow.
+
+    Step 1: is this shelf stock or backstock?
+    Step 2: how many total units did you count?
+    Step 3+: enter an expiration date + unit count; if that count is below
+    the total from step 2 the dialog refreshes for another date + count
+    until all counted units are assigned.  On completion
+    ``on_complete(location, lots) -> (ok, payload)`` replaces the stored
+    lots for that product/location; cancellation saves nothing.
+    """
+
+    def __init__(self, parent, product: dict, on_complete,
+                 stock: dict | None = None):
+        super().__init__(parent)
+        self.product = product
+        self.on_complete = on_complete
+        self.stock = stock or {"total": 0, "shelf": 0, "backstock": 0}
+        self.result = None
+        self.location = ""
+        self.total = 0
+        self.lots: list[dict] = []
+        self.assigned = 0
+        self.step = "location"
+
+        title = product.get("title") or "(no title)"
+        self.title(f"Inventory check — {title[:60]}")
+        self.configure(bg=MAC["card"])
+        self.geometry("600x560")
+        self.resizable(False, False)
+        self.transient(parent)
+        fam = font_family("font")
+        mono = font_family("mono")
+
+        outer = tk.Frame(self, bg=MAC["card"], padx=22, pady=18)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Inventory check", font=(fam, 17, "bold"),
+                 fg=MAC["text"], bg=MAC["card"]).pack(anchor="w")
+        bits = [title]
+        for key in ("brand", "category", "size", "source"):
+            if product.get(key):
+                bits.append(str(product[key]))
+        tk.Label(outer, text=" · ".join(bits), font=(fam, 11),
+                 fg=MAC["secondary"], bg=MAC["card"], justify="left",
+                 wraplength=550, anchor="w").pack(anchor="w", pady=(4, 0))
+        tk.Label(outer, text=f"UPC/EAN  {product.get('upc', '')}",
+                 font=(mono, 11), fg=MAC["text"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(3, 0))
+        st = self.stock
+        tk.Label(outer,
+                 text=(f"Stock on record: {st.get('total', 0)} units "
+                       f"(Shelf {st.get('shelf', 0)} · "
+                       f"Backstock {st.get('backstock', 0)})"),
+                 font=(fam, 10), fg=MAC["secondary"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(4, 0))
+        tk.Frame(outer, bg=MAC["separator"], height=1).pack(
+            fill="x", pady=(10, 10))
+
+        self.body = tk.Frame(outer, bg=MAC["card"])
+        self.body.pack(fill="both", expand=True)
+
+        # Step 1 — location
+        self.loc_frame = tk.Frame(self.body, bg=MAC["card"])
+        tk.Label(self.loc_frame, text="Is this shelf stock or backstock?",
+                 font=(fam, 14, "bold"), fg=MAC["text"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(4, 10))
+        loc_btns = tk.Frame(self.loc_frame, bg=MAC["card"])
+        loc_btns.pack(anchor="w", pady=(0, 6))
+        ExpiryDialog._mac_button(
+            loc_btns, "Shelf stock",
+            lambda: self._choose_location("shelf"), primary=True).pack(
+            side="left", padx=(0, 10))
+        ExpiryDialog._mac_button(
+            loc_btns, "Backstock",
+            lambda: self._choose_location("backstock"), primary=True).pack(
+            side="left")
+        tk.Label(self.loc_frame,
+                 text="Shelf = out on the sales floor · Backstock = storage/back room.",
+                 font=(fam, 10), fg=MAC["secondary"],
+                 bg=MAC["card"]).pack(anchor="w", pady=(8, 0))
+
+        # Step 2 — total units counted
+        self.total_frame = tk.Frame(self.body, bg=MAC["card"])
+        self.total_heading = tk.Label(
+            self.total_frame, text="How many total units did you count?",
+            font=(fam, 14, "bold"), fg=MAC["text"], bg=MAC["card"])
+        self.total_heading.pack(anchor="w", pady=(4, 10))
+        total_row = tk.Frame(self.total_frame, bg=MAC["card"])
+        total_row.pack(anchor="w")
+        self.total_var = tk.StringVar(value="")
+        self.total_entry = ttk.Entry(total_row, textvariable=self.total_var,
+                                     width=12)
+        self.total_entry.pack(side="left")
+        tk.Label(total_row, text="total units", font=(fam, 11),
+                 fg=MAC["secondary"], bg=MAC["card"]).pack(
+            side="left", padx=(8, 0))
+        tk.Label(self.total_frame,
+                 text="Enter the full physical count for this location "
+                      "(0 clears the location's stored lots).",
+                 font=(fam, 10), fg=MAC["secondary"], bg=MAC["card"],
+                 justify="left", wraplength=540).pack(anchor="w", pady=(8, 8))
+        total_btns = tk.Frame(self.total_frame, bg=MAC["card"])
+        total_btns.pack(anchor="w")
+        ExpiryDialog._mac_button(total_btns, "Continue",
+                                 self._submit_total, primary=True).pack(
+            side="left", padx=(0, 8))
+        ExpiryDialog._mac_button(total_btns, "Back",
+                                 self._back_to_location).pack(side="left")
+
+        # Step 3+ — expiration date + unit count lots
+        self.lots_frame = tk.Frame(self.body, bg=MAC["card"])
+        self.lots_heading = tk.Label(
+            self.lots_frame, text="Expiration date + unit count",
+            font=(fam, 14, "bold"), fg=MAC["text"], bg=MAC["card"])
+        self.lots_heading.pack(anchor="w", pady=(0, 6))
+        self.progress_var = tk.StringVar(value="")
+        tk.Label(self.lots_frame, textvariable=self.progress_var,
+                 font=(fam, 11, "bold"), fg=MAC["text"], bg=MAC["card"],
+                 justify="left", wraplength=550).pack(anchor="w", pady=(0, 8))
+        lot_form = tk.Frame(self.lots_frame, bg=MAC["card"])
+        lot_form.pack(anchor="w")
+        tk.Label(lot_form, text="Date", font=(fam, 11),
+                 fg=MAC["text"], bg=MAC["card"]).grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+        self.date_var = tk.StringVar(value="")
+        self.date_entry = ttk.Entry(lot_form, textvariable=self.date_var,
+                                    width=16)
+        self.date_entry.grid(row=0, column=1, sticky="w", pady=4)
+        tk.Label(lot_form, text="YYYY-MM-DD", font=(fam, 10),
+                 fg=MAC["secondary"], bg=MAC["card"]).grid(
+            row=0, column=2, sticky="w", padx=(8, 16))
+        tk.Label(lot_form, text="Units", font=(fam, 11),
+                 fg=MAC["text"], bg=MAC["card"]).grid(
+            row=0, column=3, sticky="w", padx=(0, 8), pady=4)
+        self.lot_qty_var = tk.StringVar(value="")
+        self.lot_qty_entry = ttk.Entry(lot_form, textvariable=self.lot_qty_var,
+                                       width=10)
+        self.lot_qty_entry.grid(row=0, column=4, sticky="w", pady=4)
+        lot_btns = tk.Frame(self.lots_frame, bg=MAC["card"])
+        lot_btns.pack(anchor="w", pady=(10, 6))
+        ExpiryDialog._mac_button(lot_btns, "Add lot",
+                                 self._submit_lot, primary=True).pack(
+            side="left", padx=(0, 8))
+        self.remove_btn = ExpiryDialog._mac_button(
+            lot_btns, "Remove last", self._remove_last)
+        self.remove_btn.pack(side="left")
+        self.lots_var = tk.StringVar(value="No lots added yet.")
+        tk.Label(self.lots_frame, textvariable=self.lots_var, font=(mono, 10),
+                 fg=MAC["text"], bg=MAC["bg"], relief="flat", anchor="w",
+                 justify="left", padx=10, pady=8, wraplength=520).pack(
+            fill="x", anchor="w", pady=(6, 0))
+
+        self.err_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.err_var, font=(fam, 11),
+                 fg=MAC["red"], bg=MAC["card"], justify="left",
+                 wraplength=550, anchor="w").pack(anchor="w", pady=(8, 0))
+
+        btns = tk.Frame(outer, bg=MAC["card"])
+        btns.pack(fill="x", side="bottom", pady=(8, 0))
+        ExpiryDialog._mac_button(btns, "Cancel check",
+                                 self.destroy).pack(side="right")
+
+        self.bind("<Return>", self._on_return)
+        self.bind("<KP_Enter>", self._on_return)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self._show_step("location")
+
+    def _show_step(self, step: str) -> None:
+        self.step = step
+        for frame in (self.loc_frame, self.total_frame, self.lots_frame):
+            frame.pack_forget()
+        if step == "location":
+            self.loc_frame.pack(fill="both", expand=True)
+        elif step == "total":
+            self.total_heading.configure(
+                text=(f"How many total units did you count? "
+                      f"({self.location.capitalize()})"))
+            self.total_frame.pack(fill="both", expand=True)
+            self.after(20, self.total_entry.focus_set)
+        else:
+            self.lots_heading.configure(
+                text=f"Expiration date + unit count ({self.location.capitalize()})")
+            self.lots_frame.pack(fill="both", expand=True)
+            self.after(20, self.date_entry.focus_set)
+
+    def _choose_location(self, location: str) -> None:
+        self.location = location
+        self.err_var.set("")
+        self.total_var.set("")
+        self._show_step("total")
+
+    def _back_to_location(self) -> None:
+        self.err_var.set("")
+        self._show_step("location")
+
+    def _submit_total(self, event=None):
+        try:
+            raw = (self.total_var.get() or "").strip()
+            if not raw.isdigit():
+                raise ValueError("Total units must be a whole number (0 or more).")
+            total = int(raw)
+        except ValueError as exc:
+            self.err_var.set(str(exc))
+            return "break"
+        self.err_var.set("")
+        self.total = total
+        self.lots = []
+        self.assigned = 0
+        if total == 0:
+            self._finish()
+            return "break"
+        self.lot_qty_var.set("")
+        self.date_var.set("")
+        self._update_lots()
+        self._show_step("lots")
+        return "break"
+
+    def _submit_lot(self, event=None):
+        if self.step != "lots":
+            return self._on_return(event)
+        try:
+            date_iso = parse_date_input(self.date_var.get())
+            qty_raw = (self.lot_qty_var.get() or "").strip()
+            if not qty_raw.isdigit():
+                raise ValueError("Unit count must be a whole number (1 or more).")
+            qty = int(qty_raw)
+            if qty <= 0:
+                raise ValueError("Unit count must be at least 1.")
+        except ValueError as exc:
+            self.err_var.set(str(exc))
+            return "break"
+        remaining = self.total - self.assigned
+        if qty > remaining:
+            self.err_var.set(
+                f"Only {remaining} unit(s) remain to assign to dates.")
+            return "break"
+        self.lots.append({"expiration_date": date_iso, "quantity": qty})
+        self.assigned += qty
+        self.err_var.set("")
+        if self.assigned >= self.total:
+            self._finish()
+            return "break"
+        self.date_var.set("")
+        self.lot_qty_var.set("")
+        self._update_lots()
+        self.after(10, self.date_entry.focus_set)
+        return "break"
+
+    def _remove_last(self):
+        if not self.lots:
+            return
+        popped = self.lots.pop()
+        self.assigned = max(0, self.assigned - int(popped.get("quantity") or 0))
+        self.err_var.set("")
+        self._update_lots()
+
+    def _update_lots(self):
+        remaining = max(0, self.total - self.assigned)
+        self.progress_var.set(
+            f"{self.assigned} of {self.total} units assigned · "
+            f"{remaining} remaining — add a date and unit count"
+            if remaining else f"{self.assigned} of {self.total} units assigned")
+        if self.lots:
+            lines = [f"{i + 1}. {lot['expiration_date']} — {lot['quantity']} units"
+                     for i, lot in enumerate(self.lots)]
+            self.lots_var.set("Lots added:\n" + "\n".join(lines))
+        else:
+            self.lots_var.set("No lots added yet.")
+        try:
+            self.remove_btn.configure(
+                state="normal" if self.lots else "disabled")
+        except Exception:
+            pass
+
+    def _finish(self):
+        ok, payload = self.on_complete(self.location, list(self.lots))
+        if not ok:
+            self.err_var.set(str(payload))
+            return
+        self.result = payload
+        self.destroy()
+
+    def _on_return(self, event=None):
+        if self.step == "total":
+            return self._submit_total(event)
+        if self.step == "lots":
+            return self._submit_lot(event)
+        return "break"
+
+
+# ── Desktop email recipients dialog (running spoilage-mail.json list) ──
+
+class RecipientsDialog(tk.Toplevel):
+    """Edit the desktop SMTP report recipient list (to_addrs)."""
+
+    def __init__(self, parent, emails: list[str], on_save):
+        super().__init__(parent)
+        self.on_save = on_save
+        self.result = None
+        self.title("Report email recipients")
+        self.configure(bg=MAC["card"])
+        self.geometry("560x390")
+        self.resizable(False, False)
+        self.transient(parent)
+        fam = font_family("font")
+        mono = font_family("mono")
+
+        outer = tk.Frame(self, bg=MAC["card"], padx=22, pady=18)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text="Report email recipients", font=(fam, 17, "bold"),
+                 fg=MAC["text"], bg=MAC["card"]).pack(anchor="w")
+        tk.Label(outer,
+                 text=("Running list for the daily spoilage report sent from "
+                       "this desktop app (saved in spoilage-mail.json). "
+                       "One address per line or separated by commas. "
+                       "The web app's admin list controls cloud daily emails."),
+                 font=(fam, 10), fg=MAC["secondary"], bg=MAC["card"],
+                 justify="left", wraplength=500, anchor="w").pack(
+            anchor="w", pady=(4, 10))
+        self.text = tk.Text(outer, height=10, wrap="word", font=(mono, 11),
+                            bg=MAC["bg"], fg=MAC["text"], relief="flat",
+                            padx=10, pady=8)
+        self.text.pack(fill="both", expand=True)
+        self.text.insert("1.0", "\n".join(emails or []))
+        self.err_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self.err_var, font=(fam, 11),
+                 fg=MAC["red"], bg=MAC["card"], justify="left",
+                 wraplength=500, anchor="w").pack(anchor="w", pady=(8, 0))
+        btns = tk.Frame(outer, bg=MAC["card"])
+        btns.pack(fill="x", pady=(10, 0))
+        ExpiryDialog._mac_button(btns, "Save recipients", self._submit,
+                                 primary=True).pack(side="right")
+        ExpiryDialog._mac_button(btns, "Cancel", self.destroy).pack(
+            side="right", padx=(0, 8))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.after(20, self.text.focus_set)
+
+    def _submit(self, event=None):
+        raw = self.text.get("1.0", "end").strip()
+        ok, payload = self.on_save(raw)
+        if not ok:
+            self.err_var.set(str(payload))
+            return "break"
+        self.result = payload
+        self.destroy()
+        return "break"
+
+
 # ── Daily expiring report popup ──────────────────────────────────────
 
 class ReportDialog(tk.Toplevel):
@@ -335,7 +732,7 @@ class ReportDialog(tk.Toplevel):
         tk.Label(self, text="Expiring report", font=(fam, 16, "bold"),
                  fg=MAC["text"], bg=MAC["card"]).pack(anchor="w",
                                                      padx=22, pady=(18, 2))
-        tk.Label(self, text=subtitle or "Items expiring today and the next two days",
+        tk.Label(self, text=subtitle or "Items expiring in the coming week (7 days)",
                  font=(fam, 11), fg=MAC["secondary"],
                  bg=MAC["card"]).pack(anchor="w", padx=22)
 
@@ -376,12 +773,13 @@ class SpoilageApp:
         ("status", "Status", 96),
         ("expires", "Expires", 92),
         ("upc", "UPC/EAN", 118),
-        ("title", "Product", 210),
-        ("brand", "Brand", 108),
-        ("category", "Category", 132),
+        ("title", "Product", 190),
+        ("brand", "Brand", 96),
+        ("category", "Category", 116),
         ("stock", "Stock", 56),
-        ("source", "Source", 86),
-        ("logged", "Logged", 82),
+        ("location", "Location", 86),
+        ("source", "Source", 78),
+        ("logged", "Logged", 76),
     ]
 
     def __init__(self, root: tk.Tk, store_path=None, reference_dir=None):
@@ -398,6 +796,7 @@ class SpoilageApp:
         self._times: list[float] = []
         self._last_scan = ("", 0.0)
         self._modal_open = False
+        self.scan_mode = "delivery"
         self._sort_col = "expires"
         self._sort_desc = False
         self._email_busy = False
@@ -452,6 +851,9 @@ class SpoilageApp:
         self.stats_var = tk.StringVar(value="")
         tk.Label(right, textvariable=self.stats_var, font=(fam, 11),
                  fg=MAC["secondary"], bg=MAC["bg"], justify="right").pack(anchor="e")
+        self.red_flag_var = tk.StringVar(value="")
+        tk.Label(right, textvariable=self.red_flag_var, font=(fam, 11, "bold"),
+                 fg="#991B1B", bg=MAC["bg"], justify="right").pack(anchor="e")
 
         # Toolbar: reference-database filter + actions
         toolbar = tk.Frame(root, bg=MAC["bg"])
@@ -473,14 +875,19 @@ class SpoilageApp:
         self.email_btn = self._mac_button(toolbar, "Send email",
                                           self._send_email_now)
         self.email_btn.pack(side="left", padx=(0, 4))
-        self.sync_btn = self._mac_button(toolbar, "Sync now",
-                                         self._sync_now)
-        self.sync_btn.pack(side="left", padx=(0, 4))
-        self._mac_button(toolbar, "↻ Reload",
-                         self._reload_reference).pack(side="left", padx=(0, 4))
         self.export_btn = self._mac_button(toolbar, "Export ▾",
                                            self._show_export_menu)
         self.export_btn.pack(side="right")
+        # Second action row keeps every button visible at the 980px min width.
+        toolbar2 = tk.Frame(root, bg=MAC["bg"])
+        toolbar2.pack(fill="x", padx=24, pady=(0, 8))
+        self._mac_button(toolbar2, "Email recipients…",
+                         self._edit_recipients).pack(side="left", padx=(0, 4))
+        self.sync_btn = self._mac_button(toolbar2, "Sync now",
+                                         self._sync_now)
+        self.sync_btn.pack(side="left", padx=(0, 4))
+        self._mac_button(toolbar2, "↻ Reload",
+                         self._reload_reference).pack(side="left", padx=(0, 4))
 
         tk.Frame(root, bg=MAC["separator"], height=1).pack(
             fill="x", padx=24, pady=(2, 0))
@@ -488,17 +895,27 @@ class SpoilageApp:
         # Scan row
         scan_row = tk.Frame(root, bg=MAC["bg"])
         scan_row.pack(fill="x", padx=24, pady=(10, 4))
+        tk.Label(scan_row, text="Mode:", font=(fam, 11),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left")
+        self.mode_var = tk.StringVar(value="Delivery check-in")
+        self.mode_combo = ttk.Combobox(
+            scan_row, textvariable=self.mode_var, state="readonly", width=18,
+            values=["Delivery check-in", "Inventory check"])
+        self.mode_combo.pack(side="left", padx=(6, 12))
+        self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_change)
         tk.Label(scan_row, text="Scan or enter UPC/EAN:", font=(fam, 12),
                  fg=MAC["text"], bg=MAC["bg"]).pack(side="left")
-        self.scan_entry = ttk.Entry(scan_row, width=26)
+        self.scan_entry = ttk.Entry(scan_row, width=22)
         self.scan_entry.pack(side="left", padx=(8, 8))
         self.scan_entry.bind("<Return>", self._manual_add)
         self.scan_entry.bind("<KP_Enter>", self._manual_add)
         self._mac_button(scan_row, "Enter", self._manual_add,
                          primary=True).pack(side="left")
-        tk.Label(scan_row, text="Scanner bursts are detected anywhere in the window",
-                 font=(fam, 10), fg=MAC["secondary"],
-                 bg=MAC["bg"]).pack(side="left", padx=(10, 0))
+        self.scan_hint_var = tk.StringVar(
+            value="Delivery: date + units (adds to stock)")
+        tk.Label(scan_row, textvariable=self.scan_hint_var, font=(fam, 10),
+                 fg=MAC["secondary"], bg=MAC["bg"]).pack(side="left",
+                                                       padx=(10, 0))
 
         # Search row
         search_row = tk.Frame(root, bg=MAC["bg"])
@@ -538,12 +955,15 @@ class SpoilageApp:
         self.tree.bind("<Double-1>", self._edit_selected)
         self.tree.tag_configure("even", background=MAC["card"])
         self.tree.tag_configure("odd", background="#FAFAFA")
-        self.tree.tag_configure("expired", background="#FFE3E1",
-                                foreground="#A61B1B")
-        self.tree.tag_configure("today", background="#FFF1CC",
-                                foreground="#7A4E00")
-        self.tree.tag_configure("soon", background="#FFF8E1",
-                                foreground="#6B5200")
+        # Color codes: expired/today red, tomorrow orange, in 2 days yellow.
+        self.tree.tag_configure("expired", background="#FFD6D6",
+                                foreground="#8B0000")
+        self.tree.tag_configure("today", background="#FFE0E0",
+                                foreground="#991B1B")
+        self.tree.tag_configure("tomorrow", background="#FFEDD5",
+                                foreground="#9A3412")
+        self.tree.tag_configure("two_days", background="#FEF9C3",
+                                foreground="#854D0E")
 
         # Activity log
         log_wrap = tk.Frame(root, bg=MAC["bg"])
@@ -608,7 +1028,7 @@ class SpoilageApp:
         s = self.store.stats(today=date.today(), days_ahead=REPORT_DAYS)
         self.stats_var.set(
             f"{s['entries']} entries · {s['units']} units · "
-            f"{s['expiring']} expiring in next {REPORT_DAYS} days · "
+            f"{s['expiring']} expiring in next {REPORT_DAYS + 1} days · "
             f"{s['expired']} expired")
 
     def _refresh_source_choices(self) -> None:
@@ -645,7 +1065,7 @@ class SpoilageApp:
             self.tree.delete(iid)
         for idx, r in enumerate(rows):
             level = r["level"]
-            if level in ("expired", "today", "soon"):
+            if level in ("expired", "today", "tomorrow", "two_days"):
                 tags = (level,)
             else:
                 tags = ("even" if idx % 2 == 0 else "odd",)
@@ -653,12 +1073,23 @@ class SpoilageApp:
                 "", "end", iid=str(r["id"]), tags=tags,
                 values=(r["status"], r["expiration_date"], r["upc"],
                         r["title"] or "(unknown product)", r["brand"],
-                        r["category"], r["quantity"], r["source_db"],
+                        r["category"], r["quantity"],
+                        str(r.get("location") or "backstock"),
+                        r["source_db"],
                         _format_logged(r["recorded_at"])))
         if prefer_id is not None and self.tree.exists(str(prefer_id)):
             self.tree.selection_set(str(prefer_id))
             self.tree.focus(str(prefer_id))
             self.tree.see(str(prefer_id))
+        flags = red_flag_items(rows, today=date.today())
+        if flags:
+            top = flags[0]
+            more = f" (+{len(flags) - 1} more)" if len(flags) > 1 else ""
+            self.red_flag_var.set(
+                f"🚩 RED FLAG: {top['title'] or top['upc']} — "
+                f"{top['units']} units expiring in 3–4 days{more}")
+        else:
+            self.red_flag_var.set("")
         self.update_stats()
 
     # ------------------------------------------------------------------
@@ -781,8 +1212,26 @@ class SpoilageApp:
             return
 
         self._log(f"{code}  {product.get('title') or '(no title)'}  "
-                  f"[{product.get('source', '')}] — enter date + stock")
-        self._open_entry_dialog(product)
+                  f"[{product.get('source', '')}] — "
+                  + ("inventory check" if self.scan_mode == "inventory"
+                     else "enter date + stock"))
+        if self.scan_mode == "inventory":
+            self._open_inventory_check_dialog(product)
+        else:
+            self._open_entry_dialog(product)
+
+    def _on_mode_change(self, event=None):
+        val = self.mode_var.get()
+        if val.startswith("Inventory"):
+            self.scan_mode = "inventory"
+            self.scan_hint_var.set("Inventory check: shelf/backstock → total → date lots")
+            self._log("Mode: Inventory check — scan UPC, choose shelf/backstock, "
+                      "enter total units, then add date + unit lots.")
+        else:
+            self.scan_mode = "delivery"
+            self.scan_hint_var.set("Delivery: date + units (adds to stock)")
+            self._log("Mode: Delivery check-in — scan UPC, enter expiration date "
+                      "+ units; stock is added automatically.")
 
     # ------------------------------------------------------------------
     # Entry dialog / edit / delete
@@ -801,15 +1250,18 @@ class SpoilageApp:
             pass
 
     def _open_entry_dialog(self, product: dict, entry: dict | None = None):
-        """Open the 2-field (date + stock) dialog; save into the store."""
-        def on_save(date_iso: str, qty: int):
+        """Open the delivery date + units + stock dialog; save to the store."""
+        stock = self.store.stock_by_location(product["upc"])
+
+        def on_save(date_iso: str, qty: int, location: str):
             try:
                 if entry is None:
                     rec = self.store.add_entry(
                         product["upc"], date_iso, qty,
-                        product.get("source", ""))
+                        product.get("source", ""), location=location)
                 else:
-                    rec = self.store.update_entry(entry["id"], date_iso, qty)
+                    rec = self.store.update_entry(
+                        entry["id"], date_iso, qty, location=location)
                     if rec is None:
                         return False, "This entry no longer exists."
             except ValueError as exc:
@@ -817,7 +1269,8 @@ class SpoilageApp:
             return True, rec
 
         self._modal_open = True
-        dlg = ExpiryDialog(self.root, product, on_save, entry=entry)
+        dlg = ExpiryDialog(self.root, product, on_save, entry=entry,
+                           stock=stock)
         self._center_dialog(dlg)
         try:
             dlg.grab_set()
@@ -832,17 +1285,67 @@ class SpoilageApp:
                 self._log(
                     f"Logged: {product.get('title') or product['upc']} — "
                     f"expires {saved['expiration_date']} · "
-                    f"stock {saved['quantity']} "
+                    f"stock {saved['quantity']} · "
+                    f"{saved.get('location', 'backstock')} "
                     f"[{saved.get('source_db', '')}]")
+                self._log(
+                    f"Current stock for {product.get('title') or product['upc']}: "
+                    f"{self.store.current_stock(product['upc'])} units")
             else:
                 self._log(
                     f"Updated entry #{entry['id']}: "
                     f"{product.get('upc', saved['upc'])} — "
                     f"expires {saved['expiration_date']} · "
-                    f"stock {saved['quantity']}")
+                    f"stock {saved['quantity']} · "
+                    f"{saved.get('location', 'backstock')}")
             self.refresh_list(prefer_id=saved["id"])
         else:
             self._log("Expiration entry cancelled — nothing logged.")
+        try:
+            self.scan_entry.focus_set()
+            self.root.update_idletasks()
+        except Exception:
+            pass
+
+    def _open_inventory_check_dialog(self, product: dict):
+        """Inventory check workflow: location -> total -> date/unit lots."""
+        upc = product["upc"]
+        stock = self.store.stock_by_location(upc)
+
+        def on_complete(location: str, lots: list[dict]):
+            try:
+                rows = self.store.replace_count_lots(
+                    upc, location, lots, product.get("source", ""))
+            except ValueError as exc:
+                return False, str(exc)
+            return True, rows
+
+        self._modal_open = True
+        dlg = InventoryCheckDialog(self.root, product, on_complete,
+                                   stock=stock)
+        self._center_dialog(dlg)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.wait_window()
+        self._modal_open = False
+        self._buf, self._times = [], []
+        saved = dlg.result
+        if saved is not None:
+            loc = dlg.location
+            rows = self.store.list_entries()
+            mine = [r for r in rows if r["upc"] == upc
+                    and (r.get("location") or "backstock") == loc]
+            units = sum(int(r.get("quantity") or 0) for r in mine)
+            self._log(
+                f"Inventory check ({loc}): "
+                f"{product.get('title') or upc} — stock {units} unit(s) "
+                f"across {len(mine)} lot(s) "
+                f"[{product.get('source', '')}]")
+            self.refresh_list()
+        else:
+            self._log("Inventory check cancelled — nothing changed.")
         try:
             self.scan_entry.focus_set()
             self.root.update_idletasks()
@@ -899,10 +1402,42 @@ class SpoilageApp:
         entries = expiring_entries(self.store, self.catalog, today=today,
                                    days_ahead=REPORT_DAYS)
         text = daily_report_text(entries, today=today, days_ahead=REPORT_DAYS)
-        subtitle = (f"{len(entries)} item(s) expiring today, tomorrow and "
-                    f"in {REPORT_DAYS} days — {today.isoformat()}")
+        subtitle = (f"{len(entries)} item(s) expiring in the coming week "
+                    f"({REPORT_DAYS + 1} days) — {today.isoformat()}")
         dlg = ReportDialog(self.root, text, subtitle)
         self._center_dialog(dlg)
+
+    def _edit_recipients(self) -> None:
+        """Edit the desktop SMTP report recipient list (to_addrs)."""
+        try:
+            cfg = load_mail_config()
+            current = list(cfg.to_addrs)
+        except Exception:
+            current = []
+
+        def on_save(raw: str):
+            try:
+                emails = save_mail_recipients(raw)
+            except OSError as exc:
+                return False, f"Could not save recipients: {exc}"
+            self._log("Report recipients saved: "
+                      + (", ".join(emails) if emails else "(none)"))
+            return True, emails
+
+        self._modal_open = True
+        dlg = RecipientsDialog(self.root, current, on_save)
+        self._center_dialog(dlg)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.wait_window()
+        self._modal_open = False
+        self._buf, self._times = [], []
+        try:
+            self.scan_entry.focus_set()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Export

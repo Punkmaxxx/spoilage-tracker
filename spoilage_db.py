@@ -9,10 +9,12 @@ expiration-date / incoming-stock entries:
                 recorded_at, updated_at)
 
 Scanning a product in the GUI/CLI matches it against the reference
-catalogue, then asks for two things: the expiration date and the stock /
-inventory received.  Entries are listed by expiration date with a status
-(Expired / Today / Tomorrow / In N days); the daily report covers today and
-the next two days so it can later feed a once-a-day email.
+catalogue.  Delivery check-in asks for an expiration date and the units
+received; inventory check records a physical count split by shelf/backstock
+location and expiration-date lots.  Entries are listed by expiration date
+with a status (Expired / Today / Tomorrow / In N days / ...); the report
+covers the coming 7 days (today + next 6) and includes red-flag notices for
+large quantities expiring in 3-4 days.
 """
 
 from __future__ import annotations
@@ -29,8 +31,39 @@ APP_NAME = "Spoilage Tracker"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_STORE_NAME = "spoilage.db"
 DEFAULT_DATABASE_LABEL = "default"
-REPORT_DAYS = 2      # "today + the next two days"
-SOON_DAYS = 2        # entries this close (inclusive of today) count as soon
+REPORT_DAYS = 6      # whole coming week: today + next 6 days (7-day window)
+SOON_DAYS = 2        # entries this close (inclusive of today) are color-coded
+RED_FLAG_DAYS = (3, 4)  # days ahead that trigger a sale-planning red flag
+RED_FLAG_UNITS = 12     # minimum units expiring in RED_FLAG_DAYS to flag
+LOCATIONS = ("shelf", "backstock")
+DEFAULT_LOCATION = "backstock"
+ENTRY_MODES = ("delivery", "inventory")
+
+
+def normalize_location(value, default=DEFAULT_LOCATION) -> str:
+    """Normalize shelf/backstock location; blank -> default."""
+    s = str(value or "").strip().lower()
+    if not s:
+        return default
+    if s in ("shelf", "shelves"):
+        return "shelf"
+    if s in ("backstock", "back stock", "back-stock", "storage"):
+        return "backstock"
+    raise ValueError("Location must be 'shelf' or 'backstock'.")
+
+
+def red_flag_threshold(value=None) -> int:
+    """Minimum units for a red flag (env SPOILAGE_RED_FLAG_UNITS / default 12)."""
+    if value is not None:
+        try:
+            return max(1, int(value))
+        except (TypeError, ValueError):
+            pass
+    raw = os.environ.get("SPOILAGE_RED_FLAG_UNITS")
+    try:
+        return max(1, int(raw)) if raw not in (None, "") else RED_FLAG_UNITS
+    except (TypeError, ValueError):
+        return RED_FLAG_UNITS
 
 # --------------------------------------------------------------------------
 # Reference databases (products created by the barcode-inventory scanner)
@@ -292,7 +325,8 @@ def expiry_status(expiration_date: str,
                   today: date | None = None) -> tuple[str, str]:
     """Return (label, level) for one expiration date.
 
-    levels: expired | today | soon (<=SOON_DAYS days) | upcoming | ok
+    levels: expired | today | tomorrow | two_days | upcoming | ok
+    (today/tomorrow/two_days get red/orange/yellow highlighting).
     """
     days = days_until(expiration_date, today)
     if days < 0:
@@ -300,9 +334,9 @@ def expiry_status(expiration_date: str,
     if days == 0:
         return ("Today", "today")
     if days == 1:
-        return ("Tomorrow", "soon")
-    if days <= SOON_DAYS:
-        return (f"In {days} days", "soon")
+        return ("Tomorrow", "tomorrow")
+    if days == 2:
+        return ("In 2 days", "two_days")
     if days <= 7:
         return (f"In {days} days", "upcoming")
     return (f"In {days} days", "ok")
@@ -319,6 +353,8 @@ CREATE TABLE IF NOT EXISTS expirations (
     expiration_date TEXT NOT NULL,              -- ISO YYYY-MM-DD
     quantity        INTEGER NOT NULL DEFAULT 0, -- stock / inventory received
     source_db       TEXT DEFAULT '',            -- reference database label
+    location        TEXT NOT NULL DEFAULT 'backstock', -- shelf | backstock
+    entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
     recorded_at     TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );
@@ -331,8 +367,9 @@ CREATE TABLE IF NOT EXISTS meta (
 """
 
 EXPORT_FIELDS = ("upc", "title", "brand", "category", "size",
-                 "expiration_date", "days_until", "status", "quantity",
-                 "source_db", "recorded_at", "updated_at", "id")
+                 "location", "entry_mode", "expiration_date", "days_until",
+                 "status", "quantity", "source_db",
+                 "recorded_at", "updated_at", "id")
 
 
 def default_store_path() -> Path:
@@ -356,7 +393,21 @@ class SpoilageStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         with self._lock:
             self.conn.executescript(SCHEMA)
+            self._migrate_columns_locked()
             self.conn.commit()
+
+    def _migrate_columns_locked(self) -> None:
+        """Add stage-one columns to an existing local database in place."""
+        cols = {r["name"] for r in self.conn.execute(
+            "PRAGMA table_info(expirations)").fetchall()}
+        if "location" not in cols:
+            self.conn.execute(
+                "ALTER TABLE expirations ADD COLUMN location TEXT NOT NULL "
+                "DEFAULT 'backstock'")
+        if "entry_mode" not in cols:
+            self.conn.execute(
+                "ALTER TABLE expirations ADD COLUMN entry_mode TEXT NOT NULL "
+                "DEFAULT 'delivery'")
 
     # -- validation helpers ---------------------------------------------
     @staticmethod
@@ -370,27 +421,40 @@ class SpoilageStore:
 
     # -- writes -----------------------------------------------------------
     def add_entry(self, upc: str, expiration_date: str, quantity,
-                  source_db: str = "", today: date | None = None) -> dict:
-        """Record one incoming batch: expiration date + stock quantity."""
+                  source_db: str = "", today: date | None = None,
+                  location: str = DEFAULT_LOCATION,
+                  entry_mode: str = "delivery") -> dict:
+        """Record one delivery/incoming batch: expiration date + units.
+
+        Delivery mode automatically adds this quantity to the product's
+        current stock total; ``location`` is shelf/backstock (default
+        backstock).
+        """
         upc = self._check_upc(upc)
         exp = parse_date_input(expiration_date, today=today)
         qty = parse_quantity(quantity)
+        loc = normalize_location(location)
+        mode = str(entry_mode or "delivery").strip().lower()
+        if mode not in ENTRY_MODES:
+            mode = "delivery"
         now = now_iso()
         with self._lock:
             cur = self.conn.execute(
                 """INSERT INTO expirations
-                   (upc, expiration_date, quantity, source_db,
-                    recorded_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (upc, exp, qty, (source_db or "").strip(), now, now))
+                   (upc, expiration_date, quantity, source_db, location,
+                    entry_mode, recorded_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (upc, exp, qty, (source_db or "").strip(), loc, mode,
+                 now, now))
             self._mark_dirty_locked()
             self.conn.commit()
             entry_id = cur.lastrowid
         return self.get_entry(entry_id) or {}
 
     def update_entry(self, entry_id: int, expiration_date=None,
-                     quantity=None, today: date | None = None) -> dict | None:
-        """Change the date and/or stock of an existing entry.
+                     quantity=None, today: date | None = None,
+                     location=None) -> dict | None:
+        """Change the date, stock and/or location of an existing entry.
 
         Returns the updated row, or None when the entry does not exist.
         """
@@ -406,6 +470,8 @@ class SpoilageStore:
                     expiration_date, today=today)
             if quantity is not None:
                 updates["quantity"] = parse_quantity(quantity)
+            if location is not None:
+                updates["location"] = normalize_location(location)
             if updates:
                 updates["updated_at"] = now_iso()
                 sets = ", ".join(f"{col} = ?" for col in updates)
@@ -415,6 +481,47 @@ class SpoilageStore:
                 self._mark_dirty_locked()
                 self.conn.commit()
         return self.get_entry(entry_id)
+
+    def replace_count_lots(self, upc: str, location: str,
+                           lots: list[dict], source_db: str = "",
+                           today: date | None = None) -> list[dict]:
+        """Inventory check: replace counted lots for (upc, location).
+
+        Existing entries for this product at this location are removed and
+        the counted expiration-date/unit lots are inserted atomically.  A new
+        ``backstock`` check also clears legacy rows that had no location.
+        Empty ``lots`` means zero stock at this location (clears it).
+        """
+        upc = self._check_upc(upc)
+        loc = normalize_location(location)
+        clean: list[tuple[str, int]] = []
+        for lot in lots or []:
+            exp = parse_date_input(lot.get("expiration_date"), today=today)
+            qty = parse_quantity(lot.get("quantity"))
+            if qty > 0:
+                clean.append((exp, qty))
+        clean.sort(key=lambda item: item[0])
+        now = now_iso()
+        with self._lock:
+            if loc == "backstock":
+                self.conn.execute(
+                    "DELETE FROM expirations WHERE upc = ? AND "
+                    "(location = ? OR location = '' OR location IS NULL)",
+                    (upc, loc))
+            else:
+                self.conn.execute(
+                    "DELETE FROM expirations WHERE upc = ? AND location = ?",
+                    (upc, loc))
+            for exp, qty in clean:
+                self.conn.execute(
+                    """INSERT INTO expirations
+                       (upc, expiration_date, quantity, source_db, location,
+                        entry_mode, recorded_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, 'inventory', ?, ?)""",
+                    (upc, exp, qty, (source_db or "").strip(), loc, now, now))
+            self._mark_dirty_locked()
+            self.conn.commit()
+        return [r for r in self.list_entries() if r["upc"] == upc]
 
     def delete_entry(self, entry_id) -> bool:
         with self._lock:
@@ -432,6 +539,36 @@ class SpoilageStore:
                 "SELECT * FROM expirations WHERE id = ?",
                 (int(entry_id),)).fetchone()
         return dict(row) if row else None
+
+    def current_stock(self, upc: str, location: str | None = None) -> int:
+        """Total units on hand for a product (optionally one location)."""
+        upc = self._check_upc(upc)
+        rows = self.list_entries()
+        loc = None
+        if location:
+            loc = normalize_location(location)
+        total = 0
+        for r in rows:
+            if r["upc"] != upc:
+                continue
+            row_loc = normalize_location(r.get("location"))
+            if loc and row_loc != loc:
+                continue
+            total += int(r.get("quantity") or 0)
+        return total
+
+    def stock_by_location(self, upc: str) -> dict:
+        """Return {'total': N, 'shelf': N, 'backstock': N} for a product."""
+        upc = self._check_upc(upc)
+        out = {"total": 0, "shelf": 0, "backstock": 0}
+        for r in self.list_entries():
+            if r["upc"] != upc:
+                continue
+            qty = int(r.get("quantity") or 0)
+            loc = normalize_location(r.get("location"))
+            out[loc] += qty
+            out["total"] += qty
+        return out
 
     def list_entries(self, source_db: str | None = None) -> list[dict]:
         """All entries, soonest expiration first; optionally per aisle."""
@@ -525,6 +662,8 @@ def enrich_entry(row: dict, catalog: ReferenceCatalog | None,
         "category": (prod or {}).get("category") or "",
         "size": (prod or {}).get("size") or "",
         "source_db": row.get("source_db") or (prod or {}).get("source") or "",
+        "location": normalize_location(row.get("location")),
+        "entry_mode": row.get("entry_mode") or "delivery",
         "expiration_date": row["expiration_date"],
         "quantity": int(row["quantity"] or 0),
         "days_until": days_until(row["expiration_date"], today),
@@ -565,11 +704,89 @@ def expiring_entries(store: SpoilageStore, catalog: ReferenceCatalog | None,
     return out
 
 
+def red_flag_items(entries: list[dict], today: date | None = None,
+                   threshold: int | None = None,
+                   flag_days: tuple[int, ...] = RED_FLAG_DAYS) -> list[dict]:
+    """Aggregate large quantities expiring in 3-4 days for sale planning.
+
+    Groups entries by UPC across the flag days; returns items whose total
+    units in those days is >= threshold (default 12 or env override).
+    """
+    today = today or date.today()
+    threshold = red_flag_threshold(threshold)
+    grouped: dict[str, dict] = {}
+    for e in entries:
+        qty = int(e.get("quantity") or 0)
+        if qty <= 0:
+            continue
+        days = e.get("days_until")
+        if days is None:
+            days = days_until(e.get("expiration_date", ""), today)
+        if days not in flag_days:
+            continue
+        upc = str(e.get("upc") or "")
+        if not upc:
+            continue
+        item = grouped.setdefault(upc, {
+            "upc": upc,
+            "title": e.get("title") or "",
+            "brand": e.get("brand") or "",
+            "source_db": e.get("source_db") or "",
+            "units": 0,
+            "dates": set(),
+            "days": set(),
+        })
+        if not item["title"] and e.get("title"):
+            item["title"] = e.get("title")
+        if not item["brand"] and e.get("brand"):
+            item["brand"] = e.get("brand")
+        if not item["source_db"] and e.get("source_db"):
+            item["source_db"] = e.get("source_db")
+        item["units"] += qty
+        if e.get("expiration_date"):
+            item["dates"].add(e["expiration_date"])
+        item["days"].add(days)
+    out = []
+    for item in grouped.values():
+        if item["units"] < threshold:
+            continue
+        item["dates"] = sorted(item["dates"])
+        item["days"] = sorted(item["days"])
+        out.append(item)
+    out.sort(key=lambda it: (-int(it["units"]),
+                             (it["title"] or "").lower(), it["upc"]))
+    return out
+
+
+def red_flag_lines(flags: list[dict]) -> list[str]:
+    """Human-readable red-flag notice lines for text reports."""
+    lines = []
+    for f in flags:
+        title = f.get("title") or "(unknown product)"
+        extra = [str(x) for x in (f.get("brand"), f.get("source_db")) if x]
+        dates = ", ".join(f.get("dates") or [])
+        line = (f"🚩 RED FLAG — plan a sale: {title} — {f['units']} units "
+                f"expiring in 3–4 days — UPC {f['upc']}")
+        if dates:
+            line += f" ({dates})"
+        if extra:
+            line += " · " + " · ".join(extra)
+        lines.append(line)
+    return lines
+
+
 def daily_report_text(entries: list[dict], today: date | None = None,
-                      days_ahead: int = REPORT_DAYS) -> str:
-    """Plain-text daily report: today and the next days_ahead days."""
+                      days_ahead: int = REPORT_DAYS,
+                      red_flags: list[dict] | None = None,
+                      threshold: int | None = None) -> str:
+    """Plain-text daily report: 7-day week by default + red-flag notices."""
     today = today or date.today()
     lines = [f"Spoilage report — {today.isoformat()}", ""]
+    flags = red_flags if red_flags is not None else red_flag_items(
+        entries, today=today, threshold=threshold)
+    if flags:
+        lines.extend(red_flag_lines(flags))
+        lines.append("")
     for offset in range(0, days_ahead + 1):
         day = (today + timedelta(days=offset)).isoformat()
         if offset == 0:

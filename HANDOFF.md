@@ -21,8 +21,9 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- `python3 -m unittest test_spoilage`: **25 offline tests**; desktop GUI
-  verified under Xvfb historically.
+- `python3 -m unittest test_spoilage`: **29 offline tests**; desktop GUI
+  verified under Xvfb (delivery dialog, inventory-check lot loop, report,
+  recipients).
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
@@ -30,7 +31,8 @@
     shared D1 (`spoilage-tracker-db`).
   - D1 tables: `inventory_databases`, `inventory_products` (incl.
     `field_updates` per-field editor metadata), `inventory_categories`
-    (60 presets + custom), `expirations` (incl. `field_updates`), `users`,
+    (60 presets + custom), `expirations` (incl. `field_updates`, `location`,
+    `entry_mode`), `report_recipients` (admin email running list), `users`,
     `activity_log` (incl. `device` label), `sync_ops`, `meta`, and the
     `reference_products` view (unique UPC, first-wins by database sort order)
     used by Spoilage Tracker.
@@ -64,7 +66,7 @@
     **Sync Data** button + `#syncDataModal` (merge/push/pull/wipe; additive
     cache push via `/api/sync/inventory/add` in 80-row batches, pull via
     `/api/sync/inventory/export`, wipe rebuilds localStorage snapshots from
-    cloud after confirm; info line; SW cache `spoiled-rotten-shell-v7`).
+    cloud after confirm; info line; SW cache later bumped through v9).
     `src/sync.js` adds `handleSyncInventoryExport` and
     `handleSyncInventoryAdd` (INSERT OR IGNORE / ON CONFLICT DO NOTHING only;
     never overwrites existing rows/quantities; concurrency-safe). `src/index.js`
@@ -193,7 +195,7 @@
   `desktop-sync`, device `desktop`). Shared offline outbox logic extracted to
   `public/outbox.js` (`SpoiledOutbox.create` / `.deviceLabel`, classic script
   loaded before each app.js, `sw.js` shell v8 adds `/outbox.js`). New Node
-  test suite `web/tests/*.test.mjs` (22 tests, `npm test`, stdlib
+  test suite `web/tests/*.test.mjs` (22 new tests then; 26 now, `npm test`, stdlib
   `node:test`): `fields.test.js` conflict/meta/notices, `lookup.test.js`
   provider mapping + measures/brand/category parity (surfaced & fixed JS↔
   Python drift: `gtin14("")`/last-14, English canonicalization + mg,
@@ -207,6 +209,61 @@
   `1de27f80-f80f-4aec-b0e8-bd50d4271b31`; production static `/outbox.js`,
   shell v8 and `/api/activity` `device` field verified. Python suites:
   test_spoilage 25/25, barcode-inventory test_inventory 101/101.
+- **Stage one spoilage improvements** (2026-12-18) — migration
+  `0006_stage_one_improvements.sql` adds `expirations.location TEXT NOT NULL
+  DEFAULT 'backstock'`, `expirations.entry_mode TEXT NOT NULL DEFAULT
+  'delivery'`, and `report_recipients(email PK COLLATE NOCASE, created_at,
+  created_by)`. Local `spoilage.db` auto-migrates the two columns.
+  **Delivery check-in:** `ExpiryDialog` / web entry modal include Location
+  (Backstock default / Shelf), show current stock total + shelf/backstock
+  split and resulting total after typed units; saving adds units to stock.
+  **Inventory check mode:** desktop Mode dropdown and web mode toggle
+  (`spoilage_scan_mode` localStorage); workflow asks shelf vs backstock →
+  total units counted → expiration date + unit count lots, refreshing for
+  another lot while assigned < total (over-remaining and ≤0 rejected; remove
+  last / cancel discards). Completion replaces that product/location's stored
+  lots atomically (`SpoilageStore.replace_count_lots` locally, `POST
+  /api/expirations/check` via `env.DB.batch` in D1; backstock also clears
+  legacy blank locations; 0 total clears the location). Web inventory check
+  requires a connection; offline delivery still queues. Entry update allows
+  changing location; exports include `location`/`entry_mode`.
+  **Report + red flags:** default window `REPORT_DAYS=6` (today + next 6 =
+  coming 7-day week; desktop `spoilage_db.REPORT_DAYS=6`, `spoilage.py` and
+  `daily_email.js` fallback 6, wrangler var 6). `redFlagItems` (Python
+  `spoilage_db.red_flag_items` / JS `spoilage.js redFlagItems`) aggregates
+  units per UPC across expiration days 3 and 4 and flags when total ≥ threshold
+  (`RED_FLAG_UNITS` Worker var / `SPOILAGE_RED_FLAG_UNITS` desktop / default
+  12). Text report, HTML email, web report modal/banner and desktop header
+  show `🚩 RED FLAG — plan a sale`. Default daily window/red flag used by CLI,
+  desktop email, sync bundle report files, `/api/report`, `/api/run-daily-email`
+  and the web app.
+  **Admin email recipients + Send email:** `/api/report/recipients` GET/PUT/POST
+  and `/api/report/send-email` POST are admin-only (`canManageRecipients`,
+  `canSendReportEmail` permissions). Admin **Report recipients…** modal in
+  `/spoilage/` lists saved addresses (or effective fallback), validates email
+  addresses, replaces the D1 list atomically, logs
+  `update-report-recipients`; **Send email** sends the coming-week report now
+  via Brevo to the effective list and logs `send-report-email`. Daily cron
+  `/api/run-daily-email` uses the saved D1 list when non-empty otherwise
+  `DAILY_EMAIL_TO`; dry-run reports `to_count`, `recipients_source`,
+  `report_days`, `red_flag_units`. Desktop has **Email recipients…** editing
+  local `spoilage-mail.json` `to_addrs` (`save_mail_recipients`, preserving other
+  keys, mode 600).
+  **Colors:** table/status levels `today` red, `tomorrow` orange, `two_days`
+  yellow (expired dark red; desktop Treeview tags + web CSS). HTML emails use
+  inline row/background colors with a color key (even if a day has no items)
+  and a red-flag banner; report/email tables include Status and Location.
+  Tests: Python `test_spoilage` 29/29 (migration, location replacement/current
+  stock, red flags/7-day default, colored HTML, recipient save); Node `npm
+  test` 26/26 incl. `tests/report.test.mjs`. Verified local wrangler-dev
+  integration (`STAGE1_LOCAL_INTEGRATION_OK`: delivery/inventory check/location
+  merge, 7-day report + red flags, recipient admin list/fallback/validation,
+  Send email via mock Brevo with colored HTML/red flag, cron dry run, activity
+  devices, static shell) and browser admin flows on `/spoilage/` (delivery
+  stock dialog, inventory-check lot loop, table color classes, report flags,
+  recipient save, Send email → mock Brevo) and desktop Xvfb GUI smoke
+  (`STAGE1_GUI_OK`: dialogs/loop/report/recipients). See production deploy
+  line below for migration 0006 + Worker version.
 - **Audit catalog mode toggle** (toolbar `Audit catalog` button):
     `state.auditMode` is captured as `audit:true` on each queued scan. Server
     `handleScan` returns `audit:{ignored:true,added:false}` without touching
@@ -234,7 +291,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v8`), localStorage state snapshots
+  shell cache (`spoiled-rotten-shell-v9`), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
   (`spoilage_outbox_v1`, `inventory_outbox_v1`) via shared `/outbox.js`
@@ -267,6 +324,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0002_inve
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0003_inventory_queue.sql          # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_users_attribution_conflict.sql # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql # once
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler deploy
 ```
@@ -274,17 +332,23 @@ npx wrangler deploy
 Secrets (Worker): `APP_PASSWORD`, `SESSION_SECRET`, `SYNC_TOKEN`, `CRON_SECRET`,
 `DAILY_EMAIL_TO`; installed `BREVO_API_KEY` (Brevo v3 API key `xkeysib-…`, NOT
 the SMTP-only `xsmtpsib-…` key which returns 401). Vars: `STORE_TZ`,
-`REPORT_DAYS`, `DAILY_EMAIL_FROM`, `DAILY_EMAIL_SUBJECT_PREFIX`. Domain
+`REPORT_DAYS` (now `"6"` = 7-day coming week), `RED_FLAG_UNITS` (`"12"`),
+`DAILY_EMAIL_FROM`, `DAILY_EMAIL_SUBJECT_PREFIX`. Domain
 `spoiled-rotten.date` is authenticated in Brevo (dual DKIM CNAMEs, Brevo
 code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (per-field conflicts + device labels):
-`1de27f80-f80f-4aec-b0e8-bd50d4271b31` (supersedes daily-email version
-`0a90033c-8c07-40c0-a40b-a1ef6aec61d5`; D1 migration 0005 applied remote).
-Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
-`python3 -m unittest test_spoilage` (25).
+Current deployed Worker version (stage one: modes, 7-day report/red flags,
+admin recipients/send email, color tables): `e6894833-00c4-4f78-9996-bcc67b4ac2bb`
+(supersedes per-field conflicts version
+`1de27f80-f80f-4aec-b0e8-bd50d4271b31`; D1 migrations 0005 and 0006 applied
+remote). Tests: `cd web && npm test` (Node built-in test runner, 26 tests)
+plus `python3 -m unittest test_spoilage` (29). Production verified after
+deploy: `/spoilage/` serves new UI, shell v9, `/api/meta` reports
+`report_days: 6`, `red_flag_units: 12`, `red_flag_days: [3,4]`;
+`/api/report` returns `days: 6` + `red_flags`; `/api/report/recipients`
+returns empty stored list + env fallback (source `env`).
 
 ## Files that matter
 
@@ -296,7 +360,7 @@ Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
 | `web/src/index.js` | Worker router + cookie login |
 | `web/src/util.js` | dates, quantities, sync revision, auth, op cache |
 | `web/src/spoilage.js` | expiry + reference catalog handlers (`queryReport` shared with daily email) |
-| `web/src/daily_email.js` | D1 daily report text/HTML + Brevo HTTP email endpoint |
+| `web/src/daily_email.js` | D1 7-day report text/HTML (color-coded + red flags) + Brevo HTTP email; admin recipient list + send-now endpoints |
 | `web/scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup script (credential files git-ignored) |
 | `web/src/inventory.js` | inventory databases/categories/state |
 | `web/src/inventory_products.js` | scan/edit/delete/relookup + lookup-queue drain/status |
@@ -305,10 +369,10 @@ Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache |
-| `web/migrations/0001_init.sql` ... `0005_field_conflicts_device_labels.sql` | D1 schema, inventory/sync, queue, users/attribution/conflict, per-field metadata + device migrations |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v9`) |
+| `web/migrations/0001_init.sql` ... `0006_stage_one_improvements.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients |
 | `web/public/outbox.js` | shared offline outbox + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`): fields conflicts, lookup mapping/parity, offline outbox (22 tests) |
+| `web/tests/` | Node tests (`npm test`, 26 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
@@ -361,10 +425,12 @@ Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
 
 ## Next steps / ideas
 
-- Spoilage tracker feature expansion (pending user priorities). 2026-12-18
-  completed per-field conflict/version notices + employee/device activity
-  labels, plus Node tests for web/src lookup mapping and offline outbox;
-  barcode-inventory also has mocked-HTTP lookup mapping tests.
+- Stage one spoilage improvements completed 2026-12-18: Delivery check-in +
+  Inventory check modes, admin D1 report recipient list + Send email button
+  (cloud), 7-day coming-week report with red-flag notices for large quantities
+  expiring in 3-4 days, red/orange/yellow table color codes and color-coded
+  HTML weekly email tables. **Stage 3a (later):** once inventory is current,
+  flag slow-movers / high-spoilage items using the entry history.
 - Brevo domain auth + D1 daily email are done (2026-12-18): domain verified/
   authenticated, Worker `BREVO_API_KEY` installed, dry-run + real send
   verified delivered/opened. Local `.brevo-api-key`/`.cloudflare-dns-token`
@@ -372,4 +438,4 @@ Tests: `cd web && npm test` (Node built-in test runner, 22 tests) plus
 - Optional camera barcode fallback on phones, PWA install manifest/icons,
   structured per-device changelog, per-field recent-editor hints.
 - Keep refactoring lookup/category rule parity between Python and JS; run
-  both `cd web && npm test` and both Python suites when touching rules.
+  `cd web && npm test` and both Python suites when touching rules.

@@ -9,16 +9,18 @@
     { key: "brand", label: "Brand" },
     { key: "category", label: "Category" },
     { key: "stock", label: "Stock", numeric: true },
+    { key: "location", label: "Location" },
     { key: "source", label: "Source" },
     { key: "logged", label: "Logged" },
   ];
   const EXPORT_FIELDS = ["upc", "title", "brand", "category", "size",
-    "expiration_date", "days_until", "status", "quantity", "source_db",
-    "recorded_at", "updated_at", "id"];
+    "location", "entry_mode", "expiration_date", "days_until", "status",
+    "quantity", "source_db", "recorded_at", "updated_at", "id"];
 
   const state = {
     authed: false,
-    meta: { today: "", tz: "", labels: [], product_count: 0, report_days: 2 },
+    meta: { today: "", tz: "", labels: [], product_count: 0, report_days: 6,
+      red_flag_units: 12, red_flag_days: [3, 4] },
     entries: [],
     today: "",
     source: "",
@@ -36,6 +38,12 @@
     user: null,
     permissions: null,
     role: "readonly",
+    scanMode: (() => {
+      try { return localStorage.getItem("spoilage_scan_mode") === "inventory" ? "inventory" : "delivery"; }
+      catch (_) { return "delivery"; }
+    })(),
+    check: null,
+    recipients: [],
   };
   const el = {};
   let noticeTimer = null;
@@ -88,6 +96,7 @@
       canAmendInventory: r === "admin" || r === "staff",
       canAuditCatalog: true, canAuditInventory: r === "admin" || r === "staff",
       canWriteSpoilage: r === "admin" || r === "staff", canDeleteSpoilage: r === "admin",
+      canManageRecipients: r === "admin", canSendReportEmail: r === "admin",
     };
   }
 
@@ -120,6 +129,44 @@
     if (el.deleteBtn) el.deleteBtn.disabled = !p.canDeleteSpoilage || !state.entries.some((e) => e.id === state.selectedId);
     if (el.reportBtn) el.reportBtn.disabled = false;
     if (el.refreshBtn) el.refreshBtn.disabled = false;
+    if (el.recipientsBtn) {
+      el.recipientsBtn.disabled = !p.canManageRecipients;
+      el.recipientsBtn.title = p.canManageRecipients ? "" : "Admin permission required to manage report recipients";
+    }
+    if (el.sendEmailBtn) {
+      el.sendEmailBtn.disabled = !p.canSendReportEmail;
+      el.sendEmailBtn.title = p.canSendReportEmail ? "" : "Admin permission required to send the report email";
+    }
+    updateModeButtons();
+  }
+
+  function updateModeButtons() {
+    const p = state.permissions || defaultPermissions(state.role);
+    const inv = state.scanMode === "inventory";
+    if (el.modeDeliveryBtn) {
+      el.modeDeliveryBtn.disabled = !p.canWriteSpoilage;
+      el.modeDeliveryBtn.classList.toggle("active", !inv);
+    }
+    if (el.modeInventoryBtn) {
+      el.modeInventoryBtn.disabled = !p.canWriteSpoilage;
+      el.modeInventoryBtn.classList.toggle("active", inv);
+    }
+    if (el.scanModeHint) {
+      el.scanModeHint.textContent = inv
+        ? "Inventory check: shelf/backstock → total → date lots"
+        : "Delivery: date + units (adds to stock)";
+    }
+  }
+
+  function setScanMode(mode, announce = true) {
+    state.scanMode = mode === "inventory" ? "inventory" : "delivery";
+    try { localStorage.setItem("spoilage_scan_mode", state.scanMode); } catch (_) {}
+    updateModeButtons();
+    if (announce) {
+      notice(state.scanMode === "inventory"
+        ? "Mode: Inventory check — scan UPC, choose shelf/backstock, enter total units, then add expiration date + unit count lots."
+        : "Mode: Delivery check-in — scan UPC, enter expiration date + units; stock is added automatically.");
+    }
   }
 
   async function loadActivity() {
@@ -324,10 +371,59 @@
   function statusInfo(days, reportDays) {
     if (days < 0) return { label: `Expired ${Math.abs(days)}d`, level: "expired" };
     if (days === 0) return { label: "Today", level: "today" };
-    if (days === 1) return { label: "Tomorrow", level: "soon" };
+    if (days === 1) return { label: "Tomorrow", level: "tomorrow" };
+    if (days === 2) return { label: "In 2 days", level: "two_days" };
     if (days <= reportDays) return { label: `In ${days} days`, level: "soon" };
     if (days <= 7) return { label: `In ${days} days`, level: "upcoming" };
     return { label: `In ${days} days`, level: "ok" };
+  }
+
+  function redFlagThreshold() {
+    const n = Number(state.meta && state.meta.red_flag_units);
+    return Number.isFinite(n) && n > 0 ? n : 12;
+  }
+
+  function redFlagItems(entries, today, threshold) {
+    const min = Number(threshold) > 0 ? Number(threshold) : redFlagThreshold();
+    const grouped = new Map();
+    for (const e of entries || []) {
+      const qty = Number(e.quantity || 0);
+      if (qty <= 0) continue;
+      const offset = daysUntil(e.expiration_date, today);
+      if (offset !== 3 && offset !== 4) continue;
+      const upc = String(e.upc || "");
+      if (!upc) continue;
+      let item = grouped.get(upc);
+      if (!item) {
+        item = { upc, title: e.title || "", brand: e.brand || "", source_db: e.source_db || "",
+          units: 0, dates: new Set(), days: new Set() };
+        grouped.set(upc, item);
+      }
+      if (!item.title && e.title) item.title = e.title;
+      if (!item.brand && e.brand) item.brand = e.brand;
+      if (!item.source_db && e.source_db) item.source_db = e.source_db;
+      item.units += qty;
+      if (e.expiration_date) item.dates.add(e.expiration_date);
+      item.days.add(offset);
+    }
+    const out = [];
+    for (const item of grouped.values()) {
+      if (item.units < min) continue;
+      out.push({ ...item, dates: [...item.dates].sort(), days: [...item.days].sort((a, b) => a - b) });
+    }
+    out.sort((a, b) => b.units - a.units
+      || String(a.title || "").toLowerCase().localeCompare(String(b.title || "").toLowerCase())
+      || a.upc.localeCompare(b.upc));
+    return out;
+  }
+
+  function redFlagDescription(f) {
+    const extra = [f.brand, f.source_db].filter(Boolean).join(" · ");
+    const dates = (f.dates || []).join(", ");
+    let line = `${f.title || "(unknown product)"} — ${f.units} units expiring in 3–4 days — UPC ${f.upc}`;
+    if (dates) line += ` (${dates})`;
+    if (extra) line += ` · ${extra}`;
+    return line;
   }
 
   function formatLogged(ts) {
@@ -359,6 +455,7 @@
     brand: (e) => (e.brand || "").toLowerCase(),
     category: (e) => (e.category || "").toLowerCase(),
     stock: (e) => Number(e.quantity || 0),
+    location: (e) => (e.location || "backstock").toLowerCase(),
     source: (e) => (e.source_db || "").toLowerCase(),
     logged: (e) => e.recorded_at || "",
   };
@@ -415,15 +512,38 @@
 
   function updateStats() {
     let units = 0, expiring = 0, expired = 0;
+    const reportDays = state.meta.report_days ?? 6;
     for (const e of state.entries) {
       const d = daysUntil(e.expiration_date, state.today);
       units += Number(e.quantity || 0);
       if (d < 0) expired += 1;
-      if (d >= 0 && d <= state.meta.report_days) expiring += 1;
+      if (d >= 0 && d <= reportDays) expiring += 1;
     }
     el.stats.textContent =
       `${state.entries.length} entries · ${units} units · ` +
-      `${expiring} expiring in next ${state.meta.report_days} days · ${expired} expired`;
+      `${expiring} expiring in next ${reportDays + 1} days · ${expired} expired`;
+  }
+
+  function updateRedFlags() {
+    if (!el.redFlagBanner) return;
+    const flags = redFlagItems(state.entries, state.today, redFlagThreshold());
+    if (!flags.length) {
+      el.redFlagBanner.classList.add("hidden");
+      el.redFlagBanner.textContent = "";
+      return;
+    }
+    el.redFlagBanner.textContent = "";
+    const head = document.createElement("strong");
+    head.textContent = "🚩 RED FLAG — plan a sale: large quantities expiring in 3–4 days";
+    el.redFlagBanner.appendChild(head);
+    const list = document.createElement("ul");
+    for (const f of flags) {
+      const li = document.createElement("li");
+      li.textContent = redFlagDescription(f);
+      list.appendChild(li);
+    }
+    el.redFlagBanner.appendChild(list);
+    el.redFlagBanner.classList.remove("hidden");
   }
 
   function selectEntry(id) {
@@ -445,6 +565,7 @@
         { text: e.brand || "" },
         { text: e.category || "" },
         { text: String(e.quantity ?? 0), className: "stock" },
+        { text: e.location || "backstock" },
         { text: e.source_db || "" },
         { text: formatLogged(e.recorded_at) },
       ];
@@ -474,6 +595,7 @@
     updateHeader();
     renderTable(filteredRows());
     updateStats();
+    updateRedFlags();
     updateActionButtons();
     if (state.authed) scheduleActivityRefresh();
   }
@@ -632,13 +754,39 @@
   }
 
   function closeModal() {
-    [el.entryModal, el.reportModal, el.passwordModal].forEach((modal) => {
+    [el.entryModal, el.reportModal, el.passwordModal, el.checkModal, el.recipientsModal].forEach((modal) => {
       if (modal) modal.classList.add("hidden");
     });
     state.modal = null;
     state.editing = null;
     state.product = null;
+    state.check = null;
     document.body.classList.remove("modal-open");
+  }
+
+  function stockSummary(upc) {
+    const out = { total: 0, shelf: 0, backstock: 0 };
+    for (const e of state.entries) {
+      if (e.upc !== upc) continue;
+      const qty = Number(e.quantity || 0);
+      const loc = (e.location || "backstock") === "shelf" ? "shelf" : "backstock";
+      out[loc] += qty;
+      out.total += qty;
+    }
+    return out;
+  }
+
+  function updateEntryStockInfo() {
+    if (!state.product || !el.entryStockInfo) return;
+    const st = stockSummary(state.product.upc);
+    const oldQty = state.editing ? Number(state.editing.quantity || 0) : 0;
+    const raw = el.entryQty ? String(el.entryQty.value || "").trim() : "";
+    let hint = "  →  enter units to see the new stock total";
+    if (/^\d+$/.test(raw)) {
+      const after = Math.max(0, st.total - oldQty + Number(raw));
+      hint = `  →  after this entry: ${after} units`;
+    }
+    el.entryStockInfo.textContent = `Current stock: ${st.total} units total (Shelf ${st.shelf} · Backstock ${st.backstock})${hint}`;
   }
 
   function openEntryModal(product, entry) {
@@ -651,7 +799,7 @@
     state.product = product;
     state.editing = entry || null;
     el.entrySaveBtn.disabled = false;
-    el.entryModalTitle.textContent = entry ? "Edit expiration" : "Log expiration";
+    el.entryModalTitle.textContent = entry ? "Edit expiration" : "Log expiration (delivery)";
     const bits = [product.title || "(no title)"];
     for (const k of ["brand", "category", "size", "source"]) {
       if (product[k]) bits.push(String(product[k]));
@@ -660,9 +808,192 @@
     el.entryUpc.textContent = `UPC/EAN  ${product.upc || ""}`;
     el.entryDate.value = entry ? entry.expiration_date : "";
     el.entryQty.value = entry ? String(entry.quantity) : "";
+    if (el.entryLocation) el.entryLocation.value = entry ? (entry.location || "backstock") : "backstock";
     el.entryError.textContent = "";
+    updateEntryStockInfo();
     showModal(el.entryModal);
     setTimeout(() => el.entryDate.focus(), 30);
+  }
+
+  // ---------------------------------------------------------------------
+  // Inventory check mode: location -> total -> expiration-date/unit lots
+  // ---------------------------------------------------------------------
+  function openInventoryCheck(product) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Read-only accounts cannot perform inventory checks.", true);
+      return;
+    }
+    if (state.offlineMode || navigator.onLine === false) {
+      notice("Inventory check requires a connection (offline backup only supports delivery check-in).", true);
+      return;
+    }
+    const st = stockSummary(product.upc);
+    state.modal = "check";
+    state.check = {
+      product, location: "", total: 0, lots: [], assigned: 0, step: "location",
+    };
+    const bits = [product.title || "(no title)"];
+    for (const k of ["brand", "category", "size", "source"]) {
+      if (product[k]) bits.push(String(product[k]));
+    }
+    el.checkProduct.textContent = bits.join(" · ");
+    el.checkUpc.textContent = `UPC/EAN  ${product.upc || ""}`;
+    el.checkStockInfo.textContent = `Stock on record: ${st.total} units (Shelf ${st.shelf} · Backstock ${st.backstock})`;
+    el.checkTotalInput.value = "";
+    el.checkDate.value = "";
+    el.checkQty.value = "";
+    el.checkError.textContent = "";
+    checkShowStep("location");
+    showModal(el.checkModal);
+  }
+
+  function checkShowStep(step) {
+    if (!state.check) return;
+    state.check.step = step;
+    el.checkStepLocation.classList.toggle("hidden", step !== "location");
+    el.checkStepTotal.classList.toggle("hidden", step !== "total");
+    el.checkStepLots.classList.toggle("hidden", step !== "lots");
+    if (step === "total") {
+      const loc = state.check.location === "shelf" ? "Shelf" : "Backstock";
+      el.checkTotalLabel.textContent = `How many total units did you count? (${loc})`;
+      setTimeout(() => el.checkTotalInput.focus(), 20);
+    } else if (step === "lots") {
+      const loc = state.check.location === "shelf" ? "Shelf" : "Backstock";
+      el.checkLotsHeading.textContent = `Expiration date + unit count (${loc})`;
+      setTimeout(() => el.checkDate.focus(), 20);
+    }
+  }
+
+  function checkChooseLocation(loc) {
+    if (!state.check) return;
+    state.check.location = loc;
+    state.check.total = 0;
+    state.check.lots = [];
+    state.check.assigned = 0;
+    el.checkTotalInput.value = "";
+    el.checkError.textContent = "";
+    checkShowStep("total");
+  }
+
+  function checkTotalBack() {
+    el.checkError.textContent = "";
+    checkShowStep("location");
+  }
+
+  function checkUpdateLots() {
+    if (!state.check) return;
+    const { total, assigned, lots } = state.check;
+    const remaining = Math.max(0, total - assigned);
+    el.checkProgress.textContent = remaining
+      ? `${assigned} of ${total} units assigned · ${remaining} remaining — add a date and unit count`
+      : `${assigned} of ${total} units assigned`;
+    if (lots.length) {
+      el.checkLotsList.textContent = "Lots added:\n" + lots
+        .map((lot, i) => `${i + 1}. ${lot.expiration_date} — ${lot.quantity} units`).join("\n");
+    } else {
+      el.checkLotsList.textContent = "";
+    }
+    el.checkRemoveBtn.disabled = !lots.length;
+  }
+
+  async function submitInventoryCheck() {
+    if (!state.check) return;
+    const chk = state.check;
+    el.checkError.textContent = "";
+    el.checkAddBtn.disabled = true;
+    try {
+      const res = await api("/api/expirations/check", {
+        method: "POST",
+        body: {
+          upc: chk.product.upc,
+          location: chk.location,
+          lots: chk.lots,
+          op_id: opId(),
+        },
+      });
+      const title = chk.product.title || chk.product.upc;
+      closeModal();
+      await loadData();
+      notice(`Inventory check saved: ${title} — ${chk.location} ${res.units} unit(s) across ${res.lots} lot(s).`);
+    } catch (err) {
+      if (err && err.offline) {
+        el.checkError.textContent = "Inventory check needs a connection — nothing changed. Reconnect and try again.";
+      } else {
+        el.checkError.textContent = (err && err.message) || "Could not save inventory check.";
+      }
+    } finally {
+      el.checkAddBtn.disabled = false;
+    }
+  }
+
+  function checkSubmitTotal() {
+    if (!state.check) return;
+    const raw = String(el.checkTotalInput.value || "").trim();
+    if (!/^\d+$/.test(raw)) {
+      el.checkError.textContent = "Total units must be a whole number (0 or more).";
+      return;
+    }
+    const total = Number(raw);
+    if (!Number.isSafeInteger(total)) {
+      el.checkError.textContent = "Total units is too large.";
+      return;
+    }
+    el.checkError.textContent = "";
+    state.check.total = total;
+    state.check.lots = [];
+    state.check.assigned = 0;
+    if (total === 0) {
+      submitInventoryCheck();
+      return;
+    }
+    el.checkDate.value = "";
+    el.checkQty.value = "";
+    checkUpdateLots();
+    checkShowStep("lots");
+  }
+
+  function checkAddLot() {
+    if (!state.check) return;
+    const date = el.checkDate.value;
+    const qtyRaw = String(el.checkQty.value || "").trim();
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      el.checkError.textContent = "Enter the expiration date (YYYY-MM-DD).";
+      return;
+    }
+    if (!/^\d+$/.test(qtyRaw) || Number(qtyRaw) < 1) {
+      el.checkError.textContent = "Unit count must be a whole number (1 or more).";
+      return;
+    }
+    const qty = Number(qtyRaw);
+    if (!Number.isSafeInteger(qty)) {
+      el.checkError.textContent = "Unit count is too large.";
+      return;
+    }
+    const remaining = state.check.total - state.check.assigned;
+    if (qty > remaining) {
+      el.checkError.textContent = `Only ${remaining} unit(s) remain to assign to dates.`;
+      return;
+    }
+    state.check.lots.push({ expiration_date: date, quantity: qty });
+    state.check.assigned += qty;
+    el.checkError.textContent = "";
+    if (state.check.assigned >= state.check.total) {
+      submitInventoryCheck();
+      return;
+    }
+    el.checkDate.value = "";
+    el.checkQty.value = "";
+    checkUpdateLots();
+    setTimeout(() => el.checkDate.focus(), 20);
+  }
+
+  function checkRemoveLast() {
+    if (!state.check || !state.check.lots.length) return;
+    const popped = state.check.lots.pop();
+    state.check.assigned = Math.max(0, state.check.assigned - Number(popped.quantity || 0));
+    el.checkError.textContent = "";
+    checkUpdateLots();
   }
 
   function editEntry(id) {
@@ -685,7 +1016,8 @@
     editEntry(state.selectedId);
   }
 
-  function offlineEntrySave(date, qty) {
+  function offlineEntrySave(date, qty, location) {
+    const loc = location === "shelf" ? "shelf" : "backstock";
     const now = new Date().toISOString();
     if (state.editing) {
       const id = state.editing.id;
@@ -697,16 +1029,18 @@
         if (pending) {
           pending.body.expiration_date = date;
           pending.body.quantity = qty;
+          pending.body.location = loc;
           saveOutbox(q);
         } else {
-          queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty });
+          queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty, location: loc });
         }
       } else {
-        queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty });
+        queueOp("PATCH", `/api/expirations/${id}`, { expiration_date: date, quantity: qty, location: loc });
       }
       if (entry) {
         entry.expiration_date = date;
         entry.quantity = qty;
+        entry.location = loc;
         entry.updated_at = now;
       }
       state.selectedId = id;
@@ -723,11 +1057,13 @@
       title: product.title || "", brand: product.brand || "",
       category: product.category || "", size: product.size || "",
       source_db: product.source || "",
+      location: loc, entry_mode: "delivery",
       expiration_date: date, quantity: qty,
       recorded_at: now, updated_at: now,
     };
     queueOp("POST", "/api/expirations", {
-      upc: product.upc, expiration_date: date, quantity: qty, temp_id: tempId,
+      upc: product.upc, expiration_date: date, quantity: qty,
+      location: loc, temp_id: tempId,
     });
     state.entries.push(entry);
     state.selectedId = tempId;
@@ -753,6 +1089,7 @@
     }
     const qty = Number(qtyStr);
     if (!Number.isSafeInteger(qty)) { el.entryError.textContent = "Stock / inventory is too large."; return; }
+    const location = el.entryLocation && el.entryLocation.value === "shelf" ? "shelf" : "backstock";
     el.entrySaveBtn.disabled = true;
     const applySaved = async (entry, message) => {
       state.selectedId = entry ? entry.id : null;
@@ -769,15 +1106,16 @@
     try {
       if (state.editing) {
         const id = state.editing.id;
-        const desired = { expiration_date: date, quantity: qty };
+        const desired = { expiration_date: date, quantity: qty, location };
         const originals = {
           expiration_date: state.editing.expiration_date,
           quantity: Number(state.editing.quantity),
+          location: state.editing.location || "backstock",
         };
-        const changedKeys = ["expiration_date", "quantity"].filter((k) =>
+        const changedKeys = ["expiration_date", "quantity", "location"].filter((k) =>
           k === "quantity"
             ? Number(desired.quantity) !== Number(originals.quantity)
-            : String(desired.expiration_date) !== String(originals.expiration_date));
+            : String(desired[k]) !== String(originals[k]));
         if (!changedKeys.length) {
           closeModal();
           notice("No changes to save.");
@@ -794,9 +1132,9 @@
         }
         try {
           const res = await api(`/api/expirations/${id}`, { method: "PATCH", body });
-          await applySaved(res.entry, `Updated entry #${id} — expires ${date} · stock ${qty}` + noticesSuffix(res));
+          await applySaved(res.entry, `Updated entry #${id} — expires ${date} · stock ${qty} · ${location}` + noticesSuffix(res));
         } catch (err) {
-          if (err && err.offline) { offlineEntrySave(date, qty); return; }
+          if (err && err.offline) { offlineEntrySave(date, qty, location); return; }
           if (err && err.status === 409 && err.conflict) {
             const conflict = err.conflict;
             resolveConflict(conflict, {
@@ -805,7 +1143,7 @@
                   ...body, op_id: opId(),
                   base_rev: Number((cd.entry && cd.entry.rev) || cd.conflict.current_rev || 0), force: true,
                 }});
-                await applySaved(retry.entry, `Updated entry #${id} (forced) — expires ${date} · stock ${qty}` + noticesSuffix(retry));
+                await applySaved(retry.entry, `Updated entry #${id} (forced) — expires ${date} · stock ${qty} · ${location}` + noticesSuffix(retry));
               },
               onKeep: async (cd) => {
                 const conflicts = Array.isArray(cd.conflicts) ? cd.conflicts : [];
@@ -845,14 +1183,17 @@
         const product = state.product;
         const res = await api("/api/expirations", {
           method: "POST",
-          body: { upc: product.upc, expiration_date: date, quantity: qty, op_id: opId() },
+          body: {
+            upc: product.upc, expiration_date: date, quantity: qty,
+            location, op_id: opId(),
+          },
         });
         const title = product.title || product.upc;
-        await applySaved(res.entry, `Logged: ${title} — expires ${date} · stock ${qty} [${product.source || ""}]`);
+        await applySaved(res.entry, `Logged: ${title} — expires ${date} · stock ${qty} · ${location} [${product.source || ""}]`);
       }
     } catch (err) {
       if (err && err.offline) {
-        offlineEntrySave(date, qty);
+        offlineEntrySave(date, qty, location);
         return;
       }
       el.entryError.textContent = err.message || "Could not save the entry.";
@@ -942,13 +1283,22 @@
     state.lookingUp = true;
     try {
       const data = await api(`/api/products/${encodeURIComponent(upc)}`);
-      openEntryModal(data.product, null);
-      notice(`${upc}  ${data.product.title || "(no title)"}  [${data.product.source || ""}] — enter date + stock`);
+      if (state.scanMode === "inventory") {
+        openInventoryCheck(data.product);
+        notice(`${upc}  ${data.product.title || "(no title)"}  [${data.product.source || ""}] — inventory check: choose shelf or backstock`);
+      } else {
+        openEntryModal(data.product, null);
+        notice(`${upc}  ${data.product.title || "(no title)"}  [${data.product.source || ""}] — enter date + stock`);
+      }
     } catch (err) {
       if (err.status === 404) {
         notice(`${upc}: not found in reference databases — no expiration logged`, true);
         try { if (navigator.vibrate) navigator.vibrate(80); } catch (_) {}
       } else if (err.offline) {
+        if (state.scanMode === "inventory") {
+          notice("Inventory check needs a connection — reconnect, then scan again (offline backup supports delivery only).", true);
+          return;
+        }
         const cat = readLocal(CATALOG_KEY, { products: [] });
         const product = (cat.products || []).find((p) => p.upc === upc);
         if (product) {
@@ -982,8 +1332,14 @@
   // -----------------------------------------------------------------------
   // Expiring report
   // -----------------------------------------------------------------------
-  function buildReportText(entries, today, daysAhead) {
+  function buildReportText(entries, today, daysAhead, redFlags) {
+    const flags = Array.isArray(redFlags) ? redFlags : redFlagItems(entries, today, redFlagThreshold());
     const lines = [`Spoilage report — ${today}`, ""];
+    if (flags.length) {
+      lines.push("🚩 RED FLAG — plan a sale: large quantities expiring in 3–4 days");
+      for (const f of flags) lines.push(`  🚩 ${redFlagDescription(f)}`);
+      lines.push("");
+    }
     for (let offset = 0; offset <= daysAhead; offset++) {
       const day = addDays(today, offset);
       let heading;
@@ -1007,35 +1363,153 @@
     return lines.join("\n").trimEnd() + "\n";
   }
 
+  function renderReportFlags(flags) {
+    if (!el.reportFlags) return;
+    el.reportFlags.textContent = "";
+    if (!flags || !flags.length) {
+      el.reportFlags.classList.add("hidden");
+      return;
+    }
+    const head = document.createElement("strong");
+    head.textContent = "🚩 RED FLAG — plan a sale (large quantities expiring in 3–4 days)";
+    el.reportFlags.appendChild(head);
+    const list = document.createElement("ul");
+    for (const f of flags) {
+      const li = document.createElement("li");
+      li.textContent = redFlagDescription(f);
+      list.appendChild(li);
+    }
+    el.reportFlags.appendChild(list);
+    el.reportFlags.classList.remove("hidden");
+  }
+
   async function openReport() {
     try {
-      const days = state.meta.report_days ?? 2;
+      const days = state.meta.report_days ?? 6;
       const data = await api(`/api/report?days=${encodeURIComponent(days)}`);
-      state.reportText = buildReportText(data.entries || [], data.today, data.days ?? days);
+      const entries = data.entries || [];
+      const flags = Array.isArray(data.red_flags)
+        ? data.red_flags
+        : redFlagItems(entries, data.today, data.red_flag_units ?? redFlagThreshold());
+      state.reportText = buildReportText(entries, data.today, data.days ?? days, flags);
       el.reportSubtitle.textContent =
-        `${data.count ?? (data.entries || []).length} item(s) expiring today, ` +
-        `tomorrow and in ${data.days} days — ${data.today}`;
+        `${data.count ?? entries.length} item(s) expiring in the coming week ` +
+        `(${(data.days ?? days) + 1} days) — ${data.today}`;
       el.reportText.textContent = state.reportText;
+      renderReportFlags(flags);
       state.modal = "report";
       showModal(el.reportModal);
       el.reportCopyBtn.focus();
     } catch (err) {
       if (err && err.offline) {
-        const days = state.meta.report_days ?? 2;
+        const days = state.meta.report_days ?? 6;
         const entries = state.entries.filter((e) => {
           const d = daysUntil(e.expiration_date, state.today);
           return d >= 0 && d <= days;
         });
-        state.reportText = buildReportText(entries, state.today, days);
+        const flags = redFlagItems(entries, state.today, redFlagThreshold());
+        state.reportText = buildReportText(entries, state.today, days, flags);
         el.reportSubtitle.textContent =
-          `${entries.length} item(s) expiring today, tomorrow and in ${days} days — ${state.today} (local backup)`;
+          `${entries.length} item(s) expiring in the coming week (${days + 1} days) — ${state.today} (local backup)`;
         el.reportText.textContent = state.reportText;
+        renderReportFlags(flags);
         state.modal = "report";
         showModal(el.reportModal);
         el.reportCopyBtn.focus();
         return;
       }
       notice(`Report failed: ${err.message}`, true);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Admin report recipients + send email
+  // ---------------------------------------------------------------------
+  function parseRecipientText(text) {
+    const out = [];
+    const seen = new Set();
+    for (const item of String(text || "").split(/[,;\n]+/)) {
+      const raw = item.trim();
+      if (!raw) continue;
+      const m = /<([^<>]+)>/.exec(raw);
+      const email = (m ? m[1] : raw).trim().toLowerCase();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
+      if (seen.has(email)) continue;
+      seen.add(email);
+      out.push(email);
+    }
+    return out;
+  }
+
+  async function openRecipientsModal() {
+    const p = state.permissions || defaultPermissions(state.role);
+    if (!p.canManageRecipients) {
+      notice("Admin permission is required to manage report recipients.", true);
+      return;
+    }
+    state.modal = "recipients";
+    el.recipientsError.textContent = "";
+    el.recipientsSource.textContent = "Loading current list…";
+    el.recipientsList.value = "";
+    el.recipientsSaveBtn.disabled = true;
+    showModal(el.recipientsModal);
+    try {
+      const data = await api("/api/report/recipients");
+      state.recipients = data.recipients || [];
+      const effective = state.recipients.length ? state.recipients : (data.effective || data.fallback || []);
+      el.recipientsList.value = effective.join("\n");
+      const fallback = (data.fallback || []).join(", ");
+      el.recipientsSource.textContent = data.source === "list" || state.recipients.length
+        ? "Using the saved admin list below. Saving replaces the list; leave empty to fall back to the configured default."
+        : `No saved admin list yet — showing configured fallback${fallback ? ` (${fallback})` : ""}. Saving these addresses creates the admin list.`;
+    } catch (err) {
+      el.recipientsSource.textContent = "";
+      el.recipientsList.value = (state.recipients || []).join("\n");
+      el.recipientsError.textContent = (err && err.message) || "Could not load recipients.";
+    } finally {
+      el.recipientsSaveBtn.disabled = false;
+    }
+  }
+
+  async function saveRecipients() {
+    if (state.modal !== "recipients") return;
+    const raw = el.recipientsList.value || "";
+    const tokens = raw.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean);
+    el.recipientsSaveBtn.disabled = true;
+    el.recipientsError.textContent = "";
+    try {
+      const res = await api("/api/report/recipients", { method: "PUT", body: { emails: tokens } });
+      state.recipients = res.recipients || [];
+      closeModal();
+      notice(`Report recipients saved: ${state.recipients.length} address(es)` +
+        (state.recipients.length ? ` — ${state.recipients.join(", ")}` : " (using configured fallback)"));
+      scheduleActivityRefresh();
+    } catch (err) {
+      el.recipientsError.textContent = (err && err.message) || "Could not save recipients.";
+    } finally {
+      el.recipientsSaveBtn.disabled = false;
+    }
+  }
+
+  async function sendReportEmail() {
+    const p = state.permissions || defaultPermissions(state.role);
+    if (!p.canSendReportEmail) {
+      notice("Admin permission is required to send the report email.", true);
+      return;
+    }
+    el.sendEmailBtn.disabled = true;
+    try {
+      const res = await api("/api/report/send-email", {
+        method: "POST",
+        body: { days: state.meta.report_days ?? 6 },
+      });
+      notice(`Report email sent to ${res.sent_to || 0} recipient(s) — ${res.subject}`);
+      scheduleActivityRefresh();
+    } catch (err) {
+      if (err && err.offline) notice("Send email needs a connection.", true);
+      else notice(`Send email failed: ${(err && err.message) || "unknown error"}`, true);
+    } finally {
+      applyPermissions();
     }
   }
 
@@ -1071,6 +1545,8 @@
       brand: e.brand || "",
       category: e.category || "",
       size: e.size || "",
+      location: e.location || "backstock",
+      entry_mode: e.entry_mode || "delivery",
       expiration_date: e.expiration_date,
       days_until: e._days,
       status: e._status,
@@ -1185,6 +1661,30 @@
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
     el.reportBtn.addEventListener("click", openReport);
+    el.sendEmailBtn.addEventListener("click", sendReportEmail);
+    el.recipientsBtn.addEventListener("click", openRecipientsModal);
+    el.modeDeliveryBtn.addEventListener("click", () => setScanMode("delivery"));
+    el.modeInventoryBtn.addEventListener("click", () => setScanMode("inventory"));
+    el.entryQty.addEventListener("input", updateEntryStockInfo);
+
+    el.checkShelfBtn.addEventListener("click", () => checkChooseLocation("shelf"));
+    el.checkBackBtn.addEventListener("click", () => checkChooseLocation("backstock"));
+    el.checkTotalBackBtn.addEventListener("click", checkTotalBack);
+    el.checkTotalNextBtn.addEventListener("click", checkSubmitTotal);
+    el.checkTotalInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); checkSubmitTotal(); }
+    });
+    el.checkAddBtn.addEventListener("click", checkAddLot);
+    el.checkRemoveBtn.addEventListener("click", checkRemoveLast);
+    el.checkDate.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); checkAddLot(); }
+    });
+    el.checkQty.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); checkAddLot(); }
+    });
+    el.checkCancelBtn.addEventListener("click", closeModal);
+    el.recipientsCancelBtn.addEventListener("click", closeModal);
+    el.recipientsSaveBtn.addEventListener("click", saveRecipients);
     el.refreshBtn.addEventListener("click", async () => {
       try { await loadData(); notice("Refreshed."); }
       catch (err) { notice(`Refresh failed: ${err.message}`, true); }
@@ -1197,7 +1697,8 @@
     el.reportCloseBtn.addEventListener("click", closeModal);
     el.reportCopyBtn.addEventListener("click", copyReport);
 
-    for (const m of [el.entryModal, el.reportModal, el.passwordModal]) {
+    for (const m of [el.entryModal, el.reportModal, el.passwordModal,
+      el.checkModal, el.recipientsModal]) {
       m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -1258,13 +1759,23 @@
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
       "editBtn", "deleteBtn", "reportBtn", "refreshBtn",
-      "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
+      "sendEmailBtn", "recipientsBtn", "modeDeliveryBtn", "modeInventoryBtn", "scanModeHint",
+      "redFlagBanner", "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
       "searchInput", "notice", "entriesTable", "headRow",
       "entriesBody", "emptyState", "entryModal", "entryModalTitle",
       "entryProduct", "entryUpc", "entryForm", "entryDate", "entryQty",
+      "entryLocation", "entryStockInfo",
       "entryError", "entryCancelBtn", "entrySaveBtn", "reportModal",
-      "reportTitle", "reportSubtitle", "reportText", "reportCopyBtn",
+      "reportTitle", "reportSubtitle", "reportFlags", "reportText", "reportCopyBtn",
       "reportCloseBtn", "offlineBanner",
+      "checkModal", "checkProduct", "checkUpc", "checkStockInfo",
+      "checkStepLocation", "checkStepTotal", "checkStepLots",
+      "checkShelfBtn", "checkBackBtn", "checkTotalLabel", "checkTotalInput",
+      "checkTotalBackBtn", "checkTotalNextBtn", "checkLotsHeading",
+      "checkProgress", "checkDate", "checkQty", "checkRemoveBtn", "checkAddBtn",
+      "checkLotsList", "checkError", "checkCancelBtn",
+      "recipientsModal", "recipientsSource", "recipientsList",
+      "recipientsError", "recipientsCancelBtn", "recipientsSaveBtn",
     ];
     for (const id of ids) el[id] = $(id);
     el.headRow = $("headRow");
@@ -1277,6 +1788,7 @@
     cacheElements();
     buildHeader();
     bindEvents();
+    updateModeButtons();
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }

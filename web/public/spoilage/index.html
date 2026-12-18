@@ -64,6 +64,8 @@
         <button id="editBtn" class="btn" type="button" disabled>Edit entry…</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
         <button id="reportBtn" class="btn" type="button">Expiring report…</button>
+        <button id="sendEmailBtn" class="btn" type="button">Send email</button>
+        <button id="recipientsBtn" class="btn" type="button">Report recipients…</button>
         <button id="refreshBtn" class="btn" type="button">↻ Refresh</button>
         <div class="export-group">
           <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
@@ -75,11 +77,16 @@
     <div class="rule"></div>
 
     <div class="scan-row">
+      <span class="mode-toggle" role="group" aria-label="Check-in mode">
+        <span class="hint">Mode:</span>
+        <button id="modeDeliveryBtn" class="btn mode-btn active" type="button">Delivery check-in</button>
+        <button id="modeInventoryBtn" class="btn mode-btn" type="button">Inventory check</button>
+      </span>
       <label for="scanInput">Scan or enter UPC/EAN:</label>
       <input id="scanInput" type="text" inputmode="numeric" autocomplete="off"
              autocapitalize="off" spellcheck="false" placeholder="Scan barcode or type digits + Enter" autofocus>
       <button id="scanBtn" class="btn primary" type="button">Enter</button>
-      <span class="hint">Scanner bursts work while this page has focus</span>
+      <span id="scanModeHint" class="hint">Delivery: date + units (adds to stock)</span>
     </div>
 
     <div class="search-row">
@@ -88,6 +95,7 @@
              placeholder="product, brand, UPC, category, source">
     </div>
     <div id="notice" class="notice" aria-live="polite"></div>
+    <div id="redFlagBanner" class="red-flag-banner hidden"></div>
     <details id="activityPanel" class="activity-panel">
       <summary>Recent activity / changes by user</summary>
       <div id="activityList" class="activity-list">Loading…</div>
@@ -122,6 +130,15 @@
           <input id="entryQty" type="number" min="0" step="1" inputmode="numeric" required>
           <span class="field-hint">units received</span>
         </div>
+        <div class="field-row">
+          <label for="entryLocation">Location</label>
+          <select id="entryLocation">
+            <option value="backstock">Backstock</option>
+            <option value="shelf">Shelf</option>
+          </select>
+          <span class="field-hint">where this stock is kept</span>
+        </div>
+        <div id="entryStockInfo" class="stock-info"></div>
         <div id="entryError" class="error" role="alert"></div>
         <div class="modal-buttons">
           <button type="button" id="entryCancelBtn" class="btn">Cancel</button>
@@ -137,6 +154,7 @@
       <h2 id="reportTitle">Expiring report</h2>
       <div id="reportSubtitle" class="sub"></div>
       <div class="rule"></div>
+      <div id="reportFlags" class="report-flags hidden"></div>
       <pre id="reportText" class="report-text"></pre>
       <div class="modal-buttons">
         <button id="reportCopyBtn" class="btn" type="button">Copy text</button>
@@ -158,6 +176,72 @@
       <div class="modal-buttons">
         <button id="pmCancel" type="button" class="btn">Close</button>
         <button id="pmSave" type="button" class="btn primary">Save password</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inventory check modal (location -> total -> date/unit lots loop) -->
+  <div id="checkModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="checkTitle">
+    <div class="modal-card card check-card">
+      <h2 id="checkTitle">Inventory check</h2>
+      <div id="checkProduct" class="product-line"></div>
+      <div id="checkUpc" class="upc mono"></div>
+      <div id="checkStockInfo" class="hint"></div>
+      <div class="rule"></div>
+      <div id="checkStepLocation" class="check-step">
+        <p class="check-question">Is this shelf stock or backstock?</p>
+        <div class="check-choice">
+          <button id="checkShelfBtn" class="btn primary" type="button">Shelf stock</button>
+          <button id="checkBackBtn" class="btn primary" type="button">Backstock</button>
+        </div>
+        <p class="hint">Shelf = out on the sales floor · Backstock = storage/back room.</p>
+      </div>
+      <div id="checkStepTotal" class="check-step hidden">
+        <label id="checkTotalLabel" for="checkTotalInput">How many total units did you count?</label>
+        <input id="checkTotalInput" type="number" min="0" step="1" inputmode="numeric">
+        <p class="hint">Enter the full physical count for this location (0 clears its stored lots).</p>
+        <div class="modal-buttons check-left">
+          <button id="checkTotalBackBtn" class="btn" type="button">Back</button>
+          <button id="checkTotalNextBtn" class="btn primary" type="button">Continue</button>
+        </div>
+      </div>
+      <div id="checkStepLots" class="check-step hidden">
+        <h3 id="checkLotsHeading">Expiration date + unit count</h3>
+        <p id="checkProgress" class="check-progress"></p>
+        <div class="field-row">
+          <label for="checkDate">Expiration date</label>
+          <input id="checkDate" type="date">
+          <span class="field-hint">YYYY-MM-DD</span>
+        </div>
+        <div class="field-row">
+          <label for="checkQty">Unit count</label>
+          <input id="checkQty" type="number" min="1" step="1" inputmode="numeric">
+          <span class="field-hint">units at this date</span>
+        </div>
+        <div class="modal-buttons check-left">
+          <button id="checkRemoveBtn" class="btn" type="button" disabled>Remove last</button>
+          <button id="checkAddBtn" class="btn primary" type="button">Add lot</button>
+        </div>
+        <div id="checkLotsList" class="check-lots"></div>
+      </div>
+      <div id="checkError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="checkCancelBtn" class="btn" type="button">Cancel check</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin report recipients modal -->
+  <div id="recipientsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="recipientsTitle">
+    <div class="modal-card card recipients-card">
+      <h2 id="recipientsTitle">Report email recipients</h2>
+      <p class="hint">Running list for the daily coming-week spoilage report sent from the cloud app. One address per line or comma-separated. Only admins can edit. When the saved list is empty, the Worker uses the configured fallback recipients.</p>
+      <p id="recipientsSource" class="hint"></p>
+      <textarea id="recipientsList" rows="9" spellcheck="false" placeholder="name@example.com"></textarea>
+      <div id="recipientsError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="recipientsCancelBtn" class="btn" type="button">Cancel</button>
+        <button id="recipientsSaveBtn" class="btn primary" type="button">Save list</button>
       </div>
     </div>
   </div>

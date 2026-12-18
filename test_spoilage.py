@@ -136,8 +136,8 @@ class TestDatesAndQuantities(unittest.TestCase):
             (TODAY - timedelta(days=3), ("Expired 3d", "expired")),
             (TODAY - timedelta(days=1), ("Expired 1d", "expired")),
             (TODAY, ("Today", "today")),
-            (TODAY + timedelta(days=1), ("Tomorrow", "soon")),
-            (TODAY + timedelta(days=2), ("In 2 days", "soon")),
+            (TODAY + timedelta(days=1), ("Tomorrow", "tomorrow")),
+            (TODAY + timedelta(days=2), ("In 2 days", "two_days")),
             (TODAY + timedelta(days=5), ("In 5 days", "upcoming")),
             (TODAY + timedelta(days=30), ("In 30 days", "ok")),
         ]
@@ -312,7 +312,79 @@ class TestEnrichedViewsAndReport(TempDirCase):
         self.assertIn("expiration_date", rows[0])
         self.assertIn("quantity", rows[0])
         self.assertIn("status", rows[0])
+        self.assertIn("location", rows[0])
+        self.assertIn("entry_mode", rows[0])
         self.assertEqual(rows[1]["title"], "Whole Milk")
+        self.assertEqual(rows[1]["location"], "backstock")
+        self.assertEqual(rows[1]["entry_mode"], "delivery")
+
+    def test_red_flags_three_to_four_days_and_default_week(self):
+        self.assertEqual(sd.REPORT_DAYS, 6)
+        entries = sd.build_entries(self.store, self.catalog, today=TODAY)
+        # existing +3 qty 5 is below threshold
+        self.assertEqual(sd.red_flag_items(entries, today=TODAY,
+                                           threshold=12), [])
+        self.assertEqual(sd.red_flag_items(entries, today=TODAY,
+                                           threshold=5)[0]["units"], 5)
+        store = sd.SpoilageStore(self.tmp / "flags.db")
+        for off, qty in ((2, 50), (3, 8), (4, 5), (5, 40), (3, 2), (6, 7)):
+            store.add_entry("036000291452", (TODAY + timedelta(days=off)).isoformat(),
+                            qty, "Dairy", today=TODAY)
+        # another product qty 11 at +4 stays below threshold
+        store.add_entry("012000161155", (TODAY + timedelta(days=4)).isoformat(),
+                        11, "Chips", today=TODAY)
+        rows = sd.build_entries(store, self.catalog, today=TODAY)
+        flags = sd.red_flag_items(rows, today=TODAY, threshold=12)
+        self.assertEqual(len(flags), 1)
+        self.assertEqual(flags[0]["upc"], "036000291452")
+        self.assertEqual(flags[0]["units"], 15)
+        self.assertEqual(flags[0]["dates"],
+                         [(TODAY + timedelta(days=3)).isoformat(),
+                          (TODAY + timedelta(days=4)).isoformat()])
+        text = sd.daily_report_text(rows, today=TODAY, days_ahead=6)
+        self.assertIn("🚩 RED FLAG — plan a sale: Whole Milk — 15 units", text)
+        self.assertIn("expiring in 3–4 days", text)
+        no_flags = sd.daily_report_text(rows, today=TODAY, days_ahead=6,
+                                        threshold=100)
+        self.assertNotIn("RED FLAG", no_flags)
+        # default expiring window is the coming week (today through +6)
+        window = sd.expiring_entries(store, self.catalog, today=TODAY)
+        self.assertTrue(any(e["days_until"] == 6 for e in window))
+        self.assertTrue(all(0 <= e["days_until"] <= 6 for e in window))
+        store.close()
+
+    def test_email_html_week_colors_red_flags_and_recipient_save(self):
+        entries = sd.build_entries(self.store, self.catalog, today=TODAY)
+        html = sm.daily_report_html(entries, today=TODAY, days_ahead=6,
+                                    threshold=5)
+        self.assertIn("background-color:#fee2e2", html)  # today red
+        self.assertIn("background-color:#ffedd5", html)  # tomorrow orange
+        self.assertIn("background-color:#fef9c3", html)  # in 2 days yellow
+        self.assertIn("RED FLAG — plan a sale", html)
+        self.assertIn("<th>Location</th>", html)
+        self.assertIn("backstock", html)
+        self.assertIn("In 6 days — 2026-12-22", html)
+        cfg = sm.MailConfig(smtp_host="h", from_addr="from@x.com",
+                            to_addrs=["to@x.com"], subject_prefix="Spoilage report")
+        msg = sm.build_email(cfg, entries, today=TODAY, days_ahead=6)
+        part = msg.get_body(preferencelist=("html",)).get_content()
+        self.assertIn("#fee2e2", part)
+        self.assertIn("coming week (7 days", part)
+        with tempfile.TemporaryDirectory(prefix="spoilage-mail-") as td:
+            path = Path(td) / "mail.json"
+            path.write_text(json.dumps({
+                "smtp_host": "smtp.example.com", "password": "secret",
+                "to_addrs": ["old@example.com"],
+            }), encoding="utf-8")
+            saved = sm.save_mail_recipients(
+                "a@example.com, b@example.com\nc@example.com", path=path)
+            self.assertEqual(saved,
+                             ["a@example.com", "b@example.com", "c@example.com"])
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["smtp_host"], "smtp.example.com")
+            self.assertEqual(data["password"], "secret")
+            self.assertEqual(data["to_addrs"], saved)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 class TestCLI(TempDirCase):
@@ -337,10 +409,11 @@ class TestCLI(TempDirCase):
                                     "--report", "--json"])
         self.assertEqual(rc, 0)
         data = json.loads(out.getvalue())
-        self.assertEqual(len(data), 2)  # today only, within 2-day window
+        self.assertEqual(len(data), 3)  # 7-day coming week default: today..+6
         self.assertEqual({r["title"] for r in data}, {"Whole Milk", ""})
-        self.assertTrue(all(r["expiration_date"] == today.isoformat()
-                            for r in data))
+        self.assertEqual({r["expiration_date"] for r in data},
+                         {today.isoformat(),
+                          (today + timedelta(days=5)).isoformat()})
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -626,6 +699,75 @@ class TestSync(TempDirCase):
         self.assertEqual(store.all_meta()["revision"], "4")
         store.close()
 
+    def test_locations_delivery_stock_and_inventory_check(self):
+        store = sd.SpoilageStore(self.tmp / "spoilage-locations.db")
+        a = store.add_entry("036000291452", (TODAY + timedelta(days=2)).isoformat(),
+                            5, "Dairy", today=TODAY)
+        self.assertEqual(a["location"], "backstock")
+        self.assertEqual(a["entry_mode"], "delivery")
+        self.assertEqual(store.current_stock("036000291452"), 5)
+        self.assertEqual(store.stock_by_location("036000291452"),
+                         {"total": 5, "shelf": 0, "backstock": 5})
+        # delivery adds automatically to stock; shelf entry tracked separately
+        store.add_entry("036000291452", (TODAY + timedelta(days=3)).isoformat(),
+                        7, "Dairy", today=TODAY, location="shelf")
+        self.assertEqual(store.current_stock("036000291452"), 12)
+        self.assertEqual(store.stock_by_location("036000291452"),
+                         {"total": 12, "shelf": 7, "backstock": 5})
+        # inventory check replaces only the counted location's lots
+        rows = store.replace_count_lots("036000291452", "backstock", [
+            {"expiration_date": (TODAY + timedelta(days=4)).isoformat(), "quantity": 9},
+            {"expiration_date": (TODAY + timedelta(days=1)).isoformat(), "quantity": 3},
+        ], "Dairy", today=TODAY)
+        self.assertEqual(len(rows), 3)
+        back = [r for r in rows if r["location"] == "backstock"]
+        shelf = [r for r in rows if r["location"] == "shelf"]
+        self.assertEqual(sum(r["quantity"] for r in back), 12)
+        self.assertEqual([r["expiration_date"] for r in back],
+                         [(TODAY + timedelta(days=1)).isoformat(),
+                          (TODAY + timedelta(days=4)).isoformat()])
+        self.assertTrue(all(r["entry_mode"] == "inventory" for r in back))
+        self.assertEqual(len(shelf), 1)
+        self.assertEqual(shelf[0]["quantity"], 7)
+        self.assertEqual(store.current_stock("036000291452"), 19)
+        # update_entry can move location; zero-unit count clears one location
+        store.update_entry(back[0]["id"], location="shelf", today=TODAY)
+        self.assertEqual(store.stock_by_location("036000291452")["shelf"], 10)
+        store.replace_count_lots("036000291452", "shelf", [], "Dairy", today=TODAY)
+        self.assertEqual(store.stock_by_location("036000291452")["shelf"], 0)
+        self.assertEqual(store.current_stock("036000291452"), 9)
+        self.assertEqual(store.current_stock("036000291452", "backstock"), 9)
+        with self.assertRaises(ValueError):
+            store.replace_count_lots("036000291452", "freezer", [], today=TODAY)
+        with self.assertRaises(ValueError):
+            store.add_entry("036000291452", TODAY.isoformat(), 1,
+                            today=TODAY, location="freezer")
+        store.close()
+
+    def test_old_schema_migrates_stage_one_columns(self):
+        import sqlite3
+        path = self.tmp / "old.db"
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            CREATE TABLE expirations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                upc TEXT NOT NULL, expiration_date TEXT NOT NULL,
+                quantity INTEGER NOT NULL DEFAULT 0, source_db TEXT DEFAULT '',
+                recorded_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO expirations (upc, expiration_date, quantity, source_db,
+                recorded_at, updated_at)
+            VALUES ('036000291452', '2026-12-20', 4, 'Dairy', '2026-12-16', '2026-12-16');
+        """)
+        conn.commit()
+        conn.close()
+        store = sd.SpoilageStore(path)
+        row = store.list_entries()[0]
+        self.assertEqual(row["location"], "backstock")
+        self.assertEqual(row["entry_mode"], "delivery")
+        self.assertEqual(store.current_stock("036000291452"), 4)
+        store.close()
+
     def test_build_bundle(self):
         ref, cat = self._ref()
         store = sd.SpoilageStore(self.tmp / "spoilage.db")
@@ -647,13 +789,15 @@ class TestSync(TempDirCase):
         # reference snapshot loads standalone
         cat2 = sd.ReferenceCatalog(bundle["reference.json"])
         self.assertEqual(cat2.lookup("036000291452")["title"], "Whole Milk")
-        # report covers today + next 2 days only
+        # report covers the coming 7-day week by default (today + next 6)
         rows = json.loads(bundle["report.json"].read_text(encoding="utf-8"))
-        self.assertEqual([r["quantity"] for r in rows], [2, 4])
+        self.assertEqual([r["quantity"] for r in rows], [2, 4, 9])
         self.assertEqual(tuple(rows[0].keys()), sd.EXPORT_FIELDS)
         txt = bundle["report.txt"].read_text(encoding="utf-8")
         self.assertIn("Spoilage report — 2026-12-16", txt)
-        self.assertNotIn("9 units", txt)
+        self.assertIn("9 units", txt)
+        self.assertIn("Today — 2026-12-16", txt)
+        self.assertIn("In 6 days — 2026-12-22", txt)
 
     def test_sync_config_and_token(self):
         with tempfile.TemporaryDirectory(prefix="spoilage-sync-") as td:

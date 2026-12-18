@@ -4,17 +4,23 @@ A local-first **expiration-date & incoming-stock log** for products that
 already exist in your [barcode-inventory](https://github.com/Punkmaxxx/barcode-inventory)
 databases. Built on the scanner app's macOS-inspired Tkinter UI: scan a
 UPC/EAN with a standard wireless barcode reader (HID / keyboard-wedge), it
-matches the product in your reference databases, then **automatically pops up
-a window asking for just two things**:
+matches the product in your reference databases, then works in one of two
+modes:
 
-1. **Expiration date**
-2. **Stock / inventory** (units received)
+1. **Delivery check-in mode** — the usual popup asks for **Expiration date**
+   and **Stock / inventory** (units received), shows the product's **current
+   stock** (total and shelf/backstock split) plus the resulting total, and
+   automatically adds the entered units to stock.
+2. **Inventory check mode** — asks first whether this is **shelf stock or
+   backstock**, then **how many total units** were counted, then repeatedly
+   asks for an expiration date + unit count until all counted units are
+   assigned. That location's stored lots are replaced with the physical count.
 
-Each delivery gets logged into a spoilage store and shows up in an
-**expiration status list** (Expired / Today / Tomorrow / In N days) — a
-running log of expiring perishable products. The daily **expiring report**
-covers today and the next two days so it can later feed a system that emails
-the list every morning for pull-or-sale decisions.
+Each entry goes into a spoilage store and shows up in an **expiration status
+list** (Expired / Today / Tomorrow / In N days). The **expiring report** covers
+the coming week (7 days: today + next 6) and flags large quantities expiring in
+3-4 days so a sale can be planned; the daily email is the same week report in
+plain text + color-coded HTML.
 
 Python GUI DB
 
@@ -28,37 +34,57 @@ Python GUI DB
   only logs it if the UPC/EAN matches an existing product; unknown codes are
   ignored (and noted in the Activity Log) — this app never creates new
   products.
-- **Automatic 2-field popup** — when the scan matches, a modal "Log
-  expiration" window opens with only **Expiration date** and **Stock /
-  inventory** (plus the product summary and UPC for confirmation). Both
-  fields are validated inline; Save writes the entry.
+- **Delivery check-in popup** — when the scan matches in Delivery mode, a
+  modal "Log expiration" window opens with **Expiration date**, **Stock /
+  inventory** (units received), **Location** (Backstock default, or Shelf),
+  a **Current stock** summary (total, shelf/backstock split, and resulting
+  total after entered units). Save adds the units to stock automatically.
+- **Inventory check mode** — select **Inventory check** in the Mode dropdown,
+  scan/enter a UPC, choose **Shelf stock** or **Backstock**, enter the total
+  units counted, then add expiration date + unit count lots. If the units
+  entered are below the total, the date/unit dialog refreshes for another lot;
+  when the total is assigned the location's old lots are atomically replaced
+  with the counted lots (0 total clears that location). Pending lots can be
+  removed before saving; Cancel changes nothing.
 - **Expiration status list** — every entry with Status, Expires, UPC/EAN,
-  Product, Brand, Category, Stock, Source and Logged columns. Rows are
-  color-highlighted (expired, today, next two days), sorted by expiration
-  date by default, and **sortable by any heading** (click for ascending ▲,
-  click again for descending ▼). Live search across product/brand/UPC/
-  category/source; **Reference database** dropdown filters by aisle.
+  Product, Brand, Category, Stock, Location, Source and Logged columns.
+  Color codes: **today red, tomorrow orange, in 2 days yellow** (expired dark
+  red), sorted by expiration date by default, and **sortable by any heading**
+  (click for ascending ▲, click again for descending ▼). Live search across
+  product/brand/UPC/category/source; **Reference database** dropdown filters by
+  aisle. A header red-flag notice appears when a product has ≥12 units expiring
+  in days 3-4.
 - **Edit / delete entries** — double-click a row (or **Edit entry…**) to
-  change its expiration date or stock in the same 2-field popup; **Delete**
+  change its expiration date, stock or location in the same popup; **Delete**
   asks for confirmation.
 - **Expiring report** — **Expiring report…** opens a copyable plain-text
-  report for **today + the next 2 days** (today, tomorrow, in 2 days), ready
-  to become the body of the future daily email. Also available from the CLI
-  as text or JSON (`--report`, `--json`).
+  report for the **coming week (7 days: today + next 6)**, including a
+  **🚩 RED FLAG — plan a sale** notice for products with a large amount of
+  units (default threshold 12, configurable with `SPOILAGE_RED_FLAG_UNITS`)
+  expiring in 3-4 days. Also available from the CLI as text or JSON
+  (`--report`, `--json`).
 - **Export** the current list to CSV or JSON (includes enriched product
   fields + computed `days_until` / `status`).
-- **Email reports** — **Send email** sends the daily expiring report
-  immediately (plain text + HTML), and the app checks the configured
-  `daily_time` every few seconds while open so it sends automatically once
-  per day (also available as CLI `--email` / `--daemon`).
+- **Email reports** — **Send email** sends the coming-week expiring report
+  immediately (plain text + color-coded HTML tables: today red, tomorrow
+  orange, in 2 days yellow, plus a red-flag banner), and the app checks the
+  configured `daily_time` every few seconds while open so it sends
+  automatically once per day (also available as CLI `--email` / `--daemon`).
+  **Email recipients…** edits the desktop running recipient list
+  (`to_addrs` in `spoilage-mail.json`, admin-editable web equivalent below).
 - **Automatic cloud backup** — the spoilage database, reference snapshot and
   latest reports upload to a private GitHub data repo automatically when
   changes are pending and a connection is available (retries while the app
   stays open) and once more just before the app exits.
-- **Cloud daily email** — the D1-backed Worker endpoint (`/api/run-daily-email`,
-  Brevo HTTP API) is the primary daily sender with a GitHub Actions workflow
-  in the data repo (no laptop needed); it falls back to the older snapshot
-  SMTP sender if the D1 endpoint is unavailable or unconfigured. Brevo domain
+- **Cloud daily email + admin recipient list** — the D1-backed Worker
+  endpoint (`/api/run-daily-email`, Brevo HTTP API) is the primary daily
+  sender with a GitHub Actions workflow in the data repo (no laptop needed);
+  it falls back to the older snapshot SMTP sender if the D1 endpoint is
+  unavailable or unconfigured. The report covers the coming 7 days with
+  color-coded HTML tables and red flags. Admins can open **Report
+  recipients…** in `/spoilage/` to maintain the shared running recipient list
+  in D1 (`report_recipients`; falls back to `DAILY_EMAIL_TO` when empty) and
+  press **Send email** to send the week report immediately. Brevo domain
   authentication (`spoiled-rotten.date`) is completed in production and the
   Worker `BREVO_API_KEY` secret is installed. Can be triggered manually,
   including dry-run previews.
@@ -74,8 +100,13 @@ Python GUI DB
 
 One Cloudflare Worker + D1 backend now serves both apps:
 
-- **`/spoilage/`** — Spoilage Tracker web UI: scanner-burst capture, scan ->
-  reference lookup -> expiry popup (date + stock), status table, report, export.
+- **`/spoilage/`** — Spoilage Tracker web UI: mode toggle (Delivery check-in
+  / Inventory check), scanner-burst capture, scan -> reference lookup ->
+  delivery popup (date + stock + location + current stock total) or inventory
+  check workflow (shelf/backstock -> total units -> date/unit lot loop), status
+  table with color codes and Location column, 7-day report with red-flag
+  notices, export, and admin-only **Report recipients…** / **Send email**
+  buttons.
 - **`/inventory/`** — Barcode Inventory web UI: labeled databases, scanner ->
   immediate placeholder save + per-database persistent lookup queue ->
   online enrichment + category inference -> quantity, product details editor,
@@ -170,27 +201,37 @@ python3 spoilage_app.py --store /path/to/spoilage.db
 
 Workflow:
 
-1. **Scan or type a UPC/EAN** and press Enter (a wireless scanner sends the
+1. Choose a mode: **Delivery check-in** (default) or **Inventory check**.
+2. **Scan or type a UPC/EAN** and press Enter (a wireless scanner sends the
    digits + Enter automatically).
-2. If the code is **not** in any reference database, the Activity Log notes
+3. If the code is **not** in any reference database, the Activity Log notes
    it ("not found in reference databases — no expiration logged") and
    nothing is stored.
-3. If it **matches**, the **Log expiration** window opens automatically:
+4. **Delivery mode —** when the code matches, the **Log expiration** window
+   opens automatically:
    - **Expiration date** — `YYYY-MM-DD` accepted (`MM/DD/YYYY`, `M/D/YY`,
      `Dec 25, 2026`, and bare `MM/DD` for the current year also work).
    - **Stock / inventory** — whole number of units received (0 or more).
-   - **Save entry** logs it; **Cancel** / Esc discards. The new row appears
-     in the status table immediately.
-4. Repeat for the whole delivery. Double-click a row to edit its date/stock;
-   select + **Delete** removes it (with confirmation).
-5. **Expiring report…** shows the plain-text list for today and the next two
-   days with a **Copy text** button.
-6. **Export ▾** writes CSV or JSON of the currently filtered list; the
+   - **Location** — Backstock (default) or Shelf.
+   - **Current stock** at the bottom shows the total and shelf/backstock split,
+     updating with the resulting total as units are typed. Save adds the units
+     to stock automatically; **Cancel** / Esc discards.
+5. **Inventory check mode —** when the code matches, the **Inventory check**
+   window opens: choose **Shelf stock** or **Backstock**, enter the **total
+   units counted**, then add an **expiration date + unit count** lot. If the
+   count is below the total, the dialog refreshes for another lot (showing
+   assigned/remaining and the lots added so far); Save happens automatically
+   once all units are assigned and replaces that location's stored lots.
+6. Repeat for the delivery/check. Double-click a row to edit its date/stock/
+   location; select + **Delete** removes it (with confirmation).
+7. **Expiring report…** shows the plain-text list for the coming 7-day week
+   with red-flag notices and a **Copy text** button.
+8. **Export ▾** writes CSV or JSON of the currently filtered list; the
    **Reference database** dropdown limits the table (and export) to one aisle
    ("All databases" shows everything).
-7. **Send email** sends the report email immediately; **Sync now** uploads the
-   database to the cloud data repo. Both also happen automatically — see
-   below.
+9. **Send email** sends the report email immediately; **Email recipients…**
+   edits the desktop recipient list; **Sync now** uploads the database to the
+   cloud data repo. Automatic sends/sync also happen — see below.
 
 Default reference location search order: `$SPOILAGE_REFERENCE_DIR` →
 `../barcode-inventory/databases` → `./reference`. Default store:
@@ -213,8 +254,8 @@ At the `UPC>` prompt: enter a code and it matches the reference, then asks
 Non-interactive reports and utilities (the future daily-email hooks):
 
 ```bash
-python3 spoilage_cli.py --report                    # today + next 2 days (text)
-python3 spoilage_cli.py --report --days 5           # wider window
+python3 spoilage_cli.py --report                    # coming week (today + 6 days, text)
+python3 spoilage_cli.py --report --days 5           # narrower window
 python3 spoilage_cli.py --report --json             # JSON rows for email tooling
 python3 spoilage_cli.py --list                      # full status list
 python3 spoilage_cli.py --list --search milk --source Dairy
@@ -249,9 +290,12 @@ Create a git-ignored `spoilage-mail.json` next to the scripts from
   `SPOILAGE_SMTP_PASS`, `SPOILAGE_EMAIL_FROM`, `SPOILAGE_EMAIL_TO` (comma
   separated), `SPOILAGE_DAILY_TIME` (`HH:MM` 24-hour local time).
 - **Manual send:** the GUI **Send email** button, `spoilage_cli.py --email`,
-  or the interactive `email` command. The email has a plain-text body and an
-  HTML version and contains the **today / tomorrow / in 2 days** report
-  (subject e.g. `Spoilage report — 2026-12-16 (2 items expiring)`).
+  or the interactive `email` command. **Email recipients…** edits the running
+  desktop recipient list (`to_addrs`, written to `spoilage-mail.json`). The
+  email has a plain-text body and a color-coded HTML version covering the
+  **coming 7-day week** (today red / tomorrow orange / in 2 days yellow) with
+  a red-flag banner (subject e.g. `Spoilage report — 2026-12-16 (2 items
+  expiring)`).
 - **Automatic daily send:** while the GUI is open, a timer checks roughly
   every 15 seconds; once the configured `daily_time` passes (and today's
   email hasn't gone out yet — tracked in the store's `meta`
@@ -360,7 +404,7 @@ Contents API — no git binary needed:
 |---|---|
 | `spoilage.db` | consistent SQLite snapshot (entries + meta) |
 | `reference.json` | snapshot of the reference product catalogue |
-| `report.json` | today + next 2 days expiring rows (export fields) |
+| `report.json` | coming 7-day week expiring rows (today + next 6; export fields) |
 | `report.txt` | same report as plain text (the future email body) |
 
 Create a git-ignored `spoilage-sync.json` next to the scripts from
@@ -412,13 +456,26 @@ curl -X POST -H "Authorization: Bearer $CRON_SECRET" \
 
 - Worker vars/secrets: `DAILY_EMAIL_FROM` (var, e.g.
   `Spoilage Tracker <spoilage@spoiled-rotten.date>`), `DAILY_EMAIL_TO`
-  (secret, recipients), `BREVO_API_KEY` (secret, Brevo v3 API key
-  `xkeysib-…`; **not** the `xsmtpsib-…` SMTP key), `CRON_SECRET` (already
-  set). `GET/POST` requires `Authorization: Bearer <CRON_SECRET>`; `?dry=1`
-  returns subject/text/HTML/count without sending; `?days=N` overrides the
-  `REPORT_DAYS` window (default today + 2 days, `America/New_York`).
-- The email content (today/tomorrow/in N days headings, bullets, HTML tables,
-  subject `<prefix> — <date> (N items expiring)`) mirrors the desktop report.
+  (secret, fallback recipients when the D1 admin list is empty),
+  `BREVO_API_KEY` (secret, Brevo v3 API key `xkeysib-…`; **not** the
+  `xsmtpsib-…` SMTP key), `CRON_SECRET` (already set). `GET/POST` requires
+  `Authorization: Bearer <CRON_SECRET>`; `?dry=1` returns
+  subject/text/HTML/count plus `red_flags` and recipient config without
+  sending; `?days=N` overrides the `REPORT_DAYS` window (default `6` = the
+  coming 7-day week: today + next 6, `America/New_York`).
+- **Recipient running list (admin-editable):** D1 table `report_recipients`;
+  admins open **Report recipients…** in `/spoilage/` (`GET/PUT/POST
+  /api/report/recipients`) and **Send email** (`POST /api/report/send-email`).
+  When the saved list is non-empty it is used by both the daily cron endpoint
+  and the Send email button; when empty the Worker falls back to
+  `DAILY_EMAIL_TO`. Recipient changes and manual sends are written to the
+  activity log. `RED_FLAG_UNITS` (default `12`) controls the 3-4 day red-flag
+  threshold used in report/email/UI.
+- The email content mirrors the desktop week report: Today/Tomorrow/In N days
+  for 7 days, color-coded HTML rows (today `#fee2e2` red, tomorrow `#ffedd5`
+  orange, in 2 days `#fef9c3` yellow) with a color key, and a red-flag banner
+  for products with ≥ threshold units expiring in 3-4 days; subject
+  `<prefix> — <date> (N items expiring)`.
 - The workflow tries D1 first; if the endpoint is unavailable or unconfigured
   (for example if `BREVO_API_KEY` is missing), it falls back to the original
   data-repo snapshot + `spoilage_cli.py --email` SMTP path if those secrets
@@ -527,16 +584,25 @@ product remembers its source database label, which is stored with the entry
 | Days until expiry | Status | Row highlight |
 |---|---|---|
 | < 0 | `Expired Nd` | red tint |
-| 0 | `Today` | amber tint |
-| 1 | `Tomorrow` | yellow tint |
-| 2 | `In 2 days` | yellow tint |
+| 0 | `Today` | red |
+| 1 | `Tomorrow` | orange |
+| 2 | `In 2 days` | yellow |
 | 3–7 | `In N days` | alternating rows |
 | > 7 | `In N days` | alternating rows |
 
 - **Expiring report / daily email body:** entries whose expiration date is
-  **today through today + 2 days** (days 0, 1, 2), grouped under `Today`,
-  `Tomorrow`, and `In 2 days`. Already-expired entries are excluded from that
-  report but counted in the header stats (`N expired`).
+  **today through today + 6 days** (7-day coming week). Grouped under
+  `Today`, `Tomorrow`, `In 2 days`, … `In 6 days`. Already-expired entries
+  are excluded from that report but counted in the header stats (`N expired`).
+- **Red-flag notice:** products with a **large amount of units expiring in
+  3-4 days** (aggregated per UPC across those two days; default ≥ 12 units,
+  configurable with `RED_FLAG_UNITS` on the Worker or
+  `SPOILAGE_RED_FLAG_UNITS` for desktop) appear at the top of the text/HTML
+  report, email and web banner as `🚩 RED FLAG — plan a sale`, so a sale can
+  be planned to move the product quicker.
+- **Follow-up (later stage):** once inventory is current, flag slow movers /
+  high-spoilage items; the entry log now records `location`, `entry_mode`,
+  timestamps and per-field editor metadata as base data.
 - **For future email integration:** use `daily_report_text(expiring_entries(
   store, catalog))` from `spoilage_db.py`, or run
   `spoilage_cli.py --report [--json]`.
@@ -554,6 +620,8 @@ CREATE TABLE expirations (
     expiration_date TEXT NOT NULL,              -- ISO YYYY-MM-DD
     quantity        INTEGER NOT NULL DEFAULT 0, -- stock / inventory received
     source_db       TEXT DEFAULT '',            -- reference database label
+    location        TEXT NOT NULL DEFAULT 'backstock', -- shelf | backstock
+    entry_mode      TEXT NOT NULL DEFAULT 'delivery',  -- delivery | inventory
     recorded_at     TEXT NOT NULL,              -- ISO 8601 UTC
     updated_at      TEXT NOT NULL
 );
@@ -573,9 +641,9 @@ name in barcode-inventory shows up here automatically.
 
 | File | Purpose |
 |---|---|
-| `spoilage_app.py` | Tkinter GUI: scanner-burst detection, expiration status table, `ExpiryDialog` (the 2-field popup), `ReportDialog`, export, reference filter |
+| `spoilage_app.py` | Tkinter GUI: scanner-burst detection, mode selector, status table, `ExpiryDialog` (delivery date + units + location + current stock), `InventoryCheckDialog` (location → total → lot loop), `RecipientsDialog`, `ReportDialog`, export, reference filter |
 | `spoilage_cli.py` | Terminal CLI: interactive scan/expiry prompting, `--report` / `--list` / `--stats` / `--export`, `--email`, `--daemon`, `--sync` |
-| `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, status rules, daily report text, export rows |
+| `spoilage_db.py` | Reference catalogue reader (dir or JSON snapshot), spoilage SQLite store + `meta`, date/quantity validation, location/inventory-check replacement, current stock, status rules, red-flag grouping, daily report text, export rows |
 | `spoilage_mail.py` | SMTP config (`spoilage-mail.json`/env), plain+HTML report email, send, daily-schedule helpers |
 | `spoilage_sync.py` | Local bundle (db snapshot + reference/report files) and GitHub Contents API upload; config/token resolution |
 | `spoilage-mail.example.json` | Template for git-ignored `spoilage-mail.json` |
@@ -590,8 +658,8 @@ name in barcode-inventory shows up here automatically.
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v   # 25 offline tests
-cd web && npm test                     # 22 Node tests (web/src lookup/fields + offline outbox)
+python3 -m unittest test_spoilage -v   # 29 offline tests
+cd web && npm test                     # 26 Node tests (fields/lookup/outbox + stage-one report/recipients)
 ```
 
 ## Notes & limits

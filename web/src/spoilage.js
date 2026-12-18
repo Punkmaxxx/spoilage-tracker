@@ -10,6 +10,84 @@ import {
   parseFieldMeta,
 } from "./fields.js";
 
+export const DEFAULT_REPORT_DAYS = 6; // today + next 6 = 7-day coming week
+export const RED_FLAG_DAYS = [3, 4];
+export const DEFAULT_RED_FLAG_UNITS = 12;
+export const LOCATIONS = ["shelf", "backstock"];
+
+export function normalizeLocation(value, fallback = "backstock") {
+  const s = String(value ?? "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (s === "shelf" || s === "shelves") return "shelf";
+  if (s === "backstock" || s === "back stock" || s === "back-stock" || s === "storage") return "backstock";
+  throw new Error("Location must be 'shelf' or 'backstock'.");
+}
+
+export function redFlagThreshold(env) {
+  const n = Number.parseInt(env && env.RED_FLAG_UNITS != null ? env.RED_FLAG_UNITS : "", 10);
+  return Number.isFinite(n) && n > 0 ? n : DEFAULT_RED_FLAG_UNITS;
+}
+
+function daysFromToday(today, iso) {
+  const a = Date.parse(`${today}T00:00:00Z`);
+  const b = Date.parse(`${String(iso || "").slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.round((b - a) / 86400000);
+}
+
+export function redFlagItems(entries, today, threshold = DEFAULT_RED_FLAG_UNITS) {
+  const min = Number(threshold) > 0 ? Number(threshold) : DEFAULT_RED_FLAG_UNITS;
+  const grouped = new Map();
+  for (const e of entries || []) {
+    const qty = Number(e.quantity || 0);
+    if (qty <= 0) continue;
+    const offset = e.days_until != null && Number.isFinite(Number(e.days_until))
+      ? Number(e.days_until) : daysFromToday(today, e.expiration_date);
+    if (!RED_FLAG_DAYS.includes(offset)) continue;
+    const upc = String(e.upc || "");
+    if (!upc) continue;
+    let item = grouped.get(upc);
+    if (!item) {
+      item = {
+        upc, title: e.title || "", brand: e.brand || "", source_db: e.source_db || "",
+        units: 0, dates: new Set(), days: new Set(),
+      };
+      grouped.set(upc, item);
+    }
+    if (!item.title && e.title) item.title = e.title;
+    if (!item.brand && e.brand) item.brand = e.brand;
+    if (!item.source_db && e.source_db) item.source_db = e.source_db;
+    item.units += qty;
+    if (e.expiration_date) item.dates.add(e.expiration_date);
+    item.days.add(offset);
+  }
+  const out = [];
+  for (const item of grouped.values()) {
+    if (item.units < min) continue;
+    out.push({
+      ...item,
+      dates: [...item.dates].sort(),
+      days: [...item.days].sort((a, b) => a - b),
+    });
+  }
+  out.sort((a, b) => b.units - a.units
+    || String(a.title || "").toLowerCase().localeCompare(String(b.title || "").toLowerCase())
+    || a.upc.localeCompare(b.upc));
+  return out;
+}
+
+export function redFlagLines(flags) {
+  return (flags || []).map((f) => {
+    const title = f.title || "(unknown product)";
+    const extra = [f.brand, f.source_db].filter(Boolean).map(String);
+    const dates = (f.dates || []).join(", ");
+    let line = `🚩 RED FLAG — plan a sale: ${title} — ${f.units} units expiring in 3–4 days — UPC ${f.upc}`;
+    if (dates) line += ` (${dates})`;
+    if (extra.length) line += " · " + extra.join(" · ");
+    return line;
+  });
+}
+
 const ENTRY_SELECT = `
   SELECT e.*, p.title, p.brand, p.category, p.size, p.source AS product_source
   FROM expirations e
@@ -24,6 +102,8 @@ export function mapEntry(row) {
     category: row.category || "",
     size: row.size || "",
     source_db: row.source_db || row.product_source || "",
+    location: normalizeLocation(row.location || "backstock"),
+    entry_mode: row.entry_mode || "delivery",
     expiration_date: row.expiration_date,
     quantity: Number(row.quantity || 0),
     recorded_at: row.recorded_at || "",
@@ -55,7 +135,12 @@ export async function handleMeta(env) {
     tz: env.STORE_TZ || "America/New_York",
     labels,
     product_count: labels.reduce((a, b) => a + b.count, 0),
-    report_days: Number.parseInt(env.REPORT_DAYS || "2", 10) || 2,
+    report_days: (() => {
+      const n = Number.parseInt(env.REPORT_DAYS ?? "", 10);
+      return Number.isFinite(n) ? n : DEFAULT_REPORT_DAYS;
+    })(),
+    red_flag_units: redFlagThreshold(env),
+    red_flag_days: RED_FLAG_DAYS,
   });
 }
 
@@ -109,10 +194,11 @@ export async function handleCreateEntry(request, env, auth = null) {
     return apiError("not_in_reference", "UPC/EAN is not in the reference database.", 404);
   }
   const today = todayInTZ(env.STORE_TZ);
-  let expDate, qty;
+  let expDate, qty, location;
   try {
     expDate = normalizeDateInput(body.expiration_date, today);
     qty = parseQuantity(body.quantity);
+    location = normalizeLocation(body.location);
   } catch (err) {
     return apiError("bad_input", err.message, 400);
   }
@@ -120,19 +206,103 @@ export async function handleCreateEntry(request, env, auth = null) {
   const rev = await nextRev(env);
   const actor = actorLabel(auth);
   const result = await env.DB.prepare(
-    `INSERT INTO expirations (upc, expiration_date, quantity, source_db,
-                              recorded_at, updated_at, client_key, rev, deleted,
-                              created_by, updated_by)
-     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?)`)
-    .bind(upc, expDate, qty, product.source || "", now, now, rev, actor, actor).run();
+    `INSERT INTO expirations (upc, expiration_date, quantity, source_db, location,
+                              entry_mode, recorded_at, updated_at, client_key, rev,
+                              deleted, created_by, updated_by)
+     VALUES (?, ?, ?, ?, ?, 'delivery', ?, ?, NULL, ?, 0, ?, ?)`)
+    .bind(upc, expDate, qty, product.source || "", location, now, now, rev, actor, actor).run();
   const id = result.meta?.last_row_id;
   const entry = await getEntry(env, id);
   await logActivity(env, auth, "add-checkin", {
-    target: upc, detail: `checked in ${product.title || upc} · qty ${qty} · expires ${expDate}`,
+    target: upc, detail: `checked in ${product.title || upc} · qty ${qty} · expires ${expDate} · ${location}`,
   });
   const resp = { entry };
   await rememberOp(env, opId, resp);
   return json(resp, 201);
+}
+
+export async function handleInventoryCheck(request, env, auth = null) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+
+  const upc = String(body.upc ?? "").trim();
+  if (!upc || !/^\d+$/.test(upc)) {
+    return apiError("bad_upc", "UPC/EAN must contain digits only.", 400);
+  }
+  const product = await env.DB.prepare(
+    "SELECT upc, title, brand, category, size, source FROM reference_products WHERE upc = ?"
+  ).bind(upc).first();
+  if (!product) {
+    return apiError("not_in_reference", "UPC/EAN is not in the reference database.", 404);
+  }
+  const today = todayInTZ(env.STORE_TZ);
+  let location;
+  try {
+    location = normalizeLocation(body.location);
+  } catch (err) {
+    return apiError("bad_input", err.message, 400);
+  }
+  if (!Array.isArray(body.lots)) {
+    return apiError("bad_input", "Expected a lots array of expiration date + unit count.", 400);
+  }
+  if (body.lots.length > 200) {
+    return apiError("bad_input", "Too many lots in one inventory check (max 200).", 400);
+  }
+  const lots = [];
+  try {
+    for (const lot of body.lots) {
+      if (!lot || typeof lot !== "object") throw new Error("Each lot must be an object.");
+      const expDate = normalizeDateInput(lot.expiration_date, today);
+      const qty = parseQuantity(lot.quantity);
+      if (qty > 0) lots.push({ expiration_date: expDate, quantity: qty });
+    }
+  } catch (err) {
+    return apiError("bad_input", err.message, 400);
+  }
+  lots.sort((a, b) => a.expiration_date.localeCompare(b.expiration_date));
+
+  const now = nowIso();
+  const rev = await nextRev(env);
+  const actor = actorLabel(auth);
+  const stmts = [
+    env.DB.prepare(
+      `UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ?
+       WHERE upc = ? AND deleted = 0
+         AND (location = ? OR (location = '' AND ? = 'backstock'))`
+    ).bind(rev, now, actor, upc, location, location),
+  ];
+  for (const lot of lots) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO expirations (upc, expiration_date, quantity, source_db, location,
+                                  entry_mode, recorded_at, updated_at, client_key, rev,
+                                  deleted, created_by, updated_by, field_updates)
+         VALUES (?, ?, ?, ?, ?, 'inventory', ?, ?, NULL, ?, 0, ?, ?, '{}')`
+      ).bind(upc, lot.expiration_date, lot.quantity, product.source || "", location,
+        now, now, rev, actor, actor),
+    );
+  }
+  await env.DB.batch(stmts);
+
+  const res = await env.DB.prepare(
+    `${ENTRY_SELECT} WHERE e.upc = ? AND e.deleted = 0
+     ORDER BY e.expiration_date ASC, e.id ASC`
+  ).bind(upc).all();
+  const entries = (res.results || []).map(mapEntry);
+  const units = lots.reduce((sum, lot) => sum + lot.quantity, 0);
+  await logActivity(env, auth, "inventory-check", {
+    target: upc,
+    detail: `inventory check (${location}): ${product.title || upc} · stock ${units} unit(s) across ${lots.length} lot(s)`,
+  });
+  const resp = {
+    ok: true, upc, location, units, lots: lots.length,
+    product_source: product.source || "", entries,
+  };
+  await rememberOp(env, opId, resp);
+  return json(resp);
 }
 
 export async function handleUpdateEntry(request, env, id, auth = null) {
@@ -160,6 +330,7 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
       updates.expiration_date = normalizeDateInput(body.expiration_date, today);
     }
     if (body.quantity !== undefined) updates.quantity = parseQuantity(body.quantity);
+    if (body.location !== undefined) updates.location = normalizeLocation(body.location);
   } catch (err) {
     return apiError("bad_input", err.message, 400);
   }
@@ -276,8 +447,15 @@ export async function queryReport(env, today, days) {
 export async function handleReport(env, url) {
   const today = todayInTZ(env.STORE_TZ);
   const rawDays = url.searchParams.get("days");
-  const days = Math.max(0, Math.min(30,
-    Number.parseInt(rawDays ?? env.REPORT_DAYS ?? "2", 10) || 0));
+  const defaultDays = Number.parseInt(env.REPORT_DAYS ?? "", 10);
+  const fallback = Number.isFinite(defaultDays) ? defaultDays : DEFAULT_REPORT_DAYS;
+  const parsed = rawDays == null ? fallback : Number.parseInt(rawDays, 10);
+  const days = Math.max(0, Math.min(30, Number.isFinite(parsed) ? parsed : fallback));
   const entries = await queryReport(env, today, days);
-  return json({ today, days, count: entries.length, entries });
+  const threshold = redFlagThreshold(env);
+  const redFlags = redFlagItems(entries, today, threshold);
+  return json({
+    today, days, count: entries.length, entries,
+    red_flags: redFlags, red_flag_units: threshold, red_flag_days: RED_FLAG_DAYS,
+  });
 }

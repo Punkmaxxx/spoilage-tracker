@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Spoilage Tracker — email reports (daily expiring list).
 
-Sends the "today + next two days" report by SMTP.  Configuration comes from a
+Sends the coming 7-day report (today + next 6 days) by SMTP, with color-coded
+HTML tables (today red / tomorrow orange / in 2 days yellow) and red-flag
+notices for large quantities expiring in 3-4 days.  Configuration comes from a
 git-ignored ``spoilage-mail.json`` next to the scripts (see
 ``spoilage-mail.example.json``) and/or environment variables:
 
@@ -32,7 +34,8 @@ from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 
-from spoilage_db import BASE_DIR, REPORT_DAYS, daily_report_text
+from spoilage_db import (BASE_DIR, REPORT_DAYS, daily_report_text,
+                         red_flag_items)
 
 DEFAULT_MAIL_CONFIG = BASE_DIR / "spoilage-mail.json"
 DEFAULT_DAILY_TIME = "07:00"
@@ -161,9 +164,45 @@ def load_mail_config(path=None, env=None) -> MailConfig:
     return cfg
 
 
+def save_mail_recipients(emails, path=None) -> list[str]:
+    """Persist the running desktop report recipient list to spoilage-mail.json.
+
+    Preserves all other config keys (SMTP server, credentials, time, etc.).
+    Returns the cleaned recipient list.  Never writes an empty list unless the
+    caller explicitly passed one (still allowed; send then reports missing
+    recipients via problems()).
+    """
+    cfg_path = Path(path) if path else DEFAULT_MAIL_CONFIG
+    cleaned = split_recipients(emails)
+    data: dict = {}
+    try:
+        existing = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            data = existing
+    except (FileNotFoundError, OSError, ValueError, TypeError):
+        data = {}
+    data["to_addrs"] = cleaned
+    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    try:
+        cfg_path.chmod(0o600)
+    except OSError:
+        pass
+    return cleaned
+
+
 # --------------------------------------------------------------------------
 # Message building
 # --------------------------------------------------------------------------
+
+# Email-safe inline row colors for days 0 (today), 1 (tomorrow), 2 (in 2 days)
+# plus later days in the coming week.  Today = red, tomorrow = orange,
+# in 2 days = yellow.
+EMAIL_ROW_COLORS = {
+    0: ("#fee2e2", "#991b1b"),
+    1: ("#ffedd5", "#9a3412"),
+    2: ("#fef9c3", "#854d0e"),
+}
+EMAIL_DEFAULT_ROW = ("#ffffff", "#1d1d1f")
 
 
 def _day_heading(offset: int, day: date) -> str:
@@ -174,16 +213,29 @@ def _day_heading(offset: int, day: date) -> str:
     return f"In {offset} days — {day.isoformat()}"
 
 
+def _day_status_label(offset: int) -> str:
+    if offset == 0:
+        return "Today"
+    if offset == 1:
+        return "Tomorrow"
+    return f"In {offset} days"
+
+
 def daily_report_html(entries: list[dict], today: date | None = None,
-                      days_ahead: int = REPORT_DAYS) -> str:
-    """Simple self-contained HTML version of the daily report."""
+                      days_ahead: int = REPORT_DAYS,
+                      red_flags: list[dict] | None = None,
+                      threshold: int | None = None) -> str:
+    """Self-contained HTML week report with color-coded rows + red flags."""
     today = today or date.today()
+    flags = red_flags if red_flags is not None else red_flag_items(
+        entries, today=today, threshold=threshold)
+    week_days = days_ahead + 1
     parts = [
         "<!DOCTYPE html><html><head><meta charset='utf-8'>",
         "<style>",
         "body{font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;"
         "color:#1d1d1f;background:#f5f5f7;margin:0;padding:24px}",
-        ".card{max-width:680px;margin:0 auto;background:#fff;border-radius:12px;"
+        ".card{max-width:720px;margin:0 auto;background:#fff;border-radius:12px;"
         "padding:22px 24px;border:1px solid #d2d2d7}",
         "h1{font-size:20px;margin:0 0 4px}",
         ".sub{color:#86868b;font-size:13px;margin:0 0 18px}",
@@ -194,12 +246,42 @@ def daily_report_html(entries: list[dict], today: date | None = None,
         "td{padding:7px 8px;border-bottom:1px solid #f0f0f3;vertical-align:top}",
         ".qty{text-align:right;font-weight:600}",
         ".none{color:#86868b;font-style:italic;padding:6px 8px}",
+        ".flag{background:#fee2e2;border:1px solid #ef4444;color:#991b1b;"
+        "border-radius:8px;padding:10px 12px;margin:0 0 16px;font-size:13px}",
+        ".flag strong{display:block;margin-bottom:4px}",
+        ".flag ul{margin:4px 0 0;padding-left:18px}",
         "</style></head><body><div class='card'>",
         "<h1>🛒 Spoilage report</h1>",
-        f"<p class='sub'>{html.escape(today.isoformat())} — items expiring "
-        f"today, tomorrow and the next {days_ahead - 1 if days_ahead >= 1 else 0} "
-        "day(s). Remove or put on sale.</p>",
+        f"<p class='sub'>{html.escape(today.isoformat())} — coming week "
+        f"({week_days} days: today through "
+        f"{(today + timedelta(days=days_ahead)).isoformat()}). "
+        "Remove or put on sale.</p>",
+        "<p style='font-size:12px;margin:0 0 14px;color:#6e6e73'>Color key: "
+        "<span style='background-color:#fee2e2;color:#991b1b;padding:2px 7px;"
+        "border-radius:5px'>Today — red</span> "
+        "<span style='background-color:#ffedd5;color:#9a3412;padding:2px 7px;"
+        "border-radius:5px'>Tomorrow — orange</span> "
+        "<span style='background-color:#fef9c3;color:#854d0e;padding:2px 7px;"
+        "border-radius:5px'>In 2 days — yellow</span></p>",
     ]
+    if flags:
+        parts.append("<div class='flag' style='background-color:#fee2e2;"
+                     "border:1px solid #ef4444;color:#991b1b'>"
+                     "<strong>🚩 RED FLAG — plan a sale</strong>"
+                     "<span>Large quantities expiring in 3–4 days:</span><ul>")
+        for f in flags:
+            title = html.escape(f.get("title") or "(unknown product)")
+            extra = " · ".join(html.escape(str(x)) for x in
+                               (f.get("brand"), f.get("source_db")) if x)
+            dates = ", ".join(f.get("dates") or [])
+            line = (f"{title} — <b>{int(f.get('units') or 0)} units</b> "
+                    f"— UPC {html.escape(str(f.get('upc') or ''))}")
+            if dates:
+                line += f" ({html.escape(dates)})"
+            if extra:
+                line += f" · {extra}"
+            parts.append(f"<li>{line}</li>")
+        parts.append("</ul></div>")
     for offset in range(0, days_ahead + 1):
         day = today + timedelta(days=offset)
         items = sorted((e for e in entries
@@ -212,16 +294,26 @@ def daily_report_html(entries: list[dict], today: date | None = None,
         if not items:
             parts.append("<div class='none'>None</div>")
             continue
-        parts.append("<table><tr><th>Product</th><th>UPC</th><th>Brand / "
-                     "Source</th><th class='qty'>Stock</th></tr>")
+        bg, fg = EMAIL_ROW_COLORS.get(offset, EMAIL_DEFAULT_ROW)
+        status_label = html.escape(_day_status_label(offset))
+        row_style = f" style='background-color:{bg};color:{fg}'"
+        cell_style = f" style='color:{fg}'"
+        parts.append("<table><tr><th>Status</th><th>Product</th>"
+                     "<th>UPC</th><th>Brand / Source</th>"
+                     "<th>Location</th><th class='qty'>Stock</th></tr>")
         for e in items:
             title = html.escape(e.get("title") or "(unknown product)")
             upc = html.escape(str(e.get("upc") or ""))
             extra = " · ".join(html.escape(str(x)) for x in
                                (e.get("brand"), e.get("source_db")) if x)
+            location = html.escape(str(e.get("location") or "backstock"))
             parts.append(
-                f"<tr><td>{title}</td><td>{upc}</td><td>{extra}</td>"
-                f"<td class='qty'>{int(e.get('quantity') or 0)}</td></tr>")
+                f"<tr{row_style}><td{cell_style}>{status_label}</td>"
+                f"<td{cell_style}>{title}</td>"
+                f"<td{cell_style}>{upc}</td>"
+                f"<td{cell_style}>{extra}</td>"
+                f"<td{cell_style}>{location}</td>"
+                f"<td class='qty'{cell_style}>{int(e.get('quantity') or 0)}</td></tr>")
         parts.append("</table>")
     parts.append("</div></body></html>")
     return "".join(parts)

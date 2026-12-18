@@ -22,6 +22,7 @@ export const FIELD_LABELS = {
   quantity_on_hand: "Quantity on hand",
   expiration_date: "Expiration date",
   quantity: "Stock / inventory",
+  location: "Location",
 };
 
 const PRICE_FIELDS = new Set(["lowest_price", "highest_price"]);

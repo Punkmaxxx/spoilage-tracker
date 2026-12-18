@@ -17,7 +17,8 @@ enabled = true
 
 [vars]
 STORE_TZ = "America/New_York"
-REPORT_DAYS = "2"
+REPORT_DAYS = "6"
+RED_FLAG_UNITS = "12"
 DAILY_EMAIL_FROM = "Spoilage Tracker <spoilage@spoiled-rotten.date>"
 DAILY_EMAIL_SUBJECT_PREFIX = "Spoilage report"
 
