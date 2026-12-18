@@ -118,9 +118,12 @@ open / when it is reopened, matching the desktop scanner's per-database queue.
 Pending lookups are also drained when no page is open: a free GitHub Actions
 workflow in the private data repo pings the Worker's protected
 `/api/run-cron` endpoint every 5 minutes with `CRON_SECRET` (a native
-Cloudflare cron trigger remains optional). The desktop Python apps remain
-local-first SQLite copies; wiring them to the
-cloud change feed (`/api/sync/changes`) is the next sync adapter step. The
+Cloudflare cron trigger remains optional). The `spoilage-tracker` desktop app
+remains a local-first SQLite copy; the sibling `barcode-inventory` desktop app
+now has a background local-mode adapter (`cloud_agent.py`) that pulls the
+cloud change feed (`/api/sync/changes`) into its local SQLite databases and
+replays local scans/edits/quantity changes/deletes through a persistent
+op-id outbox (plus additive push and Live Mode). The
 daily email workflow now calls the Worker's D1 report endpoint first
 (`/api/run-daily-email`) and retains the snapshot SMTP path as a fallback.
 

@@ -260,14 +260,24 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `inventory_outbox_v1`. On reconnect (`online` event or next app load), the
   outbox replays with its original `op_id`, then state refreshes from D1.
 - Logging out clears that device's cached data and outbox.
-- `Export JSON` gives a manual full snapshot; the desktop Python apps remain
-  local-first SQLite copies (local backups are their own files). Desktop
-  `barcode-inventory` has **Sync Data** manual additive push/pull/merge,
-  backed-up wipe-refresh, and a **Live Mode** toggle that turns the desktop
-  into a cloud client (disposable mirror, direct cloud scans/edits with
-  conflict Keep/Force prompts, 30s background refresh; operator/device label
-  via `cloud-sync.json` `"operator"`/`BARCODE_SYNC_ACTOR` sent as `X-Actor`).
+- `Export JSON` gives a manual full snapshot; the
+  `spoilage-tracker` desktop app remains a local-first SQLite copy (local
+  backups are its own files; its snapshot sync still uses `spoilage.db` +
+  GitHub data repo). Desktop `barcode-inventory` has **Sync Data** manual
+  additive push/pull/merge, backed-up wipe-refresh, a **Live Mode** toggle
+  that turns the desktop into a cloud client (disposable mirror, direct cloud
+  scans/edits with conflict Keep/Force prompts, 30s background refresh;
+  operator/device label via `cloud-sync.json` `"operator"`/`BARCODE_SYNC_ACTOR`
+  sent as `X-Actor`), and — in default local mode with `cloud-sync.json`
+  configured — a **background auto-pull + outbox adapter** (`cloud_agent.py`
+  in that repo) that pulls `GET /api/sync/changes?since=rev` every ~30s into
+  its local SQLite DBs (additive additions, refresh of cloud-tracked rows),
+  pushes local-only additions via `/api/sync/inventory/add`, and replays local
+  scans/product edits/quantity sets/deletes through a persistent op-id outbox
+  (`POST /api/inventory/scan`, `PATCH/DELETE /api/inventory/products/:upc?db=`).
   Default local mode still merges additively on app exit when configured.
+  No Worker/D1 change was needed for the desktop adapter — it uses the
+  existing endpoints above.
 
 ## Layout
 

@@ -168,10 +168,18 @@
   incl. tombstones), `POST /api/sync/inventory` bulk upsert, idempotent ops
   (`op_id` body or `X-Op-Id`); bearer `SYNC_TOKEN` works on API alongside
   cookies. `scripts/push_inventory.py` uploads local DB snapshot.
-- **Desktop sync: NOT yet wired.** Python Tk apps keep local SQLite copies
-  (local backups) but do not auto-push/pull D1; daily email still runs from
-  the private GitHub data repo snapshot. Next step: desktop adapter using
-  change feed + op-id mutations.
+- **Desktop sync (barcode-inventory):** the barcode-inventory desktop app now
+  runs a background local-mode adapter (`cloud_agent.py` in that repo,
+  2026-12-18) against these existing endpoints: incremental change-feed
+  auto-pull into its local SQLite databases (additive additions, refresh of
+  cloud-tracked rows, tombstones only for cloud-tracked rows), additive push
+  of local-only databases/categories/products, and a persistent op-id outbox
+  replaying local scans/edits/quantity sets/deletes (plus Live Mode and
+  manual Sync Data). No Worker or D1 schema change was required. The
+  `spoilage-tracker` desktop app (`spoilage_app.py`/`spoilage_cli.py`) still
+  keeps its local SQLite store and GitHub snapshot sync; it does not talk to
+  D1 directly, and the daily email still runs from the D1 endpoint with the
+  data-repo snapshot SMTP fallback.
 
 ## Deploy / verify
 
