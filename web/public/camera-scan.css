@@ -776,53 +776,95 @@ body.is-mobile.spoilage-app #entriesTable tbody td:nth-child(3) {
 body.is-mobile.spoilage-app #entriesTable tbody td:nth-child(3)::before,
 body.is-mobile.spoilage-app #entriesTable tbody td:nth-child(3)::before { content: none; }
 
-/* Inventory card layout (columns: status, upc, title, brand, category,
-   size, stock, last_scanned) */
+/* Inventory compact card layout (columns: status, upc, title, brand,
+   category, size, srp, cost, stock, last_scanned). Cards show the essentials
+   in 3 tight rows; UPC / Last scanned / all columns live in mobile Table mode. */
+body.is-mobile.inventory-app tbody {
+  gap: 6px;
+}
+body.is-mobile.inventory-app #entriesTable tbody tr {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 1px 6px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  align-items: center;
+}
+body.is-mobile.inventory-app #entriesTable tbody td {
+  line-height: 1.2;
+}
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(1) {
   grid-column: 1; grid-row: 1; justify-self: start;
-  font-size: 11.5px; font-weight: 700;
+  font-size: 10px; font-weight: 700;
 }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(1)::before { content: none; }
-body.is-mobile.inventory-app #entriesTable tbody td:nth-child(7) {
-  grid-column: 2; grid-row: 1; justify-self: end;
-  font-size: 18px; font-weight: 800; font-variant-numeric: tabular-nums;
-}
-body.is-mobile.inventory-app #entriesTable tbody td:nth-child(7)::before { content: none; }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(3) {
-  grid-column: 1 / -1; grid-row: 2;
-  font-size: 16px; font-weight: 700; line-height: 1.25; margin-top: 2px;
+  grid-column: 2 / 4; grid-row: 1;
+  font-size: 13px; font-weight: 700; line-height: 1.15;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap !important;
 }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(3)::before { content: none; }
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(9) {
+  grid-column: 4; grid-row: 1; justify-self: end;
+  font-size: 14px; font-weight: 800; font-variant-numeric: tabular-nums;
+}
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(9)::before { content: none; }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(4) {
-  grid-column: 1; grid-row: 3; color: var(--secondary, #6e6e73); font-size: 12px;
+  grid-column: 1 / 3; grid-row: 2;
+  color: var(--secondary, #6e6e73); font-size: 10px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap !important;
 }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(6) {
-  grid-column: 2; grid-row: 3; justify-self: end; color: var(--secondary, #6e6e73);
-  font-size: 11.5px; text-align: right;
+  grid-column: 3 / 5; grid-row: 2; justify-self: end;
+  color: var(--secondary, #6e6e73); font-size: 10px; text-align: right;
 }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(4)::before,
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(6)::before { content: none; }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(5) {
-  grid-column: 1 / -1; grid-row: 4; margin-top: 4px;
+  grid-column: 1 / 3; grid-row: 3; margin-top: 1px;
 }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(5)::before { content: none; }
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(5) select {
-  width: 100%; height: 40px; font-size: 14px; border-radius: 10px;
+  width: 100%; height: 28px; font-size: 12px; border-radius: 7px; padding: 0 6px;
 }
-body.is-mobile.inventory-app #entriesTable tbody td:nth-child(2) {
-  grid-column: 1; grid-row: 5; color: var(--secondary, #6e6e73); font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-body.is-mobile.inventory-app #entriesTable tbody td:nth-child(2)::before { content: none; }
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(7),
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8) {
-  grid-column: 2; grid-row: 5; justify-self: end; color: var(--secondary, #6e6e73);
-  font-size: 10.5px; text-align: right;
+  grid-row: 3; justify-self: end; font-size: 10px; font-weight: 600;
+  color: var(--secondary, #6e6e73); font-variant-numeric: tabular-nums;
 }
-body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8)::before { content: none; }
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(7) { grid-column: 3; }
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8) { grid-column: 4; }
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(7)::before {
+  content: "SRP "; font-size: 8.5px; opacity: 0.65; margin-right: 1px;
+}
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8)::before {
+  content: "CST "; font-size: 8.5px; opacity: 0.65; margin-right: 1px;
+}
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(2),
+body.is-mobile.inventory-app #entriesTable tbody td:nth-child(10) {
+  display: none;
+}
 
 /* Selected card + color status accents */
 body.is-mobile .row-select { width: 20px; height: 20px; }
-body.is-mobile .row-select-wrap { gap: 8px; }
+body.is-mobile .row-select-wrap { gap: 5px; }
+body.is-mobile.inventory-app .row-select-wrap .status-text { font-size: 10px; }
+body.is-mobile.inventory-app tbody tr.audit-new-row {
+  background: #dcfce7 !important;
+  border-color: #86efac;
+  border-left-color: #16a34a;
+  color: #166534;
+}
+body.is-mobile.inventory-app tbody tr.audit-missing-row {
+  background: #ffedd5 !important;
+  border-color: #fdba74;
+  border-left-color: #ea580c;
+  color: #9a3412;
+}
+body.is-mobile .mobile-view-toggle { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+body.is-mobile .mobile-view-toggle .view-btn { padding: 5px 9px; font-size: 12px; min-height: 32px; }
+body.is-mobile .mobile-view-toggle .view-btn[aria-pressed="true"] {
+  background: var(--accent, #0a84ff); color: #fff; border-color: var(--accent, #0a84ff);
+}
 body.is-mobile tbody tr.selected {
   outline: 2px solid var(--accent, #0a84ff);
   outline-offset: 1px;
@@ -942,4 +984,109 @@ body.is-mobile .login-card .login-links a { padding: 8px 0; }
   body.is-mobile .camera-scan-btn { font-size: 15.5px; }
   body.is-mobile .toolbar-actions .btn { font-size: 12px; padding: 0 11px; }
   body.is-mobile .camera-viewfinder { width: 92vw; }
+}
+
+/* Mobile Table mode (inventory): scrollable read-only table for viewing and
+   sorting by column headings; no row editing / inline selects / selection. */
+body.is-mobile.mobile-table-mode .toolbar-actions,
+body.is-mobile.mobile-table-mode #newDbBtn,
+body.is-mobile.mobile-table-mode #manageDbBtn,
+body.is-mobile.mobile-table-mode #syncDataBtn,
+body.is-mobile.mobile-table-mode .audit-row,
+body.is-mobile.mobile-table-mode .scan-row {
+  display: none !important;
+}
+body.is-mobile.mobile-table-mode .table-wrap {
+  display: block;
+  border: 1px solid var(--border, #d1d1d6);
+  border-radius: 12px;
+  background: #fff;
+  overflow: auto;
+  max-height: 70vh;
+  -webkit-overflow-scrolling: touch;
+  box-shadow: none;
+  padding: 0;
+}
+body.is-mobile.mobile-table-mode #entriesTable {
+  display: table !important;
+  width: max-content !important;
+  min-width: 100% !important;
+  border-collapse: collapse !important;
+}
+body.is-mobile.mobile-table-mode thead {
+  display: table-header-group !important;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f5f5f7;
+}
+body.is-mobile.mobile-table-mode thead th {
+  padding: 6px 8px;
+  font-size: 10.5px;
+  text-align: left;
+  white-space: nowrap;
+  background: #f5f5f7;
+  border-bottom: 1px solid #d1d1d6;
+  cursor: pointer;
+}
+body.is-mobile.mobile-table-mode thead th.stock,
+body.is-mobile.mobile-table-mode tbody td.stock {
+  text-align: right;
+}
+body.is-mobile.mobile-table-mode thead th .row-select-all {
+  display: none !important;
+}
+body.is-mobile.mobile-table-mode tbody {
+  display: table-row-group !important;
+  gap: 0 !important;
+}
+body.is-mobile.mobile-table-mode tbody tr {
+  display: table-row !important;
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  box-shadow: none !important;
+  cursor: default !important;
+}
+body.is-mobile.mobile-table-mode tbody tr td {
+  display: table-cell !important;
+  padding: 5px 8px !important;
+  border: 0 !important;
+  border-bottom: 1px solid #ececf0 !important;
+  font-size: 11px !important;
+  line-height: 1.25 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  max-width: 210px;
+  min-width: 0;
+  text-align: left;
+  background: transparent !important;
+  color: inherit !important;
+  grid-column: auto !important;
+  grid-row: auto !important;
+}
+body.is-mobile.mobile-table-mode tbody tr td.stock {
+  text-align: right;
+}
+body.is-mobile.mobile-table-mode tbody tr td.cat-cell {
+  min-width: 110px;
+}
+body.is-mobile.mobile-table-mode tbody tr td::before {
+  content: none !important;
+}
+body.is-mobile.mobile-table-mode tbody tr:nth-child(odd) td {
+  background: #fafafa !important;
+}
+body.is-mobile.mobile-table-mode #entriesBody tr.audit-new-row td {
+  background: #dcfce7 !important;
+  color: #166534 !important;
+}
+body.is-mobile.mobile-table-mode #entriesBody tr.audit-missing-row td {
+  background: #ffedd5 !important;
+  color: #9a3412 !important;
+}
+body.is-mobile.mobile-table-mode #entriesBody tr.selected td {
+  outline: none !important;
 }

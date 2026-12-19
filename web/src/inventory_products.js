@@ -12,12 +12,14 @@ import {
 import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
-  "title", "brand", "manufacturer", "description", "category", "gpc_category",
-  "size", "model", "color", "image_url", "currency", "serving_size",
-  "allergens", "ingredients", "nutriments",
+  "title", "brand", "vendor", "description", "category", "gpc_category",
+  "size", "image_url", "allergens", "ingredients", "nutriments",
 ];
+const PRICE_FIELDS = ["srp", "cost"];
+const QTY_FIELDS = ["shelf_stock", "back_stock", "quantity_on_hand"];
+const STOCK_EDITABLE_FIELDS = new Set(["quantity_on_hand", "shelf_stock", "back_stock"]);
 const EDITABLE_FIELDS = [
-  ...TEXT_FIELDS, "lowest_price", "highest_price", "quantity_on_hand",
+  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
 ];
 
 function infoUpdateSets(info, source, now, rev, existingRow = null, actor = "Online lookup") {
@@ -28,7 +30,7 @@ function infoUpdateSets(info, source, now, rev, existingRow = null, actor = "Onl
     const v = info ? info[f] : "";
     if (v) { sets.push(`${f} = ?`); params.push(String(v)); updates[f] = String(v); }
   }
-  for (const f of ["lowest_price", "highest_price"]) {
+  for (const f of PRICE_FIELDS) {
     const v = info ? info[f] : null;
     if (v !== null && v !== undefined && Number.isFinite(Number(v))) {
       sets.push(`${f} = ?`); params.push(Number(v)); updates[f] = Number(v);
@@ -141,13 +143,16 @@ export async function handleScan(request, env, auth = null) {
   const actor = actorLabel(auth);
   const now = nowIso();
   const rev = await nextRev(env);
-  const cols = ["db_slug", "upc", ...TEXT_FIELDS, "lookup_status", "lookup_sources",
-    "quantity_on_hand", "last_scanned_at", "created_at", "updated_at",
+  const cols = ["db_slug", "upc", ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+    "lookup_status", "lookup_sources",
+    "last_scanned_at", "created_at", "updated_at",
     "created_by", "updated_by", "rev", "deleted"];
   const placeholders = cols.map(() => "?").join(", ");
   const values = [
-    dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""), "not_found", "",
-    delta, now, now, now, actor, actor, rev, 0,
+    dbSlug, upc, ...Array(TEXT_FIELDS.length).fill(""),
+    null, null, delta, 0, delta,
+    "not_found", "",
+    now, now, now, actor, actor, rev, 0,
   ];
   const auditConditional = auditMode && !force;
   if (auditConditional) {
@@ -157,6 +162,8 @@ export async function handleScan(request, env, auth = null) {
       `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})
        ON CONFLICT(db_slug, upc) DO UPDATE SET
          quantity_on_hand = excluded.quantity_on_hand,
+         shelf_stock = excluded.shelf_stock,
+         back_stock = excluded.back_stock,
          last_scanned_at = excluded.last_scanned_at,
          updated_at = excluded.updated_at,
          created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
@@ -182,6 +189,8 @@ export async function handleScan(request, env, auth = null) {
       `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${placeholders})
        ON CONFLICT(db_slug, upc) DO UPDATE SET
          quantity_on_hand = CASE WHEN inventory_products.deleted = 1 THEN excluded.quantity_on_hand ELSE inventory_products.quantity_on_hand + excluded.quantity_on_hand END,
+         shelf_stock = CASE WHEN inventory_products.deleted = 1 THEN excluded.shelf_stock ELSE inventory_products.shelf_stock + excluded.shelf_stock END,
+         back_stock = CASE WHEN inventory_products.deleted = 1 THEN excluded.back_stock ELSE inventory_products.back_stock END,
          last_scanned_at = excluded.last_scanned_at,
          updated_at = excluded.updated_at,
          created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
@@ -222,8 +231,8 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
     return apiError("forbidden", "Read-only users cannot edit.", 403);
   }
   const suppliedEditable = EDITABLE_FIELDS.filter((key) => key in body);
-  if (role === "staff" && suppliedEditable.some((key) => key !== "quantity_on_hand")) {
-    return apiError("forbidden", "Staff can amend inventory quantities only, not product metadata.", 403);
+  if (role === "staff" && suppliedEditable.some((key) => !STOCK_EDITABLE_FIELDS.has(key))) {
+    return apiError("forbidden", "Staff can amend inventory quantities only (quantity on hand, shelf stock, back stock), not product metadata.", 403);
   }
   const dbSlug = url.searchParams.get("db") || body.db || "";
   const existing = await getProductRow(env, dbSlug, upc);
@@ -248,25 +257,33 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
   const updates = {};
   for (const key of EDITABLE_FIELDS) {
     if (!(key in body)) continue;
-    if (key === "lowest_price" || key === "highest_price") {
+    if (PRICE_FIELDS.includes(key)) {
       const raw = body[key];
       if (raw === null || raw === undefined || String(raw).trim() === "") {
         updates[key] = null;
       } else {
         const n = Number(raw);
+        const label = key === "srp" ? "SRP" : "Cost";
         if (!Number.isFinite(n)) {
-          return apiError("bad_input", `${key.replace(/_/g, " ")} must be a number.`, 400);
+          return apiError("bad_input", `${label} must be a number.`, 400);
         }
+        if (n < 0) return apiError("bad_input", `${label} cannot be negative.`, 400);
         updates[key] = n;
       }
-    } else if (key === "quantity_on_hand") {
+    } else if (QTY_FIELDS.includes(key)) {
       const qraw = String(body[key] ?? "").trim();
+      const label = key === "quantity_on_hand" ? "Quantity on hand"
+        : (key === "shelf_stock" ? "Shelf stock" : "Back stock");
+      if (qraw === "" && key !== "quantity_on_hand") {
+        updates[key] = 0;
+        continue;
+      }
       if (!/^\d+$/.test(qraw)) {
-        return apiError("bad_input", "Quantity on hand must be a whole number (0 or more).", 400);
+        return apiError("bad_input", `${label} must be a whole number (0 or more).`, 400);
       }
       const q = Number(qraw);
       if (!Number.isSafeInteger(q) || q > 100000000) {
-        return apiError("bad_input", "Quantity on hand is too large.", 400);
+        return apiError("bad_input", `${label} is too large.`, 400);
       }
       updates[key] = q;
     } else {

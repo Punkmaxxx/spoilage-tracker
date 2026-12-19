@@ -83,10 +83,16 @@
     <div class="toolbar audit-row">
       <div class="toolbar-group">
         <span class="toolbar-label">Audit modes:</span>
-        <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup">Audit catalog</button>
+        <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup; green = new audit item, orange = existing item not scanned">Audit catalog</button>
         <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
-        <span class="hint">Audit catalog ignores existing UPCs · Audit inventory opens a units-on-hand popup</span>
+        <button id="anomaliesBtn" class="btn anomalies-btn" type="button" title="Show only catalog audit anomalies: new items added during Audit catalog and existing items not scanned">Anomalies</button>
+        <span class="hint">Audit catalog: green = new, orange = unscanned · Anomalies lists both</span>
       </div>
+    </div>
+    <div id="auditLegend" class="audit-legend hidden">
+      <span class="audit-chip audit-chip-new">New item added in Audit catalog</span>
+      <span class="audit-chip audit-chip-missing">Existing item not scanned yet</span>
+      <span id="auditLegendCounts" class="hint"></span>
     </div>
 
     <div class="rule"></div>
@@ -112,6 +118,10 @@
       <label for="mobileSortSelect">Sort</label>
       <select id="mobileSortSelect" aria-label="Sort products"></select>
       <button id="mobileSortDirBtn" class="btn" type="button" aria-label="Toggle sort direction">↑</button>
+      <div id="mobileViewToggle" class="mobile-view-toggle" role="group" aria-label="Mobile product view">
+        <button id="mobileCardsBtn" class="btn view-btn" type="button" aria-pressed="true">Cards</button>
+        <button id="mobileTableBtn" class="btn view-btn" type="button" aria-pressed="false">Table</button>
+      </div>
     </div>
     <div id="notice" class="notice" aria-live="polite"></div>
     <details id="activityPanel" class="activity-panel">
@@ -145,8 +155,8 @@
           <label>Brand
             <input id="pfBrand" type="text" autocomplete="off">
           </label>
-          <label>Manufacturer
-            <input id="pfManufacturer" type="text" autocomplete="off">
+          <label>Vendor
+            <input id="pfVendor" type="text" autocomplete="off">
           </label>
           <label>Category
             <select id="pfCategory"></select>
@@ -157,30 +167,25 @@
           <label>Size
             <input id="pfSize" type="text" autocomplete="off">
           </label>
-          <label>Model
-            <input id="pfModel" type="text" autocomplete="off">
-          </label>
-          <label>Color
-            <input id="pfColor" type="text" autocomplete="off">
-          </label>
           <label>Image URL
             <input id="pfImage" type="url" autocomplete="off">
           </label>
-          <label>Serving size
-            <input id="pfServing" type="text" autocomplete="off">
+          <label>SRP
+            <input id="pfSrp" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00">
           </label>
-          <label>Currency
-            <input id="pfCurrency" type="text" autocomplete="off" placeholder="USD">
+          <label>Cost
+            <input id="pfCost" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.00">
+          </label>
+          <label>Shelf stock
+            <input id="pfShelf" type="number" min="0" step="1" inputmode="numeric">
+          </label>
+          <label>Back stock
+            <input id="pfBack" type="number" min="0" step="1" inputmode="numeric">
           </label>
           <label>Quantity on hand
             <input id="pfQuantity" type="number" min="0" step="1" inputmode="numeric">
           </label>
-          <label>Lowest price
-            <input id="pfLowest" type="number" step="0.01" inputmode="decimal">
-          </label>
-          <label>Highest price
-            <input id="pfHighest" type="number" step="0.01" inputmode="decimal">
-          </label>
+          <div id="pfStockWarning" class="stock-warning hidden" role="alert"></div>
           <label class="span-2">Allergens
             <input id="pfAllergens" type="text" autocomplete="off">
           </label>
@@ -245,6 +250,26 @@
       <p class="hint">Press Enter to save · auto-saves in 5 seconds · scanning next UPC saves &amp; advances</p>
       <div class="modal-buttons">
         <button id="inventoryAuditSave" type="button" class="btn primary">Save (Enter)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audit anomalies modal -->
+  <div id="anomaliesModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="anomaliesTitle">
+    <div class="modal-card card anomalies-card">
+      <h2 id="anomaliesTitle">Audit anomalies</h2>
+      <p id="anomaliesSummary" class="hint"></p>
+      <div class="rule"></div>
+      <div class="anomalies-table-wrap">
+        <table id="anomaliesTable">
+          <thead><tr><th>Type</th><th>UPC/EAN</th><th>Product</th><th>Brand</th><th>Category</th><th>Size</th><th>Qty</th></tr></thead>
+          <tbody id="anomaliesBody"></tbody>
+        </table>
+      </div>
+      <div id="anomaliesEmpty" class="empty hidden"></div>
+      <div class="modal-buttons">
+        <button id="anomaliesResetBtn" class="btn" type="button">Reset audit marks</button>
+        <button id="anomaliesCloseBtn" class="btn primary" type="button">Close</button>
       </div>
     </div>
   </div>

@@ -14,7 +14,7 @@
 | **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
-## Current state (handoff snapshot — 2026-12-18)
+## Current state (handoff snapshot — 2026-12-19)
 
 - Working tree clean on `main`; `README.md` + `web/README.md` + this HANDOFF
   describe the unified cloud apps.
@@ -23,8 +23,9 @@
   Every change must be safe for concurrent writes and timely refresh.
 - `python3 -m unittest test_spoilage`: **32 offline tests**; desktop GUI
   verified under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
-  dialog/strikethrough, report, recipients), plus browser flow checks and
-  desktop↔D1 cloud sync integration.
+  dialog/strikethrough, report, recipients, plus new table headings and audit
+  tags), plus browser flow checks, desktop↔D1 cloud sync integration, and
+  mobile compact cards / Table mode.
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
@@ -46,13 +47,17 @@
     used by Spoilage Tracker.
   - Migration `0002_inventory.sql` added inventory tables, `rev`/`deleted`
     tombstones, `sync_rev` clock and `sync_ops`; legacy `products` table unused.
-  - Production D1 (verified 2026-12-18 16:00 UTC, in sync with local): 6 DBs /
-    **1,130** active products (Cheese Kraut 111, Chips 320, Crackers cookies
-    269, Dips dinners deserts 100, Dairy 328, Default 2); reference view
-    exposes **1,128** unique UPCs; **1** active expiry entry (6 units, all 6
-    thrown away; 5 soft-deleted rows); 5 users (5 admins, all active).
-  - Latest deployed Worker version: `395ddbf8-4ac5-4502-b22e-f7a07cf852ab`
-    (multi-select + bulk re-lookup; see dated blocks below for feature details).
+  - Production D1 (verified 2026-12-19, in sync with local): 7 DBs /
+    **1,200** active products (Cheese Kraut 111, Chips 320, Crackers cookies
+    269, Dips dinners deserts 100, Dairy 329, Default 2, Register 69);
+    reference view exposes **1,197** unique UPCs; **16** active expiry entries
+    (102 units, 7 thrown away; 6 soft-deleted rows); 5 users (5 admins, all
+    active). `inventory_products` now uses vendor/srp/cost/shelf_stock/
+    back_stock (1,220 total units, shelf 1,220, back 0, SRP migrated on 162
+    rows); old fields dropped by `0008_product_fields.sql`.
+  - Latest deployed Worker version: `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`
+    (product fields + stock split + audit highlights/Anomalies + compact
+    mobile cards/Table mode; see dated blocks below for feature details).
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
     scanner bursts + manual entry; scans save a placeholder row + quantity
@@ -381,6 +386,34 @@
   `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
+- **Product fields, stock split, audit highlights, Anomalies, mobile compact/Table mode** (2026-12-19) —
+  Product model now `vendor` (from `manufacturer`), numeric `srp` + `cost`,
+  `shelf_stock` + `back_stock` (from `lowest_price` + `serving_size`); removed
+  `color`, `currency`, `model`, `highest_price`. Main table shows SRP + Cost
+  (Status, UPC/EAN, Product, Brand, Category, Size, SRP, Cost, Qty, Last
+  scanned). D1 migration `0008_product_fields.sql` applied remote after a
+  3.7 MB pre-migration export (`scratch/prod-backup/pre-0008.sql`); production
+  counts stayed 1,200 active / 1,220 total units, all 1,200 splits matched
+  (shelf 1,220/back 0), 162 SRP values migrated. Desktop opens legacy SQLite
+  with a `backups/<stem>-pre-fields.db` backup + in-place migration. Both apps
+  warn in the edit window when `shelf_stock + back_stock != quantity_on_hand`
+  (recount prompt, live as fields change); SRP/Cost numeric validation and
+  whole-number stock validation. Audit catalog highlights newly added rows
+  green and unscanned catalog rows amber only while active; Anomalies button
+  opens a popup of just new + missing items with per-DB reset (marks persisted
+  per DB in `localStorage`). Mobile inventory cards compacted to 3 rows
+  (~69–81px vs previous tall cards); added Cards/Table toggle; Table mode is
+  read-only horizontally/vertically scrollable with all 10 columns and
+  heading-click sort, hiding checkboxes/inline selects/row editor/toolbar
+  add-edit controls. Worker deployed
+  `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`; shell cache bumped to
+  `spoiled-rotten-shell-v13`. Verified local desktop+mobile+wrangler-dev
+  browser flows (zero CSP violations), local D1 migration, production D1
+  schema/count query, production asset contents (`pfSrp`, `pfCost`, `pfVendor`,
+  `anomaliesBtn`, `mobileTableBtn`, shell v13). Tests: `npm test` 33/33,
+  `test_inventory` 110/110, `test_spoilage` 32/32. Docs updated in both repos.
+  D1 production snapshot now 7 DBs / 1,200 active / 1,197 unique UPCs / 16
+  active expirations (102 units, 7 thrown; 6 soft-deleted).
 - **Multi-select + bulk re-lookup (desktop and web)** (2026-12-18) —
   Desktop scanner: `_selected_codes()` returns every selected Treeview row in
   screen order; `↻ Re-lookup` (`_refresh_selected()`) queues **all** selected
@@ -530,7 +563,7 @@
     area insets; `viewport-fit=cover` +
     `mobile-web-app-capable`/`apple-mobile-web-app-*` meta; stats grammar
     (`1 unit`/`1 entry`). Desktop CSS unchanged.
-  - **Service worker v12:** `spoiled-rotten-shell-v12` network-first shell now
+  - **Service worker v12:** `spoiled-rotten-shell-v13` network-first shell now
     pre-caches `/camera-scan.js`, `/camera-scan.css`,
     `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm` so the scanner
     and WASM decoder work offline. No Worker JS/routes or D1 migration
@@ -548,7 +581,7 @@
     remain `<table>` 940px min-width. Production (mobile iPhone UA, logged
     out login page): `body.is-mobile`, `#cameraScanBtn` present/unhidden,
     direct overlay test decoded EAN-13 → `036000291452` using production WASM,
-    service worker installed `spoiled-rotten-shell-v12` containing camera +
+    service worker installed `spoiled-rotten-shell-v13` containing camera +
     vendor assets, offline reload served cached shell/login; production
     desktop UA: button absent on both apps, tables unchanged. Deployed Worker
     version: `531ae475-a84a-4452-b64b-79e2ee7311d7` (supersedes
@@ -580,7 +613,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v12`, network-first online + cached
+  shell cache (`spoiled-rotten-shell-v13`, network-first online + cached
   offline fallback, camera/vendor assets pre-cached), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
@@ -617,6 +650,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_user
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql # once
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thrown_away.sql # once
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0008_product_fields.sql # once
 SYNC_TOKEN=... python3 scripts/push_inventory.py --url https://spoiled-rotten.date
 npx wrangler deploy
 ```
@@ -631,15 +665,16 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (multi-select + bulk re-lookup + security
-headers + single-tone camera scan ding + mobile camera scanner + mobile web
-redesign + network-first shell v12):
-`395ddbf8-4ac5-4502-b22e-f7a07cf852ab` (supersedes
-`50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`; D1 migrations 0005, 0006, and 0007
-applied remote; no new D1 migration needed — `client_key` existed from 0001).
+Current deployed Worker version (product fields + stock split + audit
+highlights/Anomalies + compact mobile cards/Table mode + multi-select + bulk
+re-lookup + security headers + single-tone camera scan ding + mobile camera
+scanner + mobile web redesign + network-first shell v13):
+`b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a` (supersedes
+`395ddbf8-4ac5-4502-b22e-f7a07cf852ab`; D1 migrations 0005, 0006, 0007, and
+0008 applied remote; pre-0008 export backup kept in scratch).
 Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
 `python3 -m unittest test_spoilage` (32) and
-`python3 -m unittest test_inventory` (106). Production verification after
+`python3 -m unittest test_inventory` (110). Production verification after
 deploy: asset hashes for `/inventory/app.js`, `/inventory/style.css`,
 `/inventory/`, `/camera-scan.css`, `/sw.js` match local; production browser
 (admin login, CSP listener active) selected 2 rows via checkboxes, saw
@@ -649,12 +684,14 @@ calls and updated titles, zero CSP violations; static `/spoilage/`,
 `/api/health` all carry HSTS/CSP/XCTO/XFO/Referrer/Permissions-Policy headers;
 `_headers` 404s; CSP-active mobile camera WASM decode + single 1760 Hz ding +
 delivery modal verified locally with zero CSP violations; unauth API still
-401; `/api/expirations` returns 1 entry and `/api/meta` reports 6 databases /
-1,128 unique UPCs; D1 active products 1,130 match local databases exactly;
-desktop↔D1 CLI sync idempotent (last local sync 16:00 UTC, 1 entry in parity);
-D1 users 5 (legacy admin, zack, boone, ira, novi — all admins). `client_key` is
-actively set (desk-… on desktop, legacy adoption preserved ids 1/2; row 3 uses
-cloud:3).
+401; D1 active products 1,200 (7 DBs: Cheese Kraut 111, Chips 320, Dairy 329,
+Default 2, Crackers cookies 269, Dips dinners deserts 100, Register 69),
+reference view 1,197 unique UPCs, 16 active expirations (102 units, 7 thrown,
+6 soft-deleted); users 5 (legacy admin, zack, boone, ira, novi — all admins).
+`client_key` is actively set (desk-… on desktop, legacy adoption preserved
+ids 1/2; row 3 uses cloud:3). Post-0008 product fields verified via D1 query
+and local/desktop migration test; production assets contain the new field/
+anomaly/mobile-table controls and shell cache v13.
 
 ## Files that matter
 
@@ -675,11 +712,11 @@ cloud:3).
 | `web/src/sync.js` | change feed + bulk import |
 | `web/public/index.html` | landing |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v12`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v13`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
+| `web/migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
 | `web/tests/` | Node tests (`npm test`, 33 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, camera mobile detection/normalization/error copy/Web Audio ding |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |

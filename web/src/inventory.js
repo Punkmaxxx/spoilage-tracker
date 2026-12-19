@@ -9,12 +9,19 @@ import { parseFieldMeta } from "./fields.js";
 import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
-  "title", "brand", "manufacturer", "description", "category", "gpc_category",
-  "size", "model", "color", "image_url", "currency", "serving_size",
-  "allergens", "ingredients", "nutriments",
+  "title", "brand", "vendor", "description", "category", "gpc_category",
+  "size", "image_url", "allergens", "ingredients", "nutriments",
 ];
+const PRICE_FIELDS = ["srp", "cost"];
+const QTY_FIELDS = ["shelf_stock", "back_stock", "quantity_on_hand"];
+const STOCK_EDITABLE_FIELDS = ["quantity_on_hand", "shelf_stock", "back_stock"];
 const EDITABLE_FIELDS = [
-  ...TEXT_FIELDS, "lowest_price", "highest_price", "quantity_on_hand",
+  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+];
+const PRODUCT_COPY_COLS = [
+  "upc", ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+  "lookup_status", "lookup_sources", "last_scanned_at", "created_at",
+  "updated_at", "created_by", "updated_by",
 ];
 
 export function mapProduct(row) {
@@ -23,8 +30,10 @@ export function mapProduct(row) {
     db_slug: row.db_slug,
     upc: row.upc,
     quantity_on_hand: Number(row.quantity_on_hand || 0),
-    lowest_price: row.lowest_price === null || row.lowest_price === undefined ? null : Number(row.lowest_price),
-    highest_price: row.highest_price === null || row.highest_price === undefined ? null : Number(row.highest_price),
+    shelf_stock: Number(row.shelf_stock || 0),
+    back_stock: Number(row.back_stock || 0),
+    srp: row.srp === null || row.srp === undefined ? null : Number(row.srp),
+    cost: row.cost === null || row.cost === undefined ? null : Number(row.cost),
     lookup_status: row.lookup_status || "not_found",
     lookup_sources: row.lookup_sources || "",
     last_scanned_at: row.last_scanned_at || "",
@@ -256,12 +265,7 @@ export async function handleCopyDatabase(request, env, slug, auth = null) {
        (slug, label, sort_order, created_at, updated_at, rev, deleted)
      VALUES (?, ?, ?, ?, ?, ?, 0)`).bind(newSlug, label, sortOrder, now, now, dbRev).run();
   const prodRev = await nextRev(env);
-  const cols = ["upc", "title", "brand", "manufacturer", "description", "category",
-    "gpc_category", "size", "model", "color", "image_url", "lowest_price",
-    "highest_price", "currency", "serving_size", "allergens", "ingredients",
-    "nutriments", "lookup_status", "lookup_sources", "quantity_on_hand",
-    "last_scanned_at", "created_at", "updated_at", "created_by", "updated_by"];
-  const selectCols = cols.join(", ");
+  const selectCols = PRODUCT_COPY_COLS.join(", ");
   await env.DB.prepare(
     `INSERT INTO inventory_products (db_slug, ${selectCols}, rev, deleted)
      SELECT ?, ${selectCols}, ?, 0 FROM inventory_products

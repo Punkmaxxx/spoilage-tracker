@@ -4,18 +4,16 @@
 export const FIELD_LABELS = {
   title: "Product name",
   brand: "Brand",
-  manufacturer: "Manufacturer",
+  vendor: "Vendor",
   description: "Description",
   category: "Category",
   gpc_category: "GS1 category (GPC)",
   size: "Size",
-  model: "Model",
-  color: "Color",
   image_url: "Image URL",
-  lowest_price: "Lowest price",
-  highest_price: "Highest price",
-  currency: "Currency",
-  serving_size: "Serving size",
+  srp: "SRP",
+  cost: "Cost",
+  shelf_stock: "Shelf stock",
+  back_stock: "Back stock",
   allergens: "Allergens",
   ingredients: "Ingredients",
   nutriments: "Nutriment JSON",
@@ -26,8 +24,8 @@ export const FIELD_LABELS = {
   thrown_away: "Thrown away",
 };
 
-const PRICE_FIELDS = new Set(["lowest_price", "highest_price"]);
-const QTY_FIELDS = new Set(["quantity_on_hand", "quantity", "thrown_away"]);
+const PRICE_FIELDS = new Set(["srp", "cost"]);
+const QTY_FIELDS = new Set(["shelf_stock", "back_stock", "quantity_on_hand", "quantity", "thrown_away"]);
 
 export function fieldLabel(field) {
   return FIELD_LABELS[field] || String(field || "");

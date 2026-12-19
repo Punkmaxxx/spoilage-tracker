@@ -8,25 +8,27 @@
     { key: "brand", label: "Brand" },
     { key: "category", label: "Category" },
     { key: "size", label: "Size" },
+    { key: "srp", label: "SRP", numeric: true },
+    { key: "cost", label: "Cost", numeric: true },
     { key: "stock", label: "Qty", numeric: true },
     { key: "last_scanned", label: "Last scanned" },
   ];
   const EXPORT_FIELDS = [
-    "db_slug", "upc", "title", "brand", "manufacturer", "description",
-    "category", "gpc_category", "size", "model", "color", "image_url",
-    "lowest_price", "highest_price", "currency", "serving_size",
-    "allergens", "ingredients", "nutriments", "lookup_status",
-    "lookup_sources", "quantity_on_hand", "last_scanned_at",
+    "db_slug", "upc", "title", "brand", "vendor", "description",
+    "category", "gpc_category", "size", "image_url", "srp", "cost",
+    "shelf_stock", "back_stock", "allergens", "ingredients", "nutriments",
+    "lookup_status", "lookup_sources", "quantity_on_hand", "last_scanned_at",
     "created_at", "updated_at",
   ];
   const FORM_FIELDS = [
-    ["title", "pfTitle"], ["brand", "pfBrand"], ["manufacturer", "pfManufacturer"],
-    ["gpc_category", "pfGpc"], ["size", "pfSize"], ["model", "pfModel"],
-    ["color", "pfColor"], ["image_url", "pfImage"], ["serving_size", "pfServing"],
-    ["currency", "pfCurrency"], ["allergens", "pfAllergens"],
+    ["title", "pfTitle"], ["brand", "pfBrand"], ["vendor", "pfVendor"],
+    ["gpc_category", "pfGpc"], ["size", "pfSize"],
+    ["image_url", "pfImage"], ["allergens", "pfAllergens"],
     ["description", "pfDescription"], ["ingredients", "pfIngredients"],
     ["nutriments", "pfNutriments"],
   ];
+  const PRICE_FIELDS = new Set(["srp", "cost"]);
+  const STOCK_FIELDS = new Set(["shelf_stock", "back_stock", "quantity_on_hand"]);
 
   const state = {
     authed: false,
@@ -52,6 +54,8 @@
     queuedCurrent: false,
     auditMode: false,
     inventoryAuditMode: false,
+    auditMarks: {},
+    mobileView: "cards",
     offlineMode: false,
     user: null,
     permissions: null,
@@ -66,9 +70,9 @@
   let syncBusy = false;
   let pendingConflict = null;
   let activityTimer = null;
-  const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfManufacturer", "pfCategory",
-    "pfGpc", "pfSize", "pfModel", "pfColor", "pfImage", "pfServing", "pfCurrency",
-    "pfLowest", "pfHighest", "pfAllergens", "pfDescription", "pfIngredients", "pfNutriments"];
+  const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfVendor", "pfCategory",
+    "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfAllergens",
+    "pfDescription", "pfIngredients", "pfNutriments"];
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -298,6 +302,8 @@
 
   const CACHE_KEY = "inventory_local_cache_v1";
   const OUTBOX_KEY = "inventory_outbox_v1";
+  const AUDIT_MARKS_KEY = "inventory_audit_marks_v1";
+  const MOBILE_VIEW_KEY = "inventory_mobile_view_v1";
   const outboxStore = SpoiledOutbox.create({ storageKey: OUTBOX_KEY, makeOpId: opId });
 
   function readLocal(key, fallback) {
@@ -423,15 +429,23 @@
     brand: (p) => (p.brand || "").toLowerCase(),
     category: (p) => (p.category || "").toLowerCase(),
     size: (p) => (p.size || "").toLowerCase(),
+    srp: (p) => Number(p.srp || 0),
+    cost: (p) => Number(p.cost || 0),
     stock: (p) => Number(p.quantity_on_hand || 0),
     last_scanned: (p) => p.last_scanned_at || "",
   };
+
+  function formatPrice(value) {
+    if (value === null || value === undefined || value === "") return "";
+    const n = Number(value);
+    return Number.isFinite(n) ? n.toFixed(2) : String(value);
+  }
 
   function filteredProducts() {
     const q = state.query.trim().toLowerCase();
     const rows = state.products.filter((p) => {
       if (!q) return true;
-      return [p.upc, p.title, p.brand, p.category, p.size, p.gpc_category]
+      return [p.upc, p.title, p.brand, p.vendor, p.category, p.size, p.gpc_category]
         .some((v) => String(v || "").toLowerCase().includes(q));
     });
     const keyFn = SORT_KEYS[state.sortCol] || SORT_KEYS.last_scanned;
@@ -718,52 +732,193 @@
     return out;
   }
 
+  function auditSets(slug) {
+    const raw = (state.auditMarks && state.auditMarks[slug]) || {};
+    return {
+      scanned: new Set(Array.isArray(raw.scanned) ? raw.scanned : []),
+      new: new Set(Array.isArray(raw.new) ? raw.new : []),
+    };
+  }
+
+  function markAuditScan(slug, upc, isNew = false) {
+    if (!slug || !upc) return;
+    const sets = auditSets(slug);
+    sets.scanned.add(upc);
+    if (isNew) sets.new.add(upc);
+    state.auditMarks = { ...(state.auditMarks || {}), [slug]: {
+      scanned: [...sets.scanned], new: [...sets.new],
+    } };
+    writeLocal(AUDIT_MARKS_KEY, state.auditMarks);
+  }
+
+  function resetAuditMarks(slug) {
+    if (state.auditMarks && state.auditMarks[slug]) {
+      state.auditMarks = { ...state.auditMarks };
+      delete state.auditMarks[slug];
+      writeLocal(AUDIT_MARKS_KEY, state.auditMarks);
+    }
+  }
+
+  function auditAnomalies(slug, products) {
+    const sets = auditSets(slug);
+    const rows = products || [];
+    const newRows = rows.filter((p) => sets.new.has(p.upc));
+    const missingRows = sets.scanned.size
+      ? rows.filter((p) => !sets.scanned.has(p.upc) && !sets.new.has(p.upc))
+      : [];
+    return { newRows, missingRows, scannedCount: sets.scanned.size };
+  }
+
+  function updateAuditLegend() {
+    if (!el.auditLegend) return;
+    el.auditLegend.classList.toggle("hidden", !state.auditMode);
+    if (!state.auditMode) return;
+    const an = auditAnomalies(state.dbSlug, state.products);
+    if (el.auditLegendCounts) {
+      el.auditLegendCounts.textContent = an.scannedCount
+        ? `${an.newRows.length} new · ${an.missingRows.length} unscanned`
+        : "Scan the aisle to start marking new / unscanned items";
+    }
+    if (el.anomaliesBtn) {
+      const total = an.newRows.length + an.missingRows.length;
+      el.anomaliesBtn.title = total
+        ? `${total} audit anomal${total === 1 ? "y" : "ies"}: ${an.newRows.length} new, ${an.missingRows.length} unscanned`
+        : "Show catalog audit anomalies (new items and unscanned items)";
+    }
+  }
+
+  function renderAnomaliesModal() {
+    if (!el.anomaliesBody) return;
+    const an = auditAnomalies(state.dbSlug, state.products);
+    const total = an.newRows.length + an.missingRows.length;
+    el.anomaliesSummary.textContent = `${state.dbSlug || "(no database)"} · ${an.newRows.length} new item(s) added in Audit catalog · ${an.missingRows.length} existing item(s) not scanned`;
+    el.anomaliesBody.textContent = "";
+    const addRows = (rows, kind, rowClass) => {
+      for (const p of rows) {
+        const tr = document.createElement("tr");
+        tr.className = rowClass;
+        const vals = [kind, p.upc, p.title || "(no title)", p.brand || "",
+          p.category || "", p.size || "", String(p.quantity_on_hand ?? 0)];
+        vals.forEach((val, i) => {
+          const td = document.createElement("td");
+          if (i === 0) {
+            const badge = document.createElement("span");
+            badge.className = "anomaly-chip " +
+              (kind === "New" ? "anomaly-chip-new" : "anomaly-chip-missing");
+            badge.textContent = kind;
+            td.appendChild(badge);
+          } else {
+            td.textContent = val;
+          }
+          tr.appendChild(td);
+        });
+        el.anomaliesBody.appendChild(tr);
+      }
+    };
+    addRows(an.newRows, "New", "anomaly-row-new");
+    addRows(an.missingRows, "Missing", "anomaly-row-missing");
+    if (!an.scannedCount) {
+      el.anomaliesEmpty.textContent = "No catalog audit scans recorded for this database yet. Turn on Audit catalog and scan the aisle first.";
+      el.anomaliesEmpty.classList.remove("hidden");
+      el.anomaliesTable.classList.add("hidden");
+    } else if (!total) {
+      el.anomaliesEmpty.textContent = "No anomalies in this catalog audit — every existing item was scanned and no new items were added.";
+      el.anomaliesEmpty.classList.remove("hidden");
+      el.anomaliesTable.classList.add("hidden");
+    } else {
+      el.anomaliesEmpty.classList.add("hidden");
+      el.anomaliesTable.classList.remove("hidden");
+    }
+    if (el.anomaliesResetBtn) {
+      el.anomaliesResetBtn.disabled = !an.scannedCount;
+    }
+  }
+
+  function openAnomaliesModal() {
+    state.modal = "anomalies";
+    renderAnomaliesModal();
+    showModal(el.anomaliesModal);
+  }
+
+  function mobileTableMode() {
+    return state.mobileView === "table" && isMobileUI();
+  }
+
+  function applyMobileView() {
+    const tableMode = mobileTableMode();
+    document.body.classList.toggle("mobile-table-mode", tableMode);
+    if (el.mobileCardsBtn) el.mobileCardsBtn.setAttribute("aria-pressed", String(!tableMode));
+    if (el.mobileTableBtn) el.mobileTableBtn.setAttribute("aria-pressed", String(tableMode));
+    if (tableMode) clearSelection();
+  }
+
+  function setMobileView(view) {
+    state.mobileView = view === "table" ? "table" : "cards";
+    writeLocal(MOBILE_VIEW_KEY, state.mobileView);
+    applyMobileView();
+    updateActionButtons();
+    render();
+  }
+
   function renderTable(rows) {
     state.visibleRows = rows;
     el.entriesBody.textContent = "";
     const selSet = state.selectedUpcs;
+    const tableMode = mobileTableMode();
+    const marks = auditSets(state.dbSlug);
     for (const p of rows) {
       const found = p.lookup_status === "found";
       const tr = document.createElement("tr");
       tr.dataset.upc = p.upc;
       const selected = selSet.has(p.upc);
-      tr.className = (found ? "level-ok" : "level-notfound") + (selected ? " selected" : "");
-      tr.addEventListener("click", (ev) => {
-        if (ev.target && ev.target.closest && ev.target.closest("input, select, button")) return;
-        if (ev.shiftKey) selectRange(rows, p.upc, ev.ctrlKey || ev.metaKey);
-        else if (ev.ctrlKey || ev.metaKey) toggleSelected(p.upc);
-        else selectOnly(p.upc);
-        render();
-      });
-      tr.addEventListener("dblclick", (ev) => {
-        if (ev.target && ev.target.closest && ev.target.closest("select, input, button")) return;
-        selectOnly(p.upc);
-        editProduct(p.upc);
-      });
+      let trClass = (found ? "level-ok" : "level-notfound") + (selected ? " selected" : "");
+      if (state.auditMode) {
+        if (marks.new.has(p.upc)) trClass += " audit-new-row";
+        else if (marks.scanned.size && !marks.scanned.has(p.upc)) trClass += " audit-missing-row";
+      }
+      tr.className = trClass;
+      if (!tableMode) {
+        tr.addEventListener("click", (ev) => {
+          if (ev.target && ev.target.closest && ev.target.closest("input, select, button")) return;
+          if (ev.shiftKey) selectRange(rows, p.upc, ev.ctrlKey || ev.metaKey);
+          else if (ev.ctrlKey || ev.metaKey) toggleSelected(p.upc);
+          else selectOnly(p.upc);
+          render();
+        });
+        tr.addEventListener("dblclick", (ev) => {
+          if (ev.target && ev.target.closest && ev.target.closest("select, input, button")) return;
+          selectOnly(p.upc);
+          editProduct(p.upc);
+        });
+      }
 
       const statusTd = document.createElement("td");
       statusTd.className = "status-cell " + (found ? "found" : "missing");
-      const statusWrap = document.createElement("span");
-      statusWrap.className = "row-select-wrap";
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.className = "row-select";
-      cb.checked = selected;
-      cb.setAttribute("aria-label", `Select ${p.title || p.upc}`);
-      cb.title = "Select for bulk actions";
-      cb.addEventListener("click", (ev) => ev.stopPropagation());
-      cb.addEventListener("mousedown", (ev) => ev.stopPropagation());
-      cb.addEventListener("dblclick", (ev) => ev.stopPropagation());
-      cb.addEventListener("change", (ev) => {
-        ev.stopPropagation();
-        toggleSelected(p.upc, cb.checked);
-        render();
-      });
-      const statusText = document.createElement("span");
-      statusText.className = "status-text";
-      statusText.textContent = found ? "Found" : "Not found";
-      statusWrap.append(cb, statusText);
-      statusTd.appendChild(statusWrap);
+      if (tableMode) {
+        statusTd.textContent = found ? "Found" : "Not found";
+      } else {
+        const statusWrap = document.createElement("span");
+        statusWrap.className = "row-select-wrap";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "row-select";
+        cb.checked = selected;
+        cb.setAttribute("aria-label", `Select ${p.title || p.upc}`);
+        cb.title = "Select for bulk actions";
+        cb.addEventListener("click", (ev) => ev.stopPropagation());
+        cb.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        cb.addEventListener("dblclick", (ev) => ev.stopPropagation());
+        cb.addEventListener("change", (ev) => {
+          ev.stopPropagation();
+          toggleSelected(p.upc, cb.checked);
+          render();
+        });
+        const statusText = document.createElement("span");
+        statusText.className = "status-text";
+        statusText.textContent = found ? "Found" : "Not found";
+        statusWrap.append(cb, statusText);
+        statusTd.appendChild(statusWrap);
+      }
       tr.appendChild(statusTd);
 
       const upcTd = document.createElement("td");
@@ -781,37 +936,51 @@
 
       const catTd = document.createElement("td");
       catTd.className = "cat-cell";
-      const sel = document.createElement("select");
-      sel.className = "inline-category";
-      sel.title = p.category || "";
-      sel.setAttribute("aria-label", `Category for ${p.title || p.upc}`);
-      const blankOpt = document.createElement("option");
-      blankOpt.value = "";
-      blankOpt.textContent = "—";
-      sel.appendChild(blankOpt);
-      for (const c of categoryOptionsFor(p)) {
-        const opt = document.createElement("option");
-        opt.value = c;
-        opt.textContent = c;
-        sel.appendChild(opt);
+      if (tableMode) {
+        catTd.textContent = p.category || "";
+      } else {
+        const sel = document.createElement("select");
+        sel.className = "inline-category";
+        sel.title = p.category || "";
+        sel.setAttribute("aria-label", `Category for ${p.title || p.upc}`);
+        const blankOpt = document.createElement("option");
+        blankOpt.value = "";
+        blankOpt.textContent = "—";
+        sel.appendChild(blankOpt);
+        for (const c of categoryOptionsFor(p)) {
+          const opt = document.createElement("option");
+          opt.value = c;
+          opt.textContent = c;
+          sel.appendChild(opt);
+        }
+        sel.value = p.category || "";
+        const perms = state.permissions || defaultPermissions(state.role);
+        sel.disabled = !perms.canEditProductMetadata;
+        if (sel.disabled) sel.title = "Admin permission required to edit categories";
+        sel.addEventListener("click", (ev) => ev.stopPropagation());
+        sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
+        sel.addEventListener("dblclick", (ev) => ev.stopPropagation());
+        sel.addEventListener("change", (ev) => {
+          ev.stopPropagation();
+          applyInlineCategory(p, sel);
+        });
+        catTd.appendChild(sel);
       }
-      sel.value = p.category || "";
-      const perms = state.permissions || defaultPermissions(state.role);
-      sel.disabled = !perms.canEditProductMetadata;
-      if (sel.disabled) sel.title = "Admin permission required to edit categories";
-      sel.addEventListener("click", (ev) => ev.stopPropagation());
-      sel.addEventListener("mousedown", (ev) => ev.stopPropagation());
-      sel.addEventListener("dblclick", (ev) => ev.stopPropagation());
-      sel.addEventListener("change", (ev) => {
-        ev.stopPropagation();
-        applyInlineCategory(p, sel);
-      });
-      catTd.appendChild(sel);
       tr.appendChild(catTd);
 
       const sizeTd = document.createElement("td");
       sizeTd.textContent = p.size || "";
       tr.appendChild(sizeTd);
+
+      const srpTd = document.createElement("td");
+      srpTd.className = "stock";
+      srpTd.textContent = formatPrice(p.srp);
+      tr.appendChild(srpTd);
+
+      const costTd = document.createElement("td");
+      costTd.className = "stock";
+      costTd.textContent = formatPrice(p.cost);
+      tr.appendChild(costTd);
 
       const qtyTd = document.createElement("td");
       qtyTd.className = "stock";
@@ -830,7 +999,7 @@
       for (const p of rows) if (selSet.has(p.upc)) visibleSelected++;
       allCb.checked = rows.length > 0 && visibleSelected === rows.length;
       allCb.indeterminate = visibleSelected > 0 && visibleSelected < rows.length;
-      allCb.disabled = rows.length === 0;
+      allCb.disabled = rows.length === 0 || tableMode;
     }
     el.emptyState.classList.toggle("hidden", rows.length > 0);
   }
@@ -840,6 +1009,7 @@
     renderTable(filteredProducts());
     updateStats();
     updateActionButtons();
+    updateAuditLegend();
     if (state.authed) scheduleActivityRefresh();
   }
 
@@ -904,7 +1074,7 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal]) {
       if (m) m.classList.add("hidden");
     }
     state.modal = null;
@@ -936,15 +1106,45 @@
     options.value = category || "";
   }
 
+  function updateStockWarning() {
+    if (!el.pfStockWarning) return;
+    const parse = (input) => {
+      const raw = input ? String(input.value).trim() : "";
+      if (raw === "") return 0;
+      if (!/^\d+$/.test(raw)) return null;
+      const n = Number(raw);
+      return Number.isSafeInteger(n) ? n : null;
+    };
+    const shelf = parse(el.pfShelf);
+    const back = parse(el.pfBack);
+    const qty = parse(el.pfQuantity);
+    if (shelf === null || back === null || qty === null) {
+      el.pfStockWarning.textContent =
+        "Shelf stock, back stock, and quantity on hand must be whole numbers (0 or more).";
+      el.pfStockWarning.classList.remove("hidden");
+      return;
+    }
+    if (shelf + back !== qty) {
+      el.pfStockWarning.textContent =
+        `⚠ Stock needs to be rechecked: shelf stock + back stock (${shelf + back}) ` +
+        `does not match quantity on hand (${qty}). Do a product recount.`;
+      el.pfStockWarning.classList.remove("hidden");
+    } else {
+      el.pfStockWarning.textContent = "";
+      el.pfStockWarning.classList.add("hidden");
+    }
+  }
+
   function openProductModal(product) {
     const perms = state.permissions || defaultPermissions(state.role);
     if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
       notice("Your permission level cannot edit products.", true);
       return;
     }
+    const canStock = perms.canEditProductMetadata || perms.canAmendInventory;
     state.modal = "product";
     state.editing = product;
-    el.productModalTitle.textContent = perms.canEditProductMetadata ? "Product details" : "Amend quantity";
+    el.productModalTitle.textContent = perms.canEditProductMetadata ? "Product details" : "Amend stock";
     el.productModalUpc.textContent = `UPC/EAN  ${product.upc}`;
     el.productModalMeta.textContent =
       `Lookup: ${product.lookup_status || "not_found"}` +
@@ -953,17 +1153,20 @@
       (product.updated_by ? ` · last edited by ${product.updated_by}` : "") +
       ` · rev ${product.rev ?? 0}`;
     for (const [key, id] of FORM_FIELDS) el[id].value = product[key] || "";
+    el.pfSrp.value = product.srp === null || product.srp === undefined ? "" : String(product.srp);
+    el.pfCost.value = product.cost === null || product.cost === undefined ? "" : String(product.cost);
+    el.pfShelf.value = String(product.shelf_stock ?? 0);
+    el.pfBack.value = String(product.back_stock ?? 0);
     el.pfQuantity.value = String(product.quantity_on_hand ?? 0);
-    el.pfLowest.value = product.lowest_price === null || product.lowest_price === undefined
-      ? "" : String(product.lowest_price);
-    el.pfHighest.value = product.highest_price === null || product.highest_price === undefined
-      ? "" : String(product.highest_price);
     categorySelectValue(product.category || "");
     for (const id of METADATA_FIELD_IDS) el[id].disabled = !perms.canEditProductMetadata;
-    el.pfQuantity.disabled = !perms.canAmendInventory;
+    el.pfShelf.disabled = !canStock;
+    el.pfBack.disabled = !canStock;
+    el.pfQuantity.disabled = !canStock;
     el.pfRelookupBtn.classList.toggle("hidden", !perms.canRelookup);
     el.pfSaveBtn.disabled = !(perms.canEditProductMetadata || perms.canAmendInventory);
     el.pfError.textContent = "";
+    updateStockWarning();
     showModal(el.productModal);
     setTimeout(() => (perms.canEditProductMetadata ? el.pfTitle : el.pfQuantity).focus(), 30);
   }
@@ -995,16 +1198,18 @@
   }
 
   function normFormValue(key, value) {
-    if (key === "lowest_price" || key === "highest_price") {
+    if (PRICE_FIELDS.has(key)) {
       if (value === null || value === undefined) return null;
       const s = String(value).trim();
       if (s === "") return null;
       const n = Number(s);
       return Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : s;
     }
-    if (key === "quantity_on_hand" || key === "quantity") {
-      const n = Number(String(value ?? "").trim());
-      return Number.isFinite(n) ? Math.trunc(n) : String(value ?? "").trim();
+    if (STOCK_FIELDS.has(key)) {
+      const raw = String(value ?? "").trim();
+      if (raw === "") return 0;
+      const n = Number(raw);
+      return Number.isFinite(n) ? Math.trunc(n) : raw;
     }
     return String(value ?? "").trim();
   }
@@ -1012,7 +1217,7 @@
   function sameFormValue(key, a, b) {
     const x = normFormValue(key, a);
     const y = normFormValue(key, b);
-    if ((key === "lowest_price" || key === "highest_price") || key === "quantity_on_hand" || key === "quantity") {
+    if (PRICE_FIELDS.has(key) || STOCK_FIELDS.has(key)) {
       if (x === null || y === null) return x === y;
       if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) < 1e-9;
       return x === y;
@@ -1035,27 +1240,43 @@
     if (perms.canEditProductMetadata) {
       for (const [key, id] of FORM_FIELDS) desired[key] = el[id].value;
       desired.category = el.pfCategory.value;
-      for (const [key, inputEl] of [["lowest_price", el.pfLowest], ["highest_price", el.pfHighest]]) {
+      for (const [key, inputEl, label] of [["srp", el.pfSrp, "SRP"], ["cost", el.pfCost, "Cost"]]) {
         const raw = inputEl.value.trim();
         if (raw === "") {
           desired[key] = null;
         } else {
           const n = Number(raw);
           if (!Number.isFinite(n)) {
-            el.pfError.textContent = `${key.replace(/_/g, " ")} must be a number.`;
+            el.pfError.textContent = `${label} must be a number.`;
+            return;
+          }
+          if (n < 0) {
+            el.pfError.textContent = `${label} cannot be negative.`;
             return;
           }
           desired[key] = n;
         }
       }
     }
-    if (perms.canAmendInventory) {
-      const qty = el.pfQuantity.value.trim();
-      if (!/^\d+$/.test(qty)) {
-        el.pfError.textContent = "Quantity on hand must be a whole number (0 or more).";
-        return;
+    if (perms.canAmendInventory || perms.canEditProductMetadata) {
+      for (const [key, inputEl, label] of [
+        ["shelf_stock", el.pfShelf, "Shelf stock"],
+        ["back_stock", el.pfBack, "Back stock"],
+        ["quantity_on_hand", el.pfQuantity, "Quantity on hand"],
+      ]) {
+        let raw = inputEl.value.trim();
+        if (raw === "" && key !== "quantity_on_hand") raw = "0";
+        if (!/^\d+$/.test(raw)) {
+          el.pfError.textContent = `${label} must be a whole number (0 or more).`;
+          return;
+        }
+        const n = Number(raw);
+        if (!Number.isSafeInteger(n) || n > 100000000) {
+          el.pfError.textContent = `${label} is too large.`;
+          return;
+        }
+        desired[key] = n;
       }
-      desired.quantity_on_hand = Number(qty);
     }
     const changedKeys = Object.keys(desired).filter((k) => !sameFormValue(k, desired[k], product[k]));
     if (!changedKeys.length) {
@@ -1068,7 +1289,7 @@
     for (const k of changedKeys) {
       body[k] = desired[k];
       baseFields[k] = product[k] === undefined
-        ? ((k === "lowest_price" || k === "highest_price") ? null : "")
+        ? (PRICE_FIELDS.has(k) ? null : (STOCK_FIELDS.has(k) ? 0 : ""))
         : product[k];
     }
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
@@ -1169,10 +1390,13 @@
       const data = await relookupOne(product);
       const updated = data.product;
       for (const [key, id] of FORM_FIELDS) el[id].value = updated[key] || "";
+      el.pfSrp.value = updated.srp === null || updated.srp === undefined ? "" : String(updated.srp);
+      el.pfCost.value = updated.cost === null || updated.cost === undefined ? "" : String(updated.cost);
+      el.pfShelf.value = String(updated.shelf_stock ?? 0);
+      el.pfBack.value = String(updated.back_stock ?? 0);
       el.pfQuantity.value = String(updated.quantity_on_hand ?? 0);
-      el.pfLowest.value = updated.lowest_price === null || updated.lowest_price === undefined ? "" : String(updated.lowest_price);
-      el.pfHighest.value = updated.highest_price === null || updated.highest_price === undefined ? "" : String(updated.highest_price);
       categorySelectValue(updated.category || "");
+      updateStockWarning();
       el.productModalMeta.textContent =
         `Lookup: ${updated.lookup_status || "not_found"}` +
         (updated.lookup_sources ? ` (${updated.lookup_sources})` : "") +
@@ -1508,9 +1732,11 @@
     state.auditMode = Boolean(flag);
     if (state.auditMode) state.inventoryAuditMode = false;
     updateAuditButtons();
+    updateAuditLegend();
+    if (state.authed) render();
     if (announce && state.authed) {
       notice(state.auditMode
-        ? "Audit catalog mode ON — UPCs already in the current database are ignored (qty unchanged); new UPCs are added once and queued for lookup."
+        ? "Audit catalog mode ON — new UPCs are added once; existing UPCs are ignored (qty unchanged). Green = new audit item; orange = existing item not scanned yet."
         : "Audit catalog mode OFF — normal scanning (existing quantities increment).");
     }
     if (state.authed && el.scanInput) focusScanInput(20);
@@ -1520,6 +1746,8 @@
     state.inventoryAuditMode = Boolean(flag);
     if (state.inventoryAuditMode) state.auditMode = false;
     updateAuditButtons();
+    updateAuditLegend();
+    if (state.authed) render();
     if (announce && state.authed) {
       notice(state.inventoryAuditMode
         ? "Audit inventory mode ON — scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scan the next UPC to save and advance."
@@ -1558,7 +1786,9 @@
     el.inventoryAuditQty.value = String(product.quantity_on_hand ?? 0);
     inventoryAudit = { upc: product.upc, dbSlug: state.dbSlug,
       base_rev: Number(product.rev || 0),
-      base_quantity: Number(product.quantity_on_hand ?? 0), timer: null };
+      base_quantity: Number(product.quantity_on_hand ?? 0),
+      base_shelf: Number(product.shelf_stock ?? 0),
+      base_back: Number(product.back_stock ?? 0), timer: null };
     resetAuditKeyRun();
     state.modal = "inventoryAudit";
     showModal(el.inventoryAuditModal);
@@ -1571,9 +1801,18 @@
     const target = state.dbSlug === item.dbSlug
       ? state.products.find((p) => p.upc === item.upc) : null;
     const prevQty = target ? target.quantity_on_hand : null;
+    const prevShelf = target ? Number(target.shelf_stock ?? 0) : Number(item.base_shelf ?? 0);
+    const prevBack = target ? Number(target.back_stock ?? 0) : Number(item.base_back ?? 0);
     const label = (target && target.title) || item.upc;
+    // Audit inventory is an absolute stock count: keep shelf + back == total
+    // by preserving back stock (clamped to the counted total) and putting the
+    // remainder on the shelf.
+    const nextBack = Math.max(0, Math.min(prevBack, value));
+    const nextShelf = Math.max(0, value - nextBack);
     if (target) {
       target.quantity_on_hand = value;
+      target.shelf_stock = nextShelf;
+      target.back_stock = nextBack;
       recomputeStats();
       render();
       cacheState(state.dbSlug);
@@ -1583,8 +1822,13 @@
       const data = await api(path, {
         method: "PATCH",
         body: {
-          quantity_on_hand: value, op_id: opId(), base_rev: Number(item.base_rev || 0),
-          base_fields: { quantity_on_hand: item.base_quantity },
+          quantity_on_hand: value, shelf_stock: nextShelf, back_stock: nextBack,
+          op_id: opId(), base_rev: Number(item.base_rev || 0),
+          base_fields: {
+            quantity_on_hand: item.base_quantity,
+            shelf_stock: item.base_shelf,
+            back_stock: item.base_back,
+          },
         },
       });
       if (state.dbSlug === item.dbSlug) {
@@ -1599,15 +1843,15 @@
       notice(`Audit inventory: ${label} — stock saved as ${value} units${suffix}.` + noticesSuffix(data));
     } catch (err) {
       if (err && err.offline) {
-        queueOp("PATCH", path, { quantity_on_hand: value, op_id: opId() });
+        queueOp("PATCH", path, { quantity_on_hand: value, shelf_stock: nextShelf, back_stock: nextBack, op_id: opId() });
         notice(`Offline — audit inventory: ${label} stock ${value} saved locally; will sync.`, true);
       } else if (err && err.status === 409 && err.conflict) {
         const conflict = err.conflict;
         resolveConflict(conflict, {
           onForce: async (cd) => {
             const retry = await api(path, { method: "PATCH", body: {
-              quantity_on_hand: value, op_id: opId(),
-              base_rev: Number(cd.conflict.current_rev || 0), force: true,
+              quantity_on_hand: value, shelf_stock: nextShelf, back_stock: nextBack,
+              op_id: opId(), base_rev: Number(cd.conflict.current_rev || 0), force: true,
             }});
             if (state.dbSlug === item.dbSlug) {
               const idx = state.products.findIndex((p) => p.upc === item.upc);
@@ -1631,7 +1875,11 @@
       } else {
         if (target && state.dbSlug === item.dbSlug) {
           const cur = state.products.find((p) => p.upc === item.upc);
-          if (cur && prevQty !== null) cur.quantity_on_hand = prevQty;
+          if (cur && prevQty !== null) {
+            cur.quantity_on_hand = prevQty;
+            cur.shelf_stock = prevShelf;
+            cur.back_stock = prevBack;
+          }
           recomputeStats();
           render();
           cacheState(state.dbSlug);
@@ -1709,8 +1957,16 @@
   function applyScanSuccess(item, data) {
     const product = data.product;
     const auditIgnored = Boolean(data.audit && data.audit.ignored);
+    if (item.audit) {
+      const addedNow = !auditIgnored && Boolean(data.audit && data.audit.added && !data.audit.forced);
+      markAuditScan(item.db, item.upc, addedNow);
+    }
     if (auditIgnored) {
       if (product) upsertLocalProduct(product, false);
+      if (item.db === state.dbSlug) {
+        render();
+        cacheState(state.dbSlug);
+      }
       notice(`Audit: ${item.upc} already in ${item.db} — ignored (qty unchanged).`);
       return;
     }
@@ -1793,6 +2049,11 @@
             }
             const audit = Boolean(item.audit);
             if (audit && product) {
+              markAuditScan(item.db, item.upc, false);
+              if (item.db === state.dbSlug) {
+                render();
+                cacheState(state.dbSlug);
+              }
               notice(`Offline — audit: ${item.upc} already in ${item.db} — ignored.`);
             } else {
               queueOp("POST", "/api/inventory/scan",
@@ -1800,15 +2061,16 @@
               if (product) {
                 if (!audit) {
                   product.quantity_on_hand = Number(product.quantity_on_hand || 0) + 1;
+                  product.shelf_stock = Number(product.shelf_stock || 0) + 1;
                   product.last_scanned_at = now;
                   product.updated_at = now;
                 }
               } else {
                 product = {
-                  db_slug: item.db, upc: item.upc, title: "", brand: "", manufacturer: "",
-                  description: "", category: "", gpc_category: "", size: "", model: "",
-                  color: "", image_url: "", currency: "", serving_size: "", allergens: "",
-                  ingredients: "", nutriments: "", lowest_price: null, highest_price: null,
+                  db_slug: item.db, upc: item.upc, title: "", brand: "", vendor: "",
+                  description: "", category: "", gpc_category: "", size: "",
+                  image_url: "", srp: null, cost: null, shelf_stock: 1, back_stock: 0,
+                  allergens: "", ingredients: "", nutriments: "",
                   lookup_status: "not_found", lookup_sources: "", quantity_on_hand: 1,
                   last_scanned_at: now, created_at: now, updated_at: now, rev: 0,
                 };
@@ -1817,6 +2079,7 @@
                   cachedData.products = cachedData.products || [];
                   cachedData.products.unshift(product);
                 }
+                if (audit) markAuditScan(item.db, item.upc, true);
               }
               if (item.db === state.dbSlug) {
                 selectOnly(item.upc);
@@ -2025,12 +2288,20 @@
   }
 
   function normalizeCloudProduct(p) {
+    const qty = Number(p.quantity_on_hand || 0);
+    const priceOrNull = (value) => (value === null || value === undefined || value === "" ? null : Number(value));
+    const srpRaw = p.srp !== undefined ? p.srp
+      : (p.highest_price !== undefined ? p.highest_price : p.lowest_price);
     const out = {
       db_slug: p.db_slug,
       upc: String(p.upc),
-      quantity_on_hand: Number(p.quantity_on_hand || 0),
-      lowest_price: (p.lowest_price === null || p.lowest_price === undefined || p.lowest_price === "") ? null : Number(p.lowest_price),
-      highest_price: (p.highest_price === null || p.highest_price === undefined || p.highest_price === "") ? null : Number(p.highest_price),
+      quantity_on_hand: qty,
+      shelf_stock: p.shelf_stock === null || p.shelf_stock === undefined
+        ? qty : Number(p.shelf_stock || 0),
+      back_stock: p.back_stock === null || p.back_stock === undefined
+        ? 0 : Number(p.back_stock || 0),
+      srp: priceOrNull(srpRaw),
+      cost: priceOrNull(p.cost),
       lookup_status: p.lookup_status === "found" ? "found" : "not_found",
       lookup_sources: p.lookup_sources || "",
       last_scanned_at: p.last_scanned_at || "",
@@ -2038,10 +2309,11 @@
       updated_at: p.updated_at || "",
       rev: Number(p.rev || 0),
     };
-    for (const f of ["title", "brand", "manufacturer", "description", "category",
-      "gpc_category", "size", "model", "color", "image_url", "currency",
-      "serving_size", "allergens", "ingredients", "nutriments"]) {
-      out[f] = p[f] === null || p[f] === undefined ? "" : String(p[f]);
+    for (const f of ["title", "brand", "vendor", "description", "category",
+      "gpc_category", "size", "image_url", "allergens", "ingredients", "nutriments"]) {
+      const raw = f === "vendor" && (p[f] === null || p[f] === undefined)
+        ? p.manufacturer : p[f];
+      out[f] = raw === null || raw === undefined ? "" : String(raw);
     }
     return out;
   }
@@ -2375,6 +2647,8 @@
       localStorage.removeItem(CACHE_KEY);
       localStorage.removeItem(OUTBOX_KEY);
       localStorage.removeItem("spoilage_identity_v1");
+      localStorage.removeItem(AUDIT_MARKS_KEY);
+      state.auditMarks = {};
       state.user = null;
       state.permissions = null;
       state.role = "readonly";
@@ -2410,6 +2684,21 @@
 
     el.auditBtn.addEventListener("click", () => setAuditMode(!state.auditMode));
     el.inventoryAuditBtn.addEventListener("click", () => setInventoryAuditMode(!state.inventoryAuditMode));
+    if (el.anomaliesBtn) el.anomaliesBtn.addEventListener("click", openAnomaliesModal);
+    if (el.anomaliesCloseBtn) el.anomaliesCloseBtn.addEventListener("click", closeModal);
+    if (el.anomaliesResetBtn) {
+      el.anomaliesResetBtn.addEventListener("click", () => {
+        resetAuditMarks(state.dbSlug);
+        renderAnomaliesModal();
+        render();
+        notice("Audit marks cleared for this database.");
+      });
+    }
+    if (el.mobileCardsBtn) el.mobileCardsBtn.addEventListener("click", () => setMobileView("cards"));
+    if (el.mobileTableBtn) el.mobileTableBtn.addEventListener("click", () => setMobileView("table"));
+    for (const inputEl of [el.pfShelf, el.pfBack, el.pfQuantity]) {
+      if (inputEl) inputEl.addEventListener("input", updateStockWarning);
+    }
     el.inventoryAuditSave.addEventListener("click", () => commitInventoryAudit("button"));
     el.inventoryAuditQty.addEventListener("keydown", (ev) => {
       if (!inventoryAudit) return;
@@ -2551,7 +2840,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal, el.anomaliesModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -2640,6 +2929,7 @@
         el.cameraScanBtn = null;
       }
     }
+    applyMobileView();
   }
 
   function openCameraScanner() {
@@ -2690,16 +2980,17 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
-      "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn",
+      "auditBtn", "inventoryAuditBtn", "anomaliesBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditLegend", "auditLegendCounts", "anomaliesModal", "anomaliesSummary", "anomaliesBody", "anomaliesTable", "anomaliesEmpty", "anomaliesResetBtn", "anomaliesCloseBtn",
+      "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn", "mobileViewToggle", "mobileCardsBtn", "mobileTableBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",
       "headRow", "entriesBody", "emptyState",
       "productModal", "productModalTitle", "productModalUpc", "productModalMeta",
-      "productForm", "pfTitle", "pfBrand", "pfManufacturer", "pfCategory",
-      "pfGpc", "pfSize", "pfModel", "pfColor", "pfImage", "pfServing",
-      "pfCurrency", "pfQuantity", "pfLowest", "pfHighest", "pfAllergens",
-      "pfDescription", "pfIngredients", "pfNutriments", "pfError",
+      "productForm", "pfTitle", "pfBrand", "pfVendor", "pfCategory",
+      "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfShelf", "pfBack",
+      "pfQuantity", "pfStockWarning", "pfAllergens", "pfDescription",
+      "pfIngredients", "pfNutriments", "pfError",
       "pfRelookupBtn", "pfCancelBtn", "pfSaveBtn",
       "newDbModal", "newDbForm", "newDbLabel", "newDbError", "newDbCancel",
       "manageDbModal", "manageDbList", "manageDbError", "manageDbClose",
@@ -2717,9 +3008,15 @@
 
   async function init() {
     cacheElements();
+    state.auditMarks = readLocal(AUDIT_MARKS_KEY, {});
+    if (!state.auditMarks || typeof state.auditMarks !== "object" || Array.isArray(state.auditMarks)) {
+      state.auditMarks = {};
+    }
+    state.mobileView = readLocal(MOBILE_VIEW_KEY, "cards") === "table" ? "table" : "cards";
     buildHeader();
     initMobileCamera();
     populateMobileSort();
+    applyMobileView();
     bindEvents();
     setAuditMode(false, false);
     setInventoryAuditMode(false, false);

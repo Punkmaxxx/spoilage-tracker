@@ -7,20 +7,26 @@ import {
 } from "../src/fields.js";
 
 test("normalizeFieldValue / valuesEqual handle prices, quantities and text", () => {
-  assert.equal(normalizeFieldValue("lowest_price", " 2.50 "), 2.5);
-  assert.equal(normalizeFieldValue("lowest_price", ""), null);
-  assert.equal(normalizeFieldValue("lowest_price", null), null);
+  assert.equal(normalizeFieldValue("srp", " 2.50 "), 2.5);
+  assert.equal(normalizeFieldValue("srp", ""), null);
+  assert.equal(normalizeFieldValue("srp", null), null);
+  assert.equal(normalizeFieldValue("shelf_stock", " 12 "), 12);
   assert.equal(normalizeFieldValue("quantity_on_hand", " 12 "), 12);
   assert.equal(normalizeFieldValue("title", "  Chips  "), "Chips");
-  assert.equal(valuesEqual("lowest_price", null, ""), true);
-  assert.equal(valuesEqual("lowest_price", 2.5, "2.50"), true);
-  assert.equal(valuesEqual("lowest_price", 2.5, 2.75), false);
+  assert.equal(valuesEqual("srp", null, ""), true);
+  assert.equal(valuesEqual("srp", 2.5, "2.50"), true);
+  assert.equal(valuesEqual("srp", 2.5, 2.75), false);
   assert.equal(valuesEqual("quantity_on_hand", 5, "5"), true);
   assert.equal(valuesEqual("quantity_on_hand", 5, 6), false);
+  assert.equal(valuesEqual("back_stock", 2, "2"), true);
   assert.equal(valuesEqual("title", "Chips", " Chips "), true);
   assert.equal(valuesEqual("title", "Chips", "Crackers"), false);
   assert.equal(valuesEqual("expiration_date", "2026-01-02", "2026-01-02"), true);
   assert.equal(fieldLabel("quantity_on_hand"), "Quantity on hand");
+  assert.equal(fieldLabel("vendor"), "Vendor");
+  assert.equal(fieldLabel("srp"), "SRP");
+  assert.equal(fieldLabel("cost"), "Cost");
+  assert.equal(fieldLabel("shelf_stock"), "Shelf stock");
   assert.equal(fieldLabel("brand"), "Brand");
   assert.equal(fieldLabel("expiration_date"), "Expiration date");
 });
@@ -36,12 +42,13 @@ test("parseFieldMeta tolerates missing/invalid JSON and non-objects", () => {
 
 test("changedUpdateFields only lists fields whose values actually changed", () => {
   const existing = {
-    title: "Old", brand: "Brand", quantity_on_hand: 5,
-    lowest_price: 2.5, highest_price: null, updated_at: "t0",
+    title: "Old", brand: "Brand", quantity_on_hand: 5, shelf_stock: 5,
+    back_stock: 0, srp: 2.5, cost: null, updated_at: "t0",
   };
   const updates = {
     title: " Old ", brand: "New Brand", quantity_on_hand: "5",
-    lowest_price: "2.50", highest_price: "", updated_at: "t1", rev: 9,
+    shelf_stock: "5", back_stock: "", srp: "2.50", cost: "",
+    updated_at: "t1", rev: 9,
   };
   assert.deepEqual(changedUpdateFields(existing, updates), ["brand"]);
 });
@@ -60,7 +67,7 @@ test("mergeFieldMeta stamps changed fields and preserves other metadata", () => 
 test("detectFieldConflicts flags only same-field edits changed since baseline", () => {
   const existing = {
     title: "Theirs Changed", brand: "Brand Old", quantity_on_hand: 8,
-    lowest_price: 3.5, updated_by: "Ira", updated_at: "t5",
+    srp: 3.5, shelf_stock: 8, back_stock: 0, updated_by: "Ira", updated_at: "t5",
   };
   const meta = {
     title: { by: "Boone", at: "t4", rev: 6 },
@@ -94,8 +101,8 @@ test("detectFieldConflicts flags only same-field edits changed since baseline", 
 
   // Same value as baseline (e.g. price formatting) -> no conflict.
   conflicts = detectFieldConflicts({
-    updates: { lowest_price: 3.5 },
-    baseFields: { lowest_price: "3.50" },
+    updates: { srp: 3.5 },
+    baseFields: { srp: "3.50" },
     existing, meta,
   });
   assert.deepEqual(conflicts, []);

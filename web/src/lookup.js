@@ -269,8 +269,8 @@ async function fetchJson(url, timeoutMs = 4500) {
 function offProvider(source, host) {
   return async (code) => {
     const fields = [
-      "product_name", "product_name_en", "brands", "quantity", "serving_size",
-      "serving_quantity", "categories", "categories_tags", "generic_name",
+      "product_name", "product_name_en", "brands", "quantity",
+      "serving_quantity", "manufacturing_places", "categories", "categories_tags", "generic_name",
       "image_url", "allergens", "ingredients_text", "nutriments", "code",
     ].join(",");
     const url = `https://${host}/api/v2/product/${encodeURIComponent(code)}.json?fields=${fields}`;
@@ -289,24 +289,19 @@ function offProvider(source, host) {
     if (p.nutriments && typeof p.nutriments === "object" && Object.keys(p.nutriments).length) {
       nutrim = JSON.stringify(p.nutriments);
     }
-    let serving = p.serving_size || (p.serving_quantity ? `${p.serving_quantity} g` : "");
     return {
       source,
       info: {
         title,
         brand: normalizeBrand(brands[0] || ""),
-        manufacturer: p.manufacturing_places || "",
+        vendor: p.manufacturing_places || "",
         description: p.generic_name || "",
         _raw_category: rawCat,
         size: p.quantity ? toEnglishMeasures(String(p.quantity), true) : "",
-        serving_size: serving ? toEnglishMeasures(String(serving)) : "",
         allergens: p.allergens || "",
         ingredients: p.ingredients_text || "",
         image_url: p.image_front_url || p.image_url || "",
         nutriments: nutrim,
-        lowest_price: null,
-        highest_price: null,
-        currency: "",
       },
     };
   };
@@ -317,17 +312,6 @@ async function upcItemDbProvider(code) {
     `https://api.upcitemdb.com/prod/trial/lookup?upc=${encodeURIComponent(code)}`);
   const item = data && Array.isArray(data.items) ? data.items[0] : null;
   if (!item || !item.title) return null;
-  const offers = Array.isArray(item.offers) ? item.offers : [];
-  const prices = offers.map((o) => Number(o.price)).filter((n) => Number.isFinite(n) && n > 0);
-  let lowest = null;
-  let highest = null;
-  if (prices.length) {
-    lowest = Math.min(...prices);
-    highest = Math.max(...prices);
-  } else if (Number.isFinite(Number(item.lowest_recorded_price))) {
-    lowest = Number(item.lowest_recorded_price);
-    highest = Number(item.highest_recorded_price) || lowest;
-  }
   const images = Array.isArray(item.images) ? item.images : [];
   const rawCat = Array.isArray(item.category_path)
     ? item.category_path.join(" > ") : (item.category || "");
@@ -337,18 +321,14 @@ async function upcItemDbProvider(code) {
     info: {
       title: item.title || "",
       brand: normalizeBrand(item.brand || ""),
-      manufacturer: item.manufacturer || "",
+      vendor: item.manufacturer || "",
       description: item.description || "",
       _raw_category: rawCat,
       size: sizeMatch ? toEnglishMeasures(sizeMatch[1], true) : "",
-      serving_size: "",
       allergens: "",
       ingredients: "",
       image_url: images[0] || "",
       nutriments: "",
-      lowest_price: lowest,
-      highest_price: highest,
-      currency: offers[0] && offers[0].currency ? offers[0].currency : "",
     },
   };
 }
@@ -366,18 +346,14 @@ async function openLibraryProvider(code) {
     info: {
       title: data.title,
       brand: normalizeBrand(publishers[0] || ""),
-      manufacturer: "",
+      vendor: "",
       description: "",
       _raw_category: "Books",
       size: pages ? `${pages} pages` : "",
-      serving_size: "",
       allergens: "",
       ingredients: "",
       image_url: coverId > 0 ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg` : "",
       nutriments: "",
-      lowest_price: null,
-      highest_price: null,
-      currency: "",
     },
   };
 }
@@ -401,7 +377,6 @@ export async function lookupProduct(code, categories) {
       if (res && res.info && res.info.title) {
         const info = { ...res.info };
         if (info.size) info.size = toEnglishMeasures(String(info.size), true);
-        if (info.serving_size) info.serving_size = toEnglishMeasures(String(info.serving_size));
         info.category = inferCategory(
           info._raw_category || "", info.title || "", info.brand || "",
           info.description || "", categories);

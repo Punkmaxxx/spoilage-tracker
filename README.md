@@ -132,17 +132,28 @@ One Cloudflare Worker + D1 backend now serves both apps:
   buttons.
 - **`/inventory/`** — Barcode Inventory web UI: labeled databases, scanner ->
   immediate placeholder save + per-database persistent lookup queue ->
-  online enrichment + category inference -> quantity, product details editor,
+  online enrichment + category inference -> quantity, **SRP / Cost / Vendor**
+  product fields (main table shows SRP, Cost, Qty; legacy color/currency/
+  model/highest-price/manufacturer fields removed), **shelf stock + back
+  stock** split with an edit-window recount warning when they do not add up
+  to **quantity on hand**, product details editor,
   category presets, inline category dropdown in each table row, **Audit
   catalog toggle** (ignore existing UPCs with no qty/lookup change; add new
-  UPCs once), **Audit inventory toggle** (per-item units-on-hand popup,
+  UPCs once; newly added rows highlight **green**, unscanned catalog rows
+  highlight **amber**, only in Audit catalog, plus an **Anomalies** button
+  listing only new + missing items with reset-marks), **Audit inventory
+  toggle** (per-item units-on-hand popup,
   prefilled absolute stock, Enter or 5-second auto-save, scan next UPC to save
   and advance), **Sync Data modal** (add local new items to cloud, bring cloud
   new items into local, merge both ways additive-only, or wipe local backup
   and refresh from cloud), multi-select checkboxes + Shift/Ctrl-click range +
   select-all and admin **↻ Re-lookup selected** (bulk sequential re-lookup) /
   bulk Delete selected, database management (new/rename/copy/clear/delete),
-  export. Audit buttons sit on their own row below the database selector; Sync
+  export. On phones the product list uses **compact cards** (essentials in
+  three tight rows) with a **Cards / Table** toggle; **Table mode** is a
+  read-only horizontally + vertically scrollable table with all columns and
+  heading-click sorting only (no row editing, inline selects, checkboxes, or
+  toolbar edits). Audit buttons sit on their own row below the database selector; Sync
   Data is on the top toolbar row. Switching/creating databases never drops a
   lookup backlog; audit modes stay active across database switches.
   **Multi-user rule:** the whole system (inventory + spoilage + D1) is meant
@@ -211,9 +222,16 @@ the sync design.
   scan card with segmented mode toggle, large full-width blue **Scan with
   camera** button, manual input + Enter row, search + mobile sort bar, stacked
   two-column card list instead of the wide table (status/time/product/brand/
-  stock/location/source/UPC + inline category select in inventory), and a
-  fixed bottom action bar with horizontally scrollable thumb-friendly
-  actions (desktop still has the toolbar). Modals become bottom sheets with
+  stock/location/source/UPC + inline category select in spoilage/inventory),
+  and a fixed bottom action bar with horizontally scrollable thumb-friendly
+  actions (desktop still has the toolbar). Inventory cards are compact
+  3-row cards showing Status, Product, Brand, Size, Category, Qty, SRP and
+  Cost so more products fit on screen; UPC and Last scanned remain visible in
+  the mobile **Table** view. Inventory also has a **Cards / Table** toggle in
+  the sort row: Table mode shows a read-only scrollable table (horizontal and
+  vertical) with every column and heading-click sorting, while hiding row
+  editing, inline selects, checkboxes, and add/edit toolbar controls.
+  Modals become bottom sheets with
   single-column fields and 16px inputs (prevents iOS zoom); safe-area padding
   for notches/home indicators; login card and audit/DB controls are
   phone-sized. `apple-mobile-web-app-*`/viewport-fit meta tags added.

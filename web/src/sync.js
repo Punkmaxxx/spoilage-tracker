@@ -23,11 +23,11 @@ export async function handleSyncChanges(env, url) {
 }
 
 const PRODUCT_COLS = [
-  "db_slug", "upc", "title", "brand", "manufacturer", "description", "category",
-  "gpc_category", "size", "model", "color", "image_url", "lowest_price",
-  "highest_price", "currency", "serving_size", "allergens", "ingredients",
-  "nutriments", "lookup_status", "lookup_sources", "quantity_on_hand",
-  "last_scanned_at", "created_at", "updated_at", "rev", "deleted",
+  "db_slug", "upc", "title", "brand", "vendor", "description", "category",
+  "gpc_category", "size", "image_url", "srp", "cost", "shelf_stock",
+  "back_stock", "allergens", "ingredients", "nutriments", "lookup_status",
+  "lookup_sources", "quantity_on_hand", "last_scanned_at", "created_at",
+  "updated_at", "rev", "deleted",
 ];
 
 async function runBatch(env, stmts, size = 80) {
@@ -100,15 +100,26 @@ export async function handleSyncInventory(request, env, auth = null) {
   };
   const rows = clean.map((p) => {
     const nowStamp = now;
+    const qty = Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0));
+    const shelfRaw = p.shelf_stock;
+    const shelf = shelfRaw === null || shelfRaw === undefined ? qty
+      : Math.max(0, Math.trunc(Number(shelfRaw) || 0));
+    const backRaw = p.back_stock;
+    const back = backRaw === null || backRaw === undefined ? 0
+      : Math.max(0, Math.trunc(Number(backRaw) || 0));
+    const srp = p.srp !== undefined && p.srp !== null && p.srp !== ""
+      ? p.srp : (p.highest_price !== undefined && p.highest_price !== null
+        ? p.highest_price : p.lowest_price);
+    const vendor = p.vendor !== undefined && p.vendor !== null && p.vendor !== ""
+      ? p.vendor : p.manufacturer;
     return [
       p.db_slug, p.upc,
-      text(p.title), text(p.brand), text(p.manufacturer), text(p.description),
-      text(p.category), text(p.gpc_category), text(p.size), text(p.model),
-      text(p.color), text(p.image_url), numOrNull(p.lowest_price),
-      numOrNull(p.highest_price), text(p.currency), text(p.serving_size),
+      text(p.title), text(p.brand), text(vendor), text(p.description),
+      text(p.category), text(p.gpc_category), text(p.size),
+      text(p.image_url), numOrNull(srp), numOrNull(p.cost), shelf, back,
       text(p.allergens), text(p.ingredients), text(p.nutriments),
       text(p.lookup_status || "not_found"), text(p.lookup_sources),
-      Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0)),
+      qty,
       text(p.last_scanned_at), text(p.created_at) || nowStamp,
       text(p.updated_at) || nowStamp, 0, p.deleted ? 1 : 0,
     ];
@@ -252,18 +263,31 @@ export async function handleSyncInventoryAdd(request, env, auth = null) {
     const n = Number(v);
     return Number.isFinite(n) ? n : null;
   };
-  const rows = clean.map((p) => [
-    p.db_slug, p.upc,
-    text(p.title), text(p.brand), text(p.manufacturer), text(p.description),
-    text(p.category), text(p.gpc_category), text(p.size), text(p.model),
-    text(p.color), text(p.image_url), numOrNull(p.lowest_price),
-    numOrNull(p.highest_price), text(p.currency), text(p.serving_size),
-    text(p.allergens), text(p.ingredients), text(p.nutriments),
-    text(p.lookup_status || "not_found"), text(p.lookup_sources),
-    Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0)),
-    text(p.last_scanned_at), text(p.created_at) || now,
-    text(p.updated_at) || now, 0, 0,
-  ]);
+  const rows = clean.map((p) => {
+    const qty = Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0));
+    const shelfRaw = p.shelf_stock;
+    const shelf = shelfRaw === null || shelfRaw === undefined ? qty
+      : Math.max(0, Math.trunc(Number(shelfRaw) || 0));
+    const backRaw = p.back_stock;
+    const back = backRaw === null || backRaw === undefined ? 0
+      : Math.max(0, Math.trunc(Number(backRaw) || 0));
+    const srp = p.srp !== undefined && p.srp !== null && p.srp !== ""
+      ? p.srp : (p.highest_price !== undefined && p.highest_price !== null
+        ? p.highest_price : p.lowest_price);
+    const vendor = p.vendor !== undefined && p.vendor !== null && p.vendor !== ""
+      ? p.vendor : p.manufacturer;
+    return [
+      p.db_slug, p.upc,
+      text(p.title), text(p.brand), text(vendor), text(p.description),
+      text(p.category), text(p.gpc_category), text(p.size),
+      text(p.image_url), numOrNull(srp), numOrNull(p.cost), shelf, back,
+      text(p.allergens), text(p.ingredients), text(p.nutriments),
+      text(p.lookup_status || "not_found"), text(p.lookup_sources),
+      qty,
+      text(p.last_scanned_at), text(p.created_at) || now,
+      text(p.updated_at) || now, 0, 0,
+    ];
+  });
   let added = 0;
   for (let i = 0; i < rows.length; i += 80) {
     const chunk = rows.slice(i, i + 80);

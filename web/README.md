@@ -6,7 +6,7 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
 | `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email; mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, Audit catalog & Audit inventory modes (own toolbar row), Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; mobile card/bottom-sheet layout |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, SRP/Cost/Vendor fields + shelf/back stock split with recount warning, Audit catalog (green new / amber unscanned rows) & Audit inventory modes (own toolbar row), Anomalies popup, Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; compact mobile cards + read-only scrollable Table mode |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -18,7 +18,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | Table / view | Purpose |
 |---|---|
 | `inventory_databases` | labeled aisle databases (slug, label, sort_order, rev, deleted) |
-| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, manufacturer, description, category, gpc_category, size, model, color, image_url, prices, currency, serving_size, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
+| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, vendor, description, category, gpc_category, size, image_url, srp, cost, shelf_stock, back_stock, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
 | `inventory_categories` | 60 preset categories plus custom additions |
 | `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
 | `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata, `location` shelf/backstock, `entry_mode` delivery/inventory, `thrown_away` units thrown away, `client_key` stable desktop↔D1 sync id; remaining = quantity - thrown_away) |
@@ -94,6 +94,53 @@ independently. Browser-verified: checkboxes + Ctrl/Shift range selection,
 select-all, admin bulk Re-lookup of 2 selected products with sequential calls
 and refreshed rows, and mobile card layout checkboxes/toolbar.
 
+**Product fields, stock split, audit highlights, Anomalies, mobile compact/Table mode (2026-12-19):**
+- **Product model:** `vendor` replaces `manufacturer`; numeric `srp` (SRP)
+  and `cost` (Cost) are first-class fields; `shelf_stock` and `back_stock`
+  replace `lowest_price` and `serving_size`; `color`, `currency`, `model`,
+  `highest_price` are removed. Main table columns are now Status, UPC/EAN,
+  Product, Brand, Category, Size, SRP, Cost, Qty, Last scanned (sorting applies
+  to SRP/Cost/qty too). Migration `0008_product_fields.sql` renames/adds
+  columns and migrates old values (`manufacturer`→`vendor`, old
+  `highest_price`/`lowest_price`→`srp`, old total→`shelf_stock`, `back_stock`
+  0), dropping the legacy columns after a pre-migration D1 backup export
+  (`scratch/prod-backup/pre-0008.sql` at apply time). Desktop
+  `inventory_db.py` makes a one-time `backups/<stem>-pre-fields.db` before
+  migrating local SQLite files.
+- **Stock split warning:** shelf + back stock should always equal quantity on
+  hand. Both desktop product details and the web edit window show a
+  `⚠ Stock needs to be rechecked…` recount warning whenever they differ
+  (including invalid/negative values), telling staff to do a product recount;
+  it updates live as shelf/back/qty fields are typed. Stock edits validate
+  numeric SRP/Cost and whole-number stock. Audit inventory absolute counts
+  preserve back stock and put the remainder on the shelf.
+- **Audit catalog highlights + Anomalies:** while Audit catalog is active,
+  rows for products newly added by that audit are green (`audit-new-row`) and
+  existing products not yet scanned are amber (`audit-missing-row`); scanned
+  existing products stay normal, and both modes hide highlights. Marks are
+  stored per database in `localStorage` (`inventory_audit_marks_v1`), live only
+  in Audit catalog, and clear on logout or via the Anomalies popup's
+  **Reset audit marks** button. The toolbar **Anomalies** button opens
+  `#anomaliesModal`, listing only new and missing items with their UPC, title,
+  brand and qty, and an empty-state hint when there are none.
+- **Mobile:** inventory cards are tighter 3-row cards (Status, Product, Qty |
+  Brand, Size | Category select, SRP, Cost) hiding UPC/Last scanned so more
+  products fit per screen. New **Cards / Table** toggle in the sort row
+  persists the chosen view (`inventory_mobile_view_v1`). Table mode is a
+  read-only scrollable table (all 10 columns, sticky headings, heading-click
+  sorting) with row edit, inline category selects, selection checkboxes and
+  add/edit toolbar controls hidden; row double-click does not open the editor.
+- **Verification:** local mobile 390×844 browser run showed compact cards
+  (~69–81px tall), Table mode horizontal scroll 645px vs 364px viewport,
+  sort-by-Cost reordered rows, zero CSP violations; desktop browser verified
+  SRP/Cost/Vendor persistence, 0+0 ≠ 2 recount warning, repaired 2+0 = 2 save,
+  green new / amber unscanned highlighting, Anomalies listing and reset,
+  mode-off removal of highlights; desktop GUI Xvfb run verified new table
+  headings/columns and audit tags; migration applied to local + production D1
+  with production counts intact (1,200 active products, qty 1,220, shelf
+  1,220, back 0, SRP migrated 162), Worker deployed `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`.
+  Tests: `npm test` 33/33, `test_inventory` 110/110, `test_spoilage` 32/32.
+
 Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
 Pet Food Facts -> Open Products Facts -> UPCitemdb trial -> Open Library
 (ISBN-13). English measure conversion, brand normalization, and the
@@ -125,7 +172,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v12` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v13` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -338,10 +385,12 @@ local backup uploader).
   `migrations/0006_stage_one_improvements.sql` adds `expirations.location`
   (default backstock), `expirations.entry_mode` (default delivery), and
   `report_recipients`; `migrations/0007_thrown_away.sql` adds
-  `expirations.thrown_away INTEGER NOT NULL DEFAULT 0`.
+  `expirations.thrown_away INTEGER NOT NULL DEFAULT 0`;
+  `migrations/0008_product_fields.sql` converts `inventory_products` to
+  vendor/srp/cost/shelf_stock/back_stock and drops legacy fields.
   Production D1 has no `d1_migrations` table; apply files with `wrangler d1
   execute spoilage-tracker-db --remote --file=migrations/0004...`, `.../0005...`,
-  `.../0006...` and `.../0007...` (local too if dev schema pre-exists). User seed rows are
+  `.../0006...`, `.../0007...` and `.../0008...` (local too if dev schema pre-exists). User seed rows are
   inserted separately (never commit password hashes/temp passwords).
 - **API additions:** `POST /api/change-password`, `GET /api/activity`,
   `GET /api/users` (admin). Protected `/api/users` returns public fields only.
@@ -460,7 +509,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
   skipped so the keyboard does not pop over the camera CTA; manual field still
   works via tap/scan. Desktop CSS is untouched.
-- **Service worker:** shell cache `spoiled-rotten-shell-v12` pre-caches
+- **Service worker:** shell cache `spoiled-rotten-shell-v13` pre-caches
   `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
@@ -478,7 +527,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v12`
+  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v13`
   with **network-first** fetch so online devices always pick up new shell
   assets immediately after a deploy, cache as offline fallback; also caches
   the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
@@ -529,13 +578,13 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v12`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v13`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
 | `tests/` | Node test suite (`npm test`, 33 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs` |
-| `migrations/0001_init.sql` ... `0007_thrown_away.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
+| `migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
@@ -553,6 +602,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0004_user
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_field_conflicts_device_labels.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thrown_away.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0008_product_fields.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
