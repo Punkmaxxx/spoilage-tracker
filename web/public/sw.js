@@ -1,5 +1,5 @@
 // Spoiled Rotten service worker — caches the app shell so both apps can open offline.
-const CACHE_NAME = "spoiled-rotten-shell-v14";
+const CACHE_NAME = "spoiled-rotten-shell-v15";
 const SHELL = [
   "/",
   "/landing.css",
@@ -14,6 +14,8 @@ const SHELL = [
   "/inventory/",
   "/inventory/style.css",
   "/inventory/app.js",
+  "/co-pos/",
+  "/co-pos/style.css",
 ];
 
 self.addEventListener("install", (event) => {

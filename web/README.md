@@ -186,7 +186,7 @@ and refreshed rows, and mobile card layout checkboxes/toolbar.
   browser UI dialogs for both apps; desktop dialogs under Xvfb; migration 0009
   applied to local + production D1 (backup before apply), 0 history rows and
   1,200 active products / 16 active expirations retained.
-  Tests: `npm test` **41/41**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
+  Tests: `npm test` **49/49**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
 
 **Code audit hardening (2026-12-19):** session cookies are now `v3` and bound
 to the user's current credential (named-user PBKDF2 hash+salt, or the legacy
@@ -240,7 +240,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v13` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v15` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -463,6 +463,45 @@ local backup uploader).
 - **API additions:** `POST /api/change-password`, `GET /api/activity`,
   `GET /api/users` (admin). Protected `/api/users` returns public fields only.
 
+## CoPOS area — simulator & bridge (`/co-pos`)
+
+The CoPOS tools have their own area on the domain, sharing the same login cookie, roles, CSP and D1 database as `/spoilage/` and `/inventory/`:
+
+| URL | What it is |
+|---|---|
+| `/co-pos/` | Static portal linking both apps (pre-cached with the shell as part of v15). Linked from the home landing page and the Spoilage/Inventory nav bars. |
+| `/co-pos/sim/` | Blue-screen clean-room **CoPOS simulator** as a web app (`public/co-pos/sim/index.html`, `app.js`, `style.css`). |
+| `/co-pos/bridge/` | **CoPOS Bridge** web app (`public/co-pos/bridge/index.html`, `app.js`, `style.css`): cloud inventory → CoPOS files and CoPOS files → cloud inventory. |
+
+The static shells and their JS modules are served by Workers Assets; every `/api/copos/*` route is behind the normal session auth (`GET /api/session`, `/api/login`, role permissions). Read-only accounts can browse/preview/export; writes require `canWriteInventory`; deleting items/categories/locations and store constants require admin (`canManageDatabases` / `canDeleteInventory`). Browser JS and Node tests share the codec code in `public/co-pos/lib/`:
+
+| File | Purpose |
+|---|---|
+| `public/co-pos/lib/format.js` | CoPOS column specs/preambles, cell/date/number/GTIN cleanup, TSV writer, text parsers (categories, pricing, counts, locations), `detectTextKind`, category auto-mapping, catalog normalization/dedupe, `buildCoposExport` (ITMCAT/ITEMS###/IPTMP###/manifest). |
+| `public/co-pos/lib/plan.js` | `ITEM_TEMPLATE` row parsing, normalized CoPOS items, field/heading selection (`FIELD_SPECS`/`resolveFieldSelection`), `buildImportPlan` (matched/new/conflicts/duplicates), `compareCounts`, `tlogSummary`. |
+| `public/co-pos/lib/xlsx.js`, `zip.js` | Stdlib browser/Node ZIP reader + CoPOS 4.1 Item Database `.xlsx` reader (shared strings, streaming sheet parse, Excel serial dates, dirty flags, apostrophe handling, extra headers) and store-only ZIP writer for downloads. |
+| `public/co-pos/auth.js` | Shared login/session UI for `/co-pos` pages (same `/api/session` cookie; role labels; must-change-password flow; logout). |
+
+### Web simulator (`/co-pos/sim/`)
+
+- **Screens:** `1 Register` (sale/return, sale-price windows, member discount, 7% default tax, cash/card, persistent sales headers/lines, receipt preview), `3 Reports` (recap/dept/top/valuation with date range), `4.1 Items`, `4.2 Categories`, `4.6 Locations`, `6.1.2 Periodic Counts`, `8.1 Price &amp; Sale Editor`, `8.2 Margin Calculator`, `9.1 Store Constants`, `9.8 Status/Valuation`, `10.6 Import/Export`, `11 Help`. Prompt (`Job =>:` / `Option =>:`) accepts option numbers; `Esc` closes dialogs or goes back one menu level.
+- **SOURCE bar:** `CoPOS database` (cloud D1 `copos_*` tables, writable by role) or `App database (READ-ONLY)` (live derived CoPOS view over the cloud Barcode Inventory catalog via `src/copos_app_source.js`: category/brand codes derived, dept 1, SRP/cost/QOH from `inventory_products`; deduped by canonical GTIN, no writes). Read-only accounts get disabled write controls and read-only editor dialogs.
+- **Tables:** Items is server-side paged (100 rows) with server-side search and clickable headings (▲/▼, numeric-aware, blanks last; sort/search apply to the whole database, not just the rendered page). Categories/Locations sort client-side the same way. Double-click or Edit opens the full CoPOS item editor; item/category/location deletes confirm first; deletes refuse items with sales history and categories/locations still in use.
+- **Imports (10.6):** export buttons download `ITEMS001.TXT`, `ITMCAT.TXT`, `IPTMP001.TXT` or `INYYYYMM.TXT` (CoPOS mode only). File upload auto-detects and parses in the browser: CoPOS 4.1 Item Database `.xlsx`/`.xlsm` (full snapshot, blanks applied, auto-created categories, dirty `Y1/Y2/Y3`, `UNFI`, blank QOH/shelf tags preserved), `ITEMS###.TXT` template (non-empty cells update only), `ITMCAT.TXT`, `IPTMP###.TXT` pricing, `INYYYYMM.TXT` counts. Large files/chunks are posted to `POST /api/copos/sim/import/{rows,categories,counts}` (≤400 rows per batch) and log progress. `.xls` is refused (save as .xlsx).
+- **Web limits:** no TLOG/sale-file/movement/location import, no merge-items screen, no backup download; one store tax rate for all taxable classes; app source has no locations/cost/sales. CoPOS simulator data is cloud D1-backed (no local SQLite file).
+- **API routes:** `GET /api/copos/sim/{state,items,categories,locations,counts,report,export}`, `GET|POST /api/copos/sim/items`, `POST /api/copos/sim/items` (save/rename), `GET|DELETE /api/copos/sim/items/:code`, `POST /api/copos/sim/categories`, `DELETE /api/copos/sim/categories/:code`, `POST /api/copos/sim/locations`, `DELETE /api/copos/sim/locations/:code`, `POST /api/copos/sim/{meta,count,sale}`, `POST /api/copos/sim/import/{rows,categories,counts}`. `source=app` is accepted on read/export/report routes.
+
+### Web bridge (`/co-pos/bridge/`)
+
+- **Export → CoPOS:** pick any subset of cloud inventory databases (`GET /api/copos/bridge/catalog`, same D1 catalog as `/inventory/`); duplicates across DBs merge (stock &gt; 0, priced, titled, DB order). Editable category mapping table (code ≤8, description ≤30, dept, food, random weight, margin; deterministic auto codes, overrides saved in this browser's `localStorage` `copos_bridge_mapping_v1`); file prefix and pricing toggle. `Generate CoPOS files` builds ITMCAT/ITEMS###/IPTMP###/manifest in memory with a summary, warning/note list, per-file downloads and ZIP (`public/co-pos/lib/zip.js`). Inputs changed after generation invalidate the old result.
+- **Import ← CoPOS:** browser-parsed `.xlsx` (CoPOS 4.1 export), `ITEMS###.TXT`, `IPTMP###.TXT` (converted to price rows), `ITMCAT.TXT` (reference only), counts (`INYYYYMM.TXT`), plus location file reference. Items import shows field checkboxes (Title, Brand, Category, Size, Price, Qty) with `All fields` / `Prices only`, safety options (overwrite differing fields, overwrite quantities — only when Qty selected, do not create new items), and target database (existing DB or new label). `Preview import plan` runs `buildImportPlan` locally against the catalog and lists matched/new/conflicts/duplicate CoPOS rows with fill/conflict details **before** any write. `Apply import` posts batches (≤400) to `POST /api/copos/bridge/import`, which re-plans against fresh D1 state and applies only selected fields through the safe field-update metadata (`changedUpdateFields` / `mergeFieldMeta`, per-row safety, no silent overwrite unless overwrite enabled). Counts compare (`compareCounts` picks the best stocked row per canonical GTIN, matching the apply path) then apply in batches to `POST /api/copos/bridge/import/counts`: matched rows set counted quantity preserving shelf/back split (back = min(old back, counted), shelf = remainder); unknown codes and new items are skipped/listed. Stats include target slug/label and created-DB flag; all writes are attributed in the activity log.
+- **Web bridge limits:** TLOG/sale-file/movement import, category writes back to inventory, and live CoPOS terminal connection are not implemented; counts apply only to existing matched rows; creating a brand-new target database requires admin permission (enforced server-side). The desktop `copos-bridge` remains the local SQLite/CoPOS-file path.
+- **API routes:** `GET /api/copos/bridge/catalog`, `POST /api/copos/bridge/import`, `POST /api/copos/bridge/import/counts`.
+
+`migrations/0010_copos.sql` creates the simulator tables (no data seeded): `copos_items` (73 template columns mirroring `copos-sim` minus `old_code`, with `rev`, timestamps, indices), `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, and `copos_meta` (`store_name`, `tax_rate=7.0`, `member_discount_rate=10.0`, `next_category_int`, `rev`). Import the store's terminal export into the simulator via `10.6` (or `POST /api/copos/sim/import/rows` batches) — the local 18,511-row `databasedec2026.xlsx` is not committed and no production CoPOS data is seeded by the migration.
+
+**Deployed 2026-12-19:** Worker version `effb0d5a-2296-4160-bdc4-cdb6eab6ca94`. Migration `0010_copos.sql` was applied to production D1 (`spoilage-tracker-db`): all seven `copos_*` tables exist with `copos_meta` defaults (`tax_rate=7.0`, `member_discount_rate=10.0`, empty item/category/location/count/sales tables waiting for the first import). Live checks passed for `/`, `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/`, all new JS/CSS/lib assets (200), the home CoPOS card and Spoilage/Inventory nav links, shell cache `spoiled-rotten-shell-v15` (now including `/co-pos/` + CSS), security headers/CSP, and unauthenticated `/api/copos/*` returning 401. Authenticated simulator/bridge flows were verified end-to-end against a disposable local D1 (login, all simulator screens, register sale with sale price + tax, TXT/ITMCAT/XLSX imports, source switch, bridge export/ZIP, price-only overwrite, new target DB creation, counts preview/apply).
+
 ## Sync Data and multi-user operation
 
 **Layout:** top toolbar row = Database selector, `+ New database`,
@@ -577,7 +616,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
   skipped so the keyboard does not pop over the camera CTA; manual field still
   works via tap/scan. Desktop CSS is untouched.
-- **Service worker:** shell cache `spoiled-rotten-shell-v13` pre-caches
+- **Service worker:** shell cache `spoiled-rotten-shell-v15` pre-caches
   `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
@@ -595,7 +634,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/`, CSS/JS; shell cache `spoiled-rotten-shell-v13`
+  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v15`
   with **network-first** fetch so online devices always pick up new shell
   assets immediately after a deploy, cache as offline fallback; also caches
   the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
@@ -647,13 +686,17 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v14`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
+| `src/copos_sim.js` | CoPOS simulator API on D1 (`copos_*` tables): state, items CRUD/sort/search, categories/locations CRUD, meta, counts, sale/return, reports, exports, chunked imports; read-only app source support |
+| `src/copos_bridge.js` | CoPOS bridge API: cloud inventory catalog (`GET /api/copos/bridge/catalog`), field-selective safe item import (batch re-plan, field metadata, new-target creation permission), counts apply preserving shelf/back split |
+| `src/copos_app_source.js` | Read-only derived CoPOS view over cloud `inventory_products` / `inventory_databases` for simulator SOURCE=app |
+| `public/co-pos/` | Portal (`index.html`, `style.css`, `auth.js`), simulator (`sim/`), bridge (`bridge/`), shared stdlib browser codecs (`lib/format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v15`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 41 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs` |
-| `migrations/0001_init.sql` ... `0009_edit_history.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history` |
+| `tests/` | Node test suite (`npm test`, 49 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs`, `copos.test.mjs` (+ `tests/fixtures/copos-itemdb.xlsx` synthetic CoPOS 4.1 workbook) |
+| `migrations/0001_init.sql` ... `0010_copos.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history`/CoPOS simulator tables (`copos_items`, `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, `copos_meta`) |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
@@ -673,6 +716,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stag
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thrown_away.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0008_product_fields.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0009_edit_history.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0010_copos.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
@@ -708,7 +752,7 @@ vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (41 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (49 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -725,6 +769,18 @@ Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
 copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`),
 and per-user undo history helpers (`history.test.mjs`: username scoping,
 record/prune, last-4 listing, app/scope validation, snapshot parsing).
+`copos.test.mjs` covers the shared CoPOS codecs: reciprocal ITMCAT/ITEMS/IPTMP
+export + duplicate GTIN merge, auto category code length/uniqueness, heading
+field selection, import plan matches/conflicts/new fills/duplicate CoPOS rows,
+count comparison/variances (best-stocked duplicate chosen), counts/pricing text
+parsers, `.xlsx` parsing of the synthetic fixture (headers, serial dates,
+dirty `Y2`/`Y3`/`UNFI`, apostrophes, blank QOH, extra headers) and ZIP
+round-trip. Browser verification (local wrangler dev + disposable D1) exercised
+the shared login, simulator main menu/prompt/Esc, item list sorting/search,
+item/category/location editors, CoPOS ↔ App read-only source switch, register
+sale with sale price + tax, reports, pricing editor, constants, counts, CoPOS
+export download, TXT/ITMCAT/XLSX import, and the bridge export generation/ZIP,
+import plan, prices-only overwrite, counts preview/apply and downloads.
 Python desktop suites live in the sibling repos (`python3 -m unittest
 test_spoilage` → 35 tests incl. cloud sync push/pull/conflict/tombstone/guard
 and undo history + restore payload/pending; `barcode-inventory`

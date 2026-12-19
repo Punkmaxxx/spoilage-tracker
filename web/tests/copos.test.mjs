@@ -1,0 +1,237 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import * as fmt from "../public/co-pos/lib/format.js";
+import * as plan from "../public/co-pos/lib/plan.js";
+import { parseCoposItemXlsx } from "../public/co-pos/lib/xlsx.js";
+import { makeZip, readZipEntries } from "../public/co-pos/lib/zip.js";
+
+const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
+
+function makeCatalog() {
+  return {
+    databases: [
+      { slug: "a", label: "A", sort_order: 0, count: 3, units: 16 },
+      { slug: "b", label: "B", sort_order: 1, count: 2, units: 4 },
+    ],
+    categories: ["BREAKFAST CEREAL", "CHEESE", "SNACKS"],
+    products: [
+      {
+        db_slug: "a", source_db: "A", upc: "012000161001", title: "Cheerios Original",
+        brand: "General Mills", category: "BREAKFAST CEREAL", size: "12 OZ",
+        srp: 5.99, cost: 3.25, shelf_stock: 6, back_stock: 4, quantity_on_hand: 10,
+        created_at: "2026-12-18T00:00:00Z", rev: 1,
+      },
+      {
+        db_slug: "b", source_db: "B", upc: "012000161001", title: "Cheerios Duplicate",
+        brand: "General Mills", category: "BREAKFAST CEREAL", size: "12 OZ",
+        srp: 5.99, cost: 3.25, shelf_stock: 0, back_stock: 0, quantity_on_hand: 0,
+        created_at: "2026-12-18T00:00:00Z", rev: 1,
+      },
+      {
+        db_slug: "a", source_db: "A", upc: "013562143771", title: "Organic Cheddar Bunnies",
+        brand: "Annie's", category: "CHEESE", size: "6 OZ",
+        srp: 4.49, cost: 2.4, shelf_stock: 2, back_stock: 0, quantity_on_hand: 2,
+        created_at: "2026-12-18T00:00:00Z", rev: 1,
+      },
+      {
+        db_slug: "a", source_db: "A", upc: "036000291452", title: "New Snack Bar",
+        brand: "Snack Co", category: "SNACKS", size: "1 CT",
+        srp: 1.99, cost: 0.9, shelf_stock: 4, back_stock: 0, quantity_on_hand: 4,
+        created_at: "2026-12-18T00:00:00Z", rev: 1,
+      },
+      {
+        db_slug: "b", source_db: "B", upc: "036000291452", title: "New Snack Bar B",
+        brand: "Snack Co", category: "SNACKS", size: "1 CT",
+        srp: 1.99, cost: 0.9, shelf_stock: 0, back_stock: 0, quantity_on_hand: 0,
+        created_at: "2026-12-18T00:00:00Z", rev: 1,
+      },
+    ],
+  };
+}
+
+test("buildCoposExport writes reciprocal ITMCAT/ITEMS/IPTMP/manifest and merges duplicate GTINs", () => {
+  const built = fmt.buildCoposExport(makeCatalog(), { categories: {} }, {
+    databases: ["a", "b"], prefix: "001", write_pricing: true,
+  });
+  assert.equal(built.summary.local_rows, 5);
+  assert.equal(built.summary.items, 3);
+  assert.equal(built.summary.categories, 3);
+  assert.equal(built.summary.pricing_rows, 3);
+  assert.equal(built.summary.duplicates_merged, 2);
+  assert.equal(built.files.items.name, "ITEMS001.TXT");
+  assert.equal(built.files.categories.name, "ITMCAT.TXT");
+  assert.equal(built.files.pricing.name, "IPTMP001.TXT");
+  assert.ok(built.files.manifest.name.endsWith(".json"));
+  const manifest = JSON.parse(built.files.manifest.text);
+  assert.equal(manifest.summary.items, 3);
+
+  const catRows = fmt.parseTableText(built.files.categories.text, fmt.CATEGORY_COLUMNS);
+  assert.equal(catRows.length, 3);
+  for (const row of catRows) {
+    assert.ok(row.code.length > 0 && row.code.length <= 8, `category code ${row.code} must fit 8 chars`);
+    assert.ok(row.description.length <= 30, "category description must fit 30 chars");
+  }
+  const items = plan.parseCoposItemsText(built.files.items.text);
+  assert.equal(items.length, 3);
+  const cheerios = items.find((i) => i.item_code === "012000161001");
+  assert.ok(cheerios);
+  assert.equal(cheerios.description, "Cheerios Original");
+  assert.equal(cheerios.unit_srp, 5.99);
+  assert.equal(cheerios.qty_on_hand, 10, "duplicate merge keeps the stocked A row");
+  assert.equal(cheerios.active, "Y");
+  const pricing = fmt.parsePricingText(built.files.pricing.text);
+  assert.equal(pricing.length, 3);
+  assert.equal(pricing.find((p) => p.code === "012000161001").unit_srp, 5.99);
+
+  const onlyA = fmt.buildCoposExport(makeCatalog(), { categories: {} }, { databases: ["a"], prefix: "A1", write_pricing: false });
+  assert.equal(onlyA.summary.local_rows, 3);
+  assert.equal(onlyA.summary.items, 3);
+  assert.equal(onlyA.summary.duplicates_merged, 0);
+  assert.equal(onlyA.files.pricing, undefined, "pricing file omitted when write_pricing is false");
+  assert.equal(onlyA.files.items.name, "ITEMSA1.TXT");
+});
+
+test("autoCategoryMap keeps codes unique and within CoPOS length limits", () => {
+  const map = fmt.autoCategoryMap([
+    "BREAKFAST CEREAL", "Frozen Foods", "Frozen Foods!",
+    "Very Long Category Name That Exceeds Thirty Characters Easily",
+  ]);
+  const codes = Object.values(map).map((m) => m.code);
+  assert.equal(new Set(codes).size, codes.length, "codes must be unique");
+  for (const entry of Object.values(map)) {
+    assert.ok(entry.code.length > 0 && entry.code.length <= 8);
+    assert.equal(entry.code, entry.code.toUpperCase());
+    assert.ok(entry.description.length <= 30);
+  }
+});
+
+test("resolveFieldSelection accepts CoPOS headings and rejects unknown fields", () => {
+  assert.deepEqual(plan.resolveFieldSelection("Unit SRP"), ["price"]);
+  assert.deepEqual(plan.resolveFieldSelection(["title", "Inventory QOH"]).sort(), ["qty_on_hand", "title"]);
+  assert.equal(plan.resolveFieldSelection(null), null);
+  assert.equal(plan.resolveFieldSelection("all fields"), null);
+  assert.throws(() => plan.resolveFieldSelection([]), /No import fields selected/);
+  assert.throws(() => plan.resolveFieldSelection("mystery column"), /Unknown import field/);
+  assert.match(plan.fieldSelectionLabel(["price"]), /Price/);
+});
+
+test("buildImportPlan reports matches, conflicts, duplicates and new item fills by selected fields", () => {
+  const coposItems = plan.parseCoposItemsFromRows([
+    { code: "012000161001", description: "Cheerios", unit_srp: "6.49", qty_on_hand: "9" },
+    { code: "031200001234", description: "New Snack Bar", unit_srp: "2.19", qty_on_hand: "4", category_code: "SNACKS" },
+    { code: "031200001234", description: "New Snack Bar older copy", qty_on_hand: "1" },
+  ]);
+  assert.equal(coposItems.length, 3);
+  const priceOnly = plan.buildImportPlan(coposItems, makeCatalog(), {
+    fields: ["price"], target_label: "A",
+    mapping: { categories: { SNACKS: { code: "SNACKS", description: "Snacks" } } },
+  });
+  assert.equal(priceOnly.selected_fields.length, 1);
+  assert.equal(priceOnly.selected_fields[0], "price");
+  assert.equal(priceOnly.counts.matched, 1);
+  assert.equal(priceOnly.counts.new, 1);
+  assert.equal(priceOnly.counts.duplicate_copos, 1);
+  const matched = priceOnly.entries.find((e) => e.status === "matched");
+  assert.equal(matched.local.db, "A");
+  assert.equal(matched.conflicts.length, 1);
+  assert.deepEqual(matched.conflicts[0], { field: "price", ours: 5.99, copos: 6.49 });
+  const fresh = priceOnly.entries.find((e) => e.status === "new");
+  assert.equal(fresh.fill.upc, "031200001234");
+  assert.equal(fresh.fill.srp, 2.19);
+  assert.equal(fresh.fill.quantity_on_hand, undefined, "qty not filled when only price is selected");
+  assert.ok(fresh.duplicates_copos.length >= 1);
+
+  const allFields = plan.buildImportPlan(coposItems, makeCatalog(), { fields: null, target_label: "A" });
+  const freshAll = allFields.entries.find((e) => e.status === "new");
+  assert.equal(freshAll.fill.title, "New Snack Bar");
+  assert.equal(freshAll.fill.quantity_on_hand, 4);
+});
+
+test("compareCounts matches canonical UPCs, computes deltas and lists unmatched", () => {
+  const result = plan.compareCounts([
+    { code: "012000161001", quantity: 9 },
+    { code: "999999999999", quantity: 2 },
+  ], makeCatalog());
+  assert.equal(result.counts.total, 2);
+  assert.equal(result.counts.matched, 1);
+  assert.equal(result.counts.not_found, 1);
+  const hit = result.entries.find((e) => e.matched);
+  assert.equal(hit.upc, "012000161001");
+  assert.equal(hit.db_slug, "a");
+  assert.equal(hit.current_qty, 10);
+  assert.equal(hit.counted_qty, 9);
+  assert.equal(hit.delta, -1);
+  const miss = result.entries.find((e) => !e.matched);
+  assert.equal(miss.code, "999999999999");
+  assert.equal(miss.counted_qty, 2);
+});
+
+test("parseCountsText and parsePricingText tolerate CoPOS headers and preambles", () => {
+  const counts = fmt.parseCountsText(
+    "CoPOS Counts File\nItem Code\tQuantity\tDescription\n" +
+    "'012000161001\t8\tCereal\n999999999999\t2\tUnknown\n"
+  );
+  assert.equal(counts.length, 2);
+  assert.equal(counts[0].code, "012000161001");
+  assert.equal(counts[0].quantity, 8);
+  const pricing = fmt.parsePricingText(
+    "CoPOS Price Change File (tab-delimited)\nLoad with CoPOS option 8.9.9\n" +
+    "UPC/PLU\tDescription\tUnit Cost\tUnit SRP\tQty/Case\tCase Cost\tCase Retail\n" +
+    "012000161001\tCheerios Original\t3.40\t6.49\t12\t30.60\t58.41\n"
+  );
+  assert.equal(pricing.length, 1);
+  assert.equal(pricing[0].code, "012000161001");
+  assert.equal(Number(pricing[0].unit_cost), 3.4);
+  assert.equal(Number(pricing[0].unit_srp), 6.49);
+});
+
+test("parseCoposItemXlsx reads a CoPOS 4.1 Item Database export with dates, dirty flags and apostrophes", async () => {
+  const buf = fs.readFileSync(path.join(FIXTURE_DIR, "copos-itemdb.xlsx"));
+  const { meta, rows } = await parseCoposItemXlsx(new Uint8Array(buf));
+  assert.equal(meta.sheet, "xl/worksheets/sheet1.xml");
+  assert.equal(meta.preamble.length, 2);
+  assert.deepEqual(meta.extra_headers, ["WIC Status", "Country of Origin", "Inactive"]);
+  assert.deepEqual(meta.ignored_headers, ["Mystery Column"]);
+  assert.equal(rows.length, 3);
+
+  const one = rows[0];
+  assert.equal(one.code, "012000161001", "leading apostrophe stripped from code");
+  assert.equal(one.description, "Test XLSX Item One");
+  assert.equal(one.category_code, "BEV");
+  assert.equal(one.taxable, "Y2", "dirty tax class preserved");
+  assert.equal(one.unit_srp, 7.99);
+  assert.equal(one.unit_cost, 4.5);
+  assert.equal(one.qty_on_hand, null, "blank QOH preserved");
+  assert.equal(one.vendor_sku, "00310082");
+  assert.equal(one.location, "13051");
+  assert.equal(one.date_added, "2023-08-31", "Excel serial date converted");
+  assert.equal(one.date_last_sold, "2026-09-09");
+  assert.equal(one.sale_starts, "2026-11-14");
+  assert.equal(one.sale_ends, "2026-12-29");
+  assert.equal(one.item_int, 9539);
+
+  const two = rows[1];
+  assert.equal(two.code, "379");
+  assert.equal(two.active, "N", "Inactive helper column maps to Active N");
+  assert.equal(two.random_weight, "Y");
+  assert.equal(two.qty_on_hand, -2);
+
+  const three = rows[2];
+  assert.equal(three.code, "ABC123");
+  assert.equal(three.description, "'NDUJA", "leading apostrophe kept in description");
+  assert.equal(three.taxable, "Y3");
+  assert.equal(three.random_weight, "UNFI", "dirty random-weight flag preserved");
+  assert.equal(three.item_int, 500);
+});
+
+test("makeZip writes store-only ZIPs readable by readZipEntries", async () => {
+  const zip = makeZip([{ name: "a.txt", data: "hello CoPOS" }, { name: "dir/b.txt", data: "second" }]);
+  const entries = await readZipEntries(zip);
+  const dec = new TextDecoder();
+  assert.equal(dec.decode(entries.get("a.txt")), "hello CoPOS");
+  assert.equal(dec.decode(entries.get("dir/b.txt")), "second");
+});

@@ -11,6 +11,8 @@ import * as sync from "./sync.js";
 import * as users from "./users.js";
 import * as daily from "./daily_email.js";
 import * as history from "./history.js";
+import * as coposSim from "./copos_sim.js";
+import * as coposBridge from "./copos_bridge.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -244,6 +246,91 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/sync/inventory/add" && method === "POST") {
     if (!auth.permissions.canSyncWrite) return forbid();
     return sync.handleSyncInventoryAdd(request, env, auth);
+  }
+
+  // --- CoPOS simulator + bridge (/co-pos area) ------------------------------
+  if (path.startsWith("/api/copos/")) {
+    if (path === "/api/copos/sim/state" && method === "GET") {
+      return coposSim.handleSimState(env, url);
+    }
+    if (path === "/api/copos/sim/items") {
+      if (method === "GET") return coposSim.handleSimItems(env, url);
+      if (method === "POST") return coposSim.handleSimItemSave(request, env, auth);
+      return apiError("method_not_allowed", "Method not allowed.", 405);
+    }
+    const simItemMatch = /^\/api\/copos\/sim\/items\/([^/]+)$/.exec(path);
+    if (simItemMatch) {
+      let code;
+      try { code = decodeURIComponent(simItemMatch[1]); }
+      catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+      if (method === "GET") return coposSim.handleSimItemGet(env, url, code);
+      if (method === "DELETE") return coposSim.handleSimItemDelete(env, auth, code);
+      return apiError("method_not_allowed", "Method not allowed.", 405);
+    }
+    if (path === "/api/copos/sim/categories") {
+      if (method === "GET") return coposSim.handleSimCategories(env, url);
+      if (method === "POST") return coposSim.handleSimCategorySave(request, env, auth);
+      return apiError("method_not_allowed", "Method not allowed.", 405);
+    }
+    const simCatMatch = /^\/api\/copos\/sim\/categories\/([^/]+)$/.exec(path);
+    if (simCatMatch) {
+      if (method !== "DELETE") return apiError("method_not_allowed", "Method not allowed.", 405);
+      let code;
+      try { code = decodeURIComponent(simCatMatch[1]); }
+      catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+      return coposSim.handleSimCategoryDelete(env, auth, code);
+    }
+    if (path === "/api/copos/sim/locations") {
+      if (method === "GET") return coposSim.handleSimLocations(env);
+      if (method === "POST") return coposSim.handleSimLocationSave(request, env, auth);
+      return apiError("method_not_allowed", "Method not allowed.", 405);
+    }
+    const simLocMatch = /^\/api\/copos\/sim\/locations\/([^/]+)$/.exec(path);
+    if (simLocMatch) {
+      if (method !== "DELETE") return apiError("method_not_allowed", "Method not allowed.", 405);
+      let code;
+      try { code = decodeURIComponent(simLocMatch[1]); }
+      catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+      return coposSim.handleSimLocationDelete(env, auth, code);
+    }
+    if (path === "/api/copos/sim/meta") {
+      if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+      return coposSim.handleSimMetaSave(request, env, auth);
+    }
+    if (path === "/api/copos/sim/count" && method === "POST") {
+      return coposSim.handleSimCount(request, env, auth);
+    }
+    if (path === "/api/copos/sim/counts" && method === "GET") {
+      return coposSim.handleSimCountsList(env, url);
+    }
+    if (path === "/api/copos/sim/sale" && method === "POST") {
+      return coposSim.handleSimSale(request, env, auth);
+    }
+    if (path === "/api/copos/sim/report" && method === "GET") {
+      return coposSim.handleSimReport(env, url);
+    }
+    if (path === "/api/copos/sim/export" && method === "GET") {
+      return coposSim.handleSimExport(request, env, url, auth);
+    }
+    if (path === "/api/copos/sim/import/rows" && method === "POST") {
+      return coposSim.handleSimImportRows(request, env, auth);
+    }
+    if (path === "/api/copos/sim/import/categories" && method === "POST") {
+      return coposSim.handleSimImportCategories(request, env, auth);
+    }
+    if (path === "/api/copos/sim/import/counts" && method === "POST") {
+      return coposSim.handleSimImportCounts(request, env, auth);
+    }
+    if (path === "/api/copos/bridge/catalog" && method === "GET") {
+      return coposBridge.handleBridgeCatalog(env);
+    }
+    if (path === "/api/copos/bridge/import" && method === "POST") {
+      return coposBridge.handleBridgeImportItems(request, env, auth);
+    }
+    if (path === "/api/copos/bridge/import/counts" && method === "POST") {
+      return coposBridge.handleBridgeImportCounts(request, env, auth);
+    }
+    return apiError("not_found", "CoPOS API route not found.", 404);
   }
 
   return apiError("not_found", "API route not found.", 404);

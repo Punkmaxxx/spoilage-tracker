@@ -1,0 +1,792 @@
+// Shared CoPOS format codecs, normalization and export builder.
+// Pure ES module used by the /co-pos browser apps, the Worker bridge API and
+// Node tests. Ported from copos-bridge/copos-sim Python codecs.
+
+export const ITEM_COLUMNS = [
+  ["code", "UPC/PLU"], ["description", "Description"], ["department", "Department #"],
+  ["category_code", "Item Category Code"], ["brand_code", "Brand Code"],
+  ["vendor_code", "Vendor Code"], ["vendor_sku", "Vendor Code # (SKU)"],
+  ["unit_cost", "Unit Cost"], ["margin", "Margin"], ["unit_srp", "Unit SRP"],
+  ["case_cost", "Case Cost"], ["case_retail", "Case Retail"], ["qty_case", "Qty/Case"],
+  ["break_pack", "Break Pack (Enter # of Singles/ Pack)"],
+  ["single_item_price", "Single Item Price"], ["member_price", "Member Only Price"],
+  ["pack_size", "Pack Size"], ["item_units", "Item Units"], ["food_item", "Food Item (Y/N)"],
+  ["random_weight", "Random Wt Pricing (Y/N)"], ["ebt_eligible", "EBT Eligible (Y/N)"],
+  ["discountable", "Discountable (Y/N)"], ["taxable", "Taxable (Y/N)"],
+  ["shelf_tags", "Shelf Tags (Y/N)"], ["receipt_desc", "Desc for Receipt"],
+  ["location", "Location"], ["hotlist", "Hotlist Inclusion (Y/N)"],
+  ["bottle_deposit", "Bottle Deposit Amount"], ["tare_weight", "Default Tare Wt"],
+  ["expiry_days", "Default # Expiration Days"],
+  ["keyword1", "Keyword"], ["keyword2", "Keyword"], ["keyword3", "Keyword"],
+  ["keyword4", "Keyword"], ["keyword5", "Keyword"], ["keyword6", "Keyword"],
+  ["keyword7", "Keyword"], ["shelf_tag_status", "Shelf Tag Status"],
+  ["green_local", "Green Info - Local (Y/N)"], ["green_regional", "Green Info - Regional (Y/N)"],
+  ["green_organic", "Green Info - Organic (Y/N)"],
+  ["green_free_range", "Green Info - Free Range (Y/N)"],
+  ["green_fair_trade", "Green Info - Fair Trade (Y/N)"],
+  ["green_p6", "Green Info P6 Standards (Y/N)"],
+  ["green_independent", "Green Info - Independent (Y/N)"],
+  ["green_non_gmo", "Green Info Non-GMO (Y/N)"], ["basics", "Basics (Y/N)"],
+  ["custom", "Custom (Y/N)"], ["qty_received", "Quantity Received"],
+  ["sale_price", "Sale Unit Price"], ["sale_cost", "Sale Unit Cost"],
+  ["sale_starts", "Starts On"], ["sale_ends", "Ends On"],
+  ["sale_with_member_disc", "Use Sale Price With Member Discounts"],
+  ["sale_members_only", "Restrict Sale to Members Only (Y/N)"], ["flyer_type", "Flyer Type"],
+  ["member_sale_price", "Member Only Sale Unit Price"],
+  ["member_sale_starts", "Date Member Only Sale Starts"],
+  ["member_sale_ends", "Date Member Only Sale Ends"],
+  ["member_sale_with_disc", "Use Member Only Sale with Member Discounts"],
+  ["qty_on_hand", "Inventory QOH"], ["reorder_level", "Inventory Re-Order Level"],
+  ["ideal_level", "Inventory Ideal Level"], ["out_of_stock", "Out of Stock"],
+  ["age_minimum", "Age Minimum (Y/N)"], ["active", "Active (Y/N)"],
+  ["date_added", "Date Added"], ["date_last_sold", "Date Last Sold"],
+  ["sales_6mo", "$Sales for Last 6 Months"], ["alt_code", "Alternate Item Code"],
+  ["signage_text", "Signage Text"],
+  ["old_code", "Old Item Code (Only Use when changing the Item Code)"],
+  ["item_int", "Item Int# (CoPOS Internal Use Only)"],
+  ["allergen_string", "Allergen String (CoPOS Internal Use Only)"],
+];
+export const ITEM_KEYS = ITEM_COLUMNS.map(([k]) => k);
+export const ITEM_LABELS = ITEM_COLUMNS.map(([, l]) => l);
+
+export const CATEGORY_COLUMNS = [
+  ["code", "Category Code"], ["description", "Description"], ["food_item", "Food Item"],
+  ["random_weight", "Random Weight"], ["margin", "Category Default Margin"],
+];
+export const PRICING_COLUMNS = [
+  ["code", "UPC/PLU"], ["description", "Description"], ["unit_cost", "Unit Cost"],
+  ["unit_srp", "Unit SRP"], ["qty_case", "Qty/Case"], ["case_cost", "Case Cost"],
+  ["case_retail", "Case Retail"],
+];
+export const SALE_FILE_COLUMNS = [
+  ["code", "UPC/PLU"], ["vendor_sku", "Vendor Code (SKU)"], ["description", "Item Description"],
+  ["qty_case", "Qty/Case"], ["starts_on", "Start Date"], ["ends_on", "End Date"],
+  ["sale_cost", "Sale Cost (CS/EA)"], ["sale_unit", "CS/EA"], ["sale_price", "Sale Unit Price"],
+].map(([k, l]) => [k, l]);
+export const LOCATION_COLUMNS = [
+  ["code", "Location Code"], ["description", "Description"], ["linear_feet", "Linear Feet"],
+];
+
+export const ITEM_DEFAULTS = {
+  department: "1", item_units: "EA", food_item: "Y", random_weight: "N",
+  ebt_eligible: "Y", discountable: "Y", taxable: "N", shelf_tags: "Y", hotlist: "N",
+  active: "Y", qty_on_hand: 0, qty_received: 0,
+};
+
+export const DEFAULT_MAPPING = {
+  default_department: "1", default_vendor: "UNFI", default_margin: 33.0,
+  default_food: "Y", default_ebt: "Y", default_discountable: "Y", default_taxable: "N",
+  default_shelf_tags: "Y", default_expiry_days: "", default_units: "EA",
+  random_weight_categories: ["Produce", "Bulk", "Meat & Seafood", "Deli", "Bakery"],
+  target_label: "copos-import", categories: {}, brand_codes: {}, category_departments: {},
+};
+
+export const ITEM_PREAMBLE = [
+  "CoPOS Item File (tab-delimited) - generated by copos-bridge (web)",
+  "Load with CoPOS option 4.1 (ITEMS###.TXT) or option 8.1 / 8.8.8 for cost and price updates.",
+  "Columns follow the CoPOS Item Template layout; blank optional columns are left untouched.",
+];
+export const CATEGORY_PREAMBLE = [
+  "CoPOS Item Category File (tab-delimited) - generated by copos-bridge (web)",
+  "Load with CoPOS option 4.2 as ITMCAT.TXT; matching category codes are overwritten.",
+];
+export const PRICING_PREAMBLE = [
+  "CoPOS Price Change File (tab-delimited) - generated by copos-bridge (web)",
+  "Load with CoPOS option 8.9.9 (Process Price Change Files) as IPTMP###.TXT.",
+];
+
+export function cleanText(value) {
+  if (value === null || value === undefined) return "";
+  let s = String(value).replace(/\u00a0/g, " ").replace(/\u200b/g, "").normalize("NFKC");
+  s = s.replace(/[\t\r\n]+/g, " ").replace(/\s{2,}/g, " ");
+  return s.trim();
+}
+
+export function cleanDescription(value) {
+  return cleanText(value).replace(/^[ _*#~|-]+|[ _*#~|-]+$/g, "");
+}
+
+export function parseNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  let s = cleanText(value);
+  if (!s || ["-", "--", "N/A", "n/a"].includes(s)) return null;
+  const neg = s.startsWith("(") && s.endsWith(")");
+  s = s.replace(/^\(+|\)+$/g, "").replace(/[$,%]/g, "").trim();
+  s = s.replace(/[^0-9.\-]/g, "");
+  if (["", "-", ".", "-."].includes(s)) return null;
+  const v = Number(s);
+  if (!Number.isFinite(v)) return null;
+  return neg ? -v : v;
+}
+
+export function yn(value, defaultValue = "N") {
+  const s = cleanText(value).toLowerCase();
+  if (["y", "yes", "true", "t", "1"].includes(s)) return "Y";
+  if (["n", "no", "false", "f", "0"].includes(s)) return "N";
+  return defaultValue;
+}
+
+export function flagYes(value) {
+  return cleanText(value).toUpperCase().startsWith("Y");
+}
+
+export function digitsOnly(value) {
+  return String(value ?? "").replace(/\D/g, "");
+}
+
+export function splitPackSuffix(raw) {
+  const s = cleanText(raw);
+  const m = /^(\d{8,14})\s*[-/]\s*(\d{1,3})$/.exec(s);
+  return m ? [m[1], m[2]] : [s, ""];
+}
+
+export function canonicalCode(raw) {
+  const s = cleanText(raw);
+  if (!s) return "";
+  const [base] = splitPackSuffix(s);
+  const plu = /^(?:\.|plu\s*[:#]?\s*)(\d{1,7})$/i.exec(base);
+  if (plu) return "PLU:" + (plu[1].replace(/^0+/, "") || "0");
+  if (/^\d+$/.test(base)) {
+    if (base.length >= 8 && base.length <= 14) return base.padStart(14, "0");
+    if (base.length >= 1 && base.length <= 7) return "PLU:" + (base.replace(/^0+/, "") || "0");
+    if (base.length > 14) return base.slice(0, 14).padStart(14, "0");
+  }
+  return "RAW:" + base.toUpperCase();
+}
+
+export function isGtinKey(key) {
+  return Boolean(key) && key.length === 14 && /^\d+$/.test(key);
+}
+
+export function gtinCheckDigit(body) {
+  let total = 0;
+  const rev = [...body].reverse();
+  for (let i = 0; i < rev.length; i += 1) {
+    total += Number(rev[i]) * (i % 2 === 0 ? 3 : 1);
+  }
+  return String((10 - (total % 10)) % 10);
+}
+
+export function gtinValid(code) {
+  const d = digitsOnly(code);
+  if (![8, 12, 13, 14].includes(d.length)) return false;
+  return d.slice(-1) === gtinCheckDigit(d.slice(0, -1));
+}
+
+export function displayUpc(raw) {
+  const [base] = splitPackSuffix(raw);
+  const s = cleanText(base);
+  if (/^\.\d{1,7}$/.test(s)) return s;
+  const d = digitsOnly(s);
+  if (d && /^[\d\s-]+$/.test(s)) return d;
+  return s;
+}
+
+export function parseDateIso(value) {
+  const s = cleanText(value);
+  if (!s) return "";
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (iso) {
+    const y = Number(iso[1]), mo = Number(iso[2]), d = Number(iso[3]);
+    return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}` : "";
+  }
+  const us = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})(?:[ T].*)?$/.exec(s);
+  if (us) {
+    const mo = Number(us[1]), d = Number(us[2]);
+    let yr = Number(us[3]);
+    if (us[3].length === 2) yr = yr < 80 ? 2000 + yr : 1900 + yr;
+    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) return `${String(yr).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    return "";
+  }
+  const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(s);
+  if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
+  return "";
+}
+
+export function excelDateToIso(value) {
+  const s = cleanText(value).replace(/^'/, "");
+  if (!s) return "";
+  const num = Number(s);
+  if (Number.isFinite(num) && num >= 20000 && num <= 90000) {
+    const d = new Date(Date.UTC(1899, 11, 30) + Math.trunc(num) * 86400000);
+    return d.toISOString().slice(0, 10);
+  }
+  return parseDateIso(s);
+}
+
+export function formatDateUs(iso) {
+  const s = parseDateIso(iso);
+  if (!s) return "";
+  const [y, m, d] = s.split("-");
+  return `${m}/${d}/${y}`;
+}
+
+export function brandCode(brand) {
+  const s = cleanText(brand).toUpperCase().normalize("NFKD").replace(/[^\x00-\x7F]/g, "");
+  if (!s) return "";
+  return s.replace(/[^A-Z0-9]/g, "").slice(0, 6);
+}
+
+export function receiptDescription(desc, maxlen = 30) {
+  return cleanDescription(desc).toUpperCase().replace(/\s{2,}/g, " ").slice(0, maxlen).trim();
+}
+
+export function categoryCodeFor(name, taken = new Set(), maxlen = 8) {
+  const takenUpper = new Set([...taken].map((x) => String(x).toUpperCase()));
+  let s = cleanText(name).toUpperCase().normalize("NFKD").replace(/[^\x00-\x7F]/g, "");
+  const words = s.split(/[^A-Z0-9]+/).filter((w) => w && !["AND", "THE", "OF", "A"].includes(w));
+  let base;
+  if (!words.length) base = "CAT";
+  else if (words.length === 1) base = words[0].slice(0, maxlen);
+  else base = words.join("").slice(0, maxlen);
+  base = base.slice(0, maxlen) || "CAT";
+  let code = base;
+  let n = 2;
+  while (takenUpper.has(code.toUpperCase())) {
+    const suffix = String(n);
+    code = base.slice(0, maxlen - suffix.length) + suffix;
+    n += 1;
+  }
+  return code;
+}
+
+export function categoryDescription(name, maxlen = 30) {
+  let s = cleanText(name);
+  if (s && s === s.toUpperCase() && /[A-Za-z]/.test(s)) {
+    s = s.toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  return s.slice(0, maxlen).trim();
+}
+
+export function guessRandomWeight(categoryName) {
+  const c = cleanText(categoryName).toLowerCase();
+  return ["produce", "bulk", "meat", "seafood", "deli", "bakery", "floral"].some((k) => c.includes(k));
+}
+
+export function cleanSize(value) {
+  return cleanText(value).replace(/\s{2,}/g, " ").slice(0, 20).trim();
+}
+
+export function splitKeywords(...parts) {
+  const words = [];
+  for (const part of parts) {
+    const found = cleanText(part).match(/[A-Za-z0-9][A-Za-z0-9'&.\-]+/g) || [];
+    for (let w of found) {
+      w = w.replace(/[.,-]+$/g, "").toLowerCase();
+      if (w.length >= 3 && !words.includes(w)) {
+        words.push(w);
+        if (words.length >= 7) return words;
+      }
+    }
+  }
+  return words;
+}
+
+export function normHeaderLabel(s) {
+  return cleanText(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+export function splitTsvLine(line) {
+  return String(line ?? "").replace(/\r$/, "").split("\t");
+}
+
+function headerColumnMap(cells, spec) {
+  // Map header labels to spec keys; repeated labels (Keyword) consume keys in order.
+  const labelMap = new Map();
+  for (const [key, label] of spec) {
+    const n = normHeaderLabel(label);
+    if (!labelMap.has(n)) labelMap.set(n, []);
+    labelMap.get(n).push(key);
+  }
+  const aliases = {
+    upcplu: "code", upc: "code", code: "code", itemcode: "code", item: "code",
+    description: "description", itemdescription: "description",
+    department: "department", departmentno: "department",
+    itemcategorycode: "category_code", category: "category_code", coposcategory: "category_code",
+    brandcode: "brand_code", brand: "brand_code", brandname: "brand_code",
+    vendorcode: "vendor_code", vendor: "vendor_code",
+    vendorsku: "vendor_sku", vendorcodesku: "vendor_sku", sku: "vendor_sku",
+    unitcost: "unit_cost", margin: "margin", unitsrp: "unit_srp", srp: "unit_srp", msrp: "unit_srp",
+    casecost: "case_cost", caseretail: "case_retail", casesrp: "case_retail", qtycase: "qty_case",
+    breakpack: "break_pack", singleitemprice: "single_item_price", memberonlyprice: "member_price",
+    packsize: "pack_size", size: "pack_size", pack: "pack_size", itemunits: "item_units",
+    fooditemyn: "food_item", foodflagyn: "food_item", fooditem: "food_item",
+    randomwtpricingyn: "random_weight", randomwtflagyn: "random_weight", randomweight: "random_weight",
+    ebtyn: "ebt_eligible", ebtingyn: "ebt_eligible", ebteligible: "ebt_eligible",
+    discountableyn: "discountable", discountableflagyn: "discountable",
+    taxableyn: "taxable", shelftagsyn: "shelf_tags", shelftags: "shelf_tags",
+    descforreceipt: "receipt_desc", receiptdesc: "receipt_desc", location: "location",
+    hotlistinclusionyn: "hotlist", hotlistedyn: "hotlist", hotlist: "hotlist",
+    bottledepositamount: "bottle_deposit", attachedbottledeposit: "bottle_deposit",
+    defaulttarewt: "tare_weight", deftarewt: "tare_weight",
+    defexpirationdays: "expiry_days", defaultexpirationdays: "expiry_days",
+    shelftagstatus: "shelf_tag_status", localyn: "green_local", greeninfolocalyn: "green_local",
+    regionalyn: "green_regional", greeninforegionalyn: "green_regional",
+    organicyn: "green_organic", greeninfoorganicyn: "green_organic",
+    freerangeyn: "green_free_range", greeninfofreerangeyn: "green_free_range",
+    fairtradeyn: "green_fair_trade", greeninfofairtradeyn: "green_fair_trade",
+    p6cooperativeprinciplesyn: "green_p6", greeninfop6standardsyn: "green_p6",
+    independent: "green_independent", independentyn: "green_independent", greeninfoindependentyn: "green_independent",
+    nongmo: "green_non_gmo", nongmoyn: "green_non_gmo", greeninfonongmoyn: "green_non_gmo",
+    basics: "basics", basicsyn: "basics", customgreenfield: "custom", customyn: "custom",
+    qtyreceived: "qty_received", quantityreceived: "qty_received",
+    saleunitprice: "sale_price", saleunitcost: "sale_cost",
+    datesalestarts: "sale_starts", startson: "sale_starts", startdate: "sale_starts",
+    datesaleends: "sale_ends", endson: "sale_ends", enddate: "sale_ends",
+    usesalepricewithmemberdiscounts: "sale_with_member_disc", usesalepricewithmemberdiscountsyn: "sale_with_member_disc",
+    restrictsaletomembersonlyyn: "sale_members_only", restrictedtomembersonlyyn: "sale_members_only",
+    flyertype: "flyer_type", memberonlysaleunitprice: "member_sale_price",
+    datememberonlysalestarts: "member_sale_starts",
+    datememberonlysaleends: "member_sale_ends",
+    usememberonlysalewithmemberdiscounts: "member_sale_with_disc",
+    usemosalepricewithmemberdiscountsyn: "member_sale_with_disc",
+    inventoryqoh: "qty_on_hand", qoh: "qty_on_hand", quantityonhand: "qty_on_hand",
+    quantity: "qty_on_hand", count: "qty_on_hand", inventoryreorderlevel: "reorder_level",
+    inventoryideallevel: "ideal_level", outofstock: "out_of_stock",
+    minimumageyn: "age_minimum", ageminimumyn: "age_minimum",
+    activeyn: "active", dateadded: "date_added", datelastsold: "date_last_sold",
+    saleslast6months: "sales_6mo", netsaleslast6completedmos: "sales_6mo",
+    alternateitemcode: "alt_code", signageText: "signage_text", signage_text: "signage_text",
+    olditemcode: "old_code",
+    itemint: "item_int", itemintcoposinternaluseonly: "item_int",
+    allergenstring: "allergen_string", allergenstringcoposinternaluseonly: "allergen_string",
+    categorycode: "code", categorydefaultmargin: "margin",
+    fooditem: "food_item", randomweight: "random_weight",
+  };
+  const used = new Set();
+  const colKeys = [];
+  for (const cell of cells) {
+    const n = normHeaderLabel(cell);
+    let key = null;
+    const compact = n.replace(/\s+/g, "");
+    const candidates = labelMap.get(n) || labelMap.get(compact) || [];
+    if (candidates.length) {
+      for (const c of candidates) {
+        if (!used.has(c)) { key = c; break; }
+      }
+    }
+    if (!key) {
+      const a = aliases[compact];
+      if (a && (spec.some(([k]) => k === a))) key = a;
+    }
+    if (key) used.add(key);
+    colKeys.push(key);
+  }
+  return colKeys;
+}
+
+export function parseTableText(text, spec) {
+  const lines = String(text ?? "").replace(/^\ufeff/, "").split(/\r?\n/);
+  const allLabels = new Set(spec.map(([, l]) => normHeaderLabel(l)));
+  let headerIdx = -1;
+  let colKeys = [];
+  for (let i = 0; i < Math.min(lines.length, 20); i += 1) {
+    if (!lines[i].trim()) continue;
+    const cells = splitTsvLine(lines[i]);
+    const mapped = headerColumnMap(cells, spec);
+    const found = mapped.filter(Boolean).length;
+    if (found >= Math.min(3, spec.length)) {
+      headerIdx = i;
+      colKeys = mapped;
+      break;
+    }
+  }
+  const out = [];
+  if (headerIdx >= 0) {
+    for (const line of lines.slice(headerIdx + 1)) {
+      if (!line.trim()) continue;
+      const cells = splitTsvLine(line);
+      if (!cells.some((c) => c.trim())) continue;
+      const row = Object.fromEntries(spec.map(([k]) => [k, ""]));
+      for (let c = 0; c < cells.length; c += 1) {
+        const key = colKeys[c];
+        if (key && key in row) row[key] = cells[c];
+      }
+      if (Object.values(row).some(Boolean)) out.push(row);
+    }
+    return out;
+  }
+  // Positional fallback, skipping preamble rows.
+  let dataStarted = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const cells = splitTsvLine(line);
+    if (!cells.some((c) => c.trim())) continue;
+    if (!dataStarted) {
+      const nonEmpty = cells.filter(Boolean);
+      const first = (cells[0] || "").toLowerCase();
+      if (nonEmpty.length <= 2 && (first.startsWith("copos") || first.includes("template") || first.includes("import") || first.includes("worksheet"))) continue;
+      if (nonEmpty.length <= 2 && !/\d/.test(cells[0] || "")) continue;
+      dataStarted = true;
+    }
+    const row = {};
+    for (let c = 0; c < spec.length; c += 1) row[spec[c][0]] = cells[c] ?? "";
+    out.push(row);
+  }
+  return out;
+}
+
+export function sanitizeCell(value) {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/[\t\r\n]+/g, " ").trim();
+}
+
+export function writeTableText(spec, rows, { preamble = [], header = true } = {}) {
+  const lines = [...preamble];
+  if (header) lines.push(spec.map(([, l]) => l).join("\t"));
+  for (const row of rows) {
+    lines.push(spec.map(([k]) => sanitizeCell(row[k])).join("\t"));
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function parseCategoryText(text) {
+  return parseTableText(text, CATEGORY_COLUMNS)
+    .filter((r) => r.code || r.description)
+    .map((r) => ({
+      code: cleanText(r.code), description: cleanText(r.description),
+      food_item: cleanText(r.food_item), random_weight: cleanText(r.random_weight),
+      margin: parseNumber(r.margin),
+    }));
+}
+
+export function parsePricingText(text) {
+  return parseTableText(text, PRICING_COLUMNS).filter((r) => cleanText(r.code)).map((r) => ({
+    code: cleanText(r.code), description: cleanText(r.description),
+    unit_cost: parseNumber(r.unit_cost), unit_srp: parseNumber(r.unit_srp),
+    qty_case: parseNumber(r.qty_case), case_cost: parseNumber(r.case_cost),
+    case_retail: parseNumber(r.case_retail),
+  }));
+}
+
+export function parseLocationText(text) {
+  return parseTableText(text, LOCATION_COLUMNS).filter((r) => cleanText(r.code)).map((r) => ({
+    code: cleanText(r.code), description: cleanText(r.description),
+    linear_feet: parseNumber(r.linear_feet),
+  }));
+}
+
+const COUNT_ALIASES = {
+  "item code": "code", "upc/plu": "code", upc: "code", code: "code", item: "code",
+  quantity: "quantity", qty: "quantity", "qty on hand": "quantity",
+  "quantity on hand": "quantity", count: "quantity", qoh: "quantity", "inventory qoh": "quantity",
+  "break pack": "break_pack", description: "description", "item description": "description",
+  brand: "brand", location: "location", department: "department", "department #": "department",
+  category: "category", "item category": "category", "item category code": "category",
+};
+
+export function parseCountsText(text) {
+  const lines = String(text ?? "").replace(/^\ufeff/, "").split(/\r?\n/);
+  let headerIdx = -1;
+  let colMap = {};
+  for (let i = 0; i < Math.min(lines.length, 16); i += 1) {
+    const cells = splitTsvLine(lines[i]).map(normHeaderLabel);
+    const mapped = {};
+    cells.forEach((c, col) => { if (COUNT_ALIASES[c]) mapped[col] = COUNT_ALIASES[c]; });
+    const vals = Object.values(mapped);
+    if (vals.includes("code") || vals.includes("quantity")) { headerIdx = i; colMap = mapped; break; }
+  }
+  const toRow = (vals) => {
+    const code = cleanText(vals.code).replace(/^'/, "");
+    if (!code) return null;
+    return {
+      code, description: cleanText(vals.description),
+      quantity: parseNumber(vals.quantity) ?? 0,
+      break_pack: cleanText(vals.break_pack), brand: cleanText(vals.brand),
+      location: cleanText(vals.location), department: cleanText(vals.department),
+      category: cleanText(vals.category),
+    };
+  };
+  const out = [];
+  if (headerIdx >= 0) {
+    for (const line of lines.slice(headerIdx + 1)) {
+      if (!line.trim()) continue;
+      const cells = splitTsvLine(line);
+      const row = {};
+      for (const [col, key] of Object.entries(colMap)) row[key] = cells[Number(col)] ?? "";
+      const r = toRow(row);
+      if (r) out.push(r);
+    }
+    return out;
+  }
+  let started = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const cells = splitTsvLine(line);
+    if (!cells.some((c) => c.trim())) continue;
+    if (!started) {
+      if (cells.filter(Boolean).length <= 2 && !/\d/.test(cells[0] || "")) continue;
+      started = true;
+    }
+    const r = toRow({
+      code: cells[0] ?? "", quantity: cells[1] ?? "", break_pack: cells[2] ?? "",
+      description: cells[3] ?? "", brand: cells[4] ?? "", location: cells[5] ?? "",
+    });
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+export function detectTextKind(fileName, text) {
+  const base = String(fileName || "").split(/[\\/]/).pop();
+  const low = base.toLowerCase();
+  const rowsPat = [
+    [/^itmcat\.txt$/i, "categories"],
+    [/^items\d*\.txt$/i, "items"],
+    [/^iptmp\d*\.txt$/i, "pricing"],
+    [/^sa\d+\.txt$/i, "sale_file"],
+    [/^in\d{6}\.txt$/i, "counts"],
+    [/^tx\d{6}\.(txt|tsv)$/i, "tlog"],
+    [/^loc.*\.txt$/i, "location"],
+  ];
+  for (const [re, kind] of rowsPat) if (re.test(base)) return kind;
+  const lines = String(text ?? "").split(/\r?\n/).filter((l) => l.trim()).slice(0, 20);
+  for (const line of lines) {
+    const cells = splitTsvLine(line);
+    if (cells.length >= 20 && (cells[0] === "S" || cells[0] === "R") && (cells[1] === "H" || cells[1] === "L")) return "tlog";
+  }
+  for (const line of lines) {
+    const cells = splitTsvLine(line).map(normHeaderLabel).map((x) => x.replace(/\s+/g, ""));
+    if (!cells.length) continue;
+    if (cells[0] === "upcplu" || cells[0] === "upc") {
+      if (cells.includes("itemcategorycode") || cells.includes("department")) return "items";
+      if (cells.includes("startdate") || cells.includes("startson")) return "sale_file";
+      if (cells.includes("unitcost") || cells.includes("unitsrp")) return "pricing";
+      if (cells.includes("description")) return "items";
+    }
+    if (cells[0] === "categorycode") return "categories";
+    if (cells[0] === "locationcode") return "location";
+    if (["itemcode", "upc", "code"].includes(cells[0]) && (cells.includes("quantity") || cells.includes("qoh"))) return "counts";
+  }
+  return "unknown";
+}
+
+export function autoCategoryMap(categoryNames, options = {}) {
+  const names = [...new Set((categoryNames || []).map(cleanText).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const taken = new Set();
+  const out = {};
+  for (const name of names) {
+    const code = categoryCodeFor(name, taken);
+    taken.add(code.toUpperCase());
+    out[name] = {
+      code,
+      description: categoryDescription(name),
+      department: String(options.default_department || "1"),
+      food: options.default_food || "Y",
+      random_weight: guessRandomWeight(name) ? "Y" : "N",
+      margin: Number(options.default_margin ?? 33),
+    };
+  }
+  return out;
+}
+
+function priceOf(p) {
+  const srp = parseNumber(p.srp);
+  if (srp !== null && srp > 0) return Math.round(srp * 100) / 100;
+  for (const k of ["lowest_price", "highest_price"]) {
+    const v = parseNumber(p[k]);
+    if (v !== null && v > 0) return Math.round(v * 100) / 100;
+  }
+  return null;
+}
+
+function costOf(p) {
+  const c = parseNumber(p.cost);
+  return c !== null && c >= 0 ? Math.round(c * 100) / 100 : null;
+}
+
+export function normalizeCatalog(catalog) {
+  const databases = catalog.databases || [];
+  const dbBySlug = new Map(databases.map((d) => [d.slug, d.label]));
+  const products = (catalog.products || []).map((p) => ({
+    ...p,
+    upc: cleanText(p.upc),
+    title: cleanText(p.title),
+    description: cleanText(p.description),
+    brand: cleanText(p.brand),
+    category: cleanText(p.category),
+    size: cleanText(p.size),
+    source_db: p.source_db || dbBySlug.get(p.db_slug) || p.db_slug || "",
+    source_slug: p.db_slug || "",
+    qty: p.quantity_on_hand !== undefined ? parseNumber(p.quantity_on_hand) || 0 : (parseNumber(p.shelf_stock) || 0) + (parseNumber(p.back_stock) || 0),
+    price: priceOf(p),
+    cost: costOf(p),
+    canonical_key: canonicalCode(p.upc) || ("RAW:" + cleanText(p.upc).toUpperCase()),
+  })).filter((p) => p.upc);
+  const categories = catalog.categories || [...new Set(products.map((p) => p.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  return { ...catalog, databases, products, categories };
+}
+
+export function dedupeCatalog(rows) {
+  const groups = new Map();
+  const order = [];
+  for (const r of rows) {
+    const key = r.canonical_key || ("RAW:" + String(r.upc || "").toUpperCase());
+    if (!groups.has(key)) { groups.set(key, []); order.push(key); }
+    groups.get(key).push(r);
+  }
+  const kept = [];
+  const duplicates = [];
+  for (const key of order) {
+    const group = groups.get(key);
+    let best = group[0];
+    let bestScore = null;
+    group.forEach((r, idx) => {
+      const score = [r.qty > 0 ? 1 : 0, r.price !== null ? 1 : 0, r.title ? 1 : 0, -idx];
+      if (!bestScore || score.some((v, i) => v !== bestScore[i] && (i === 0 || score.slice(0, i).every((x, j) => x === bestScore[j]))) && score.join(",") > bestScore.join(",")) {
+        bestScore = score;
+        best = r;
+      }
+    });
+    kept.push(best);
+    for (const r of group) if (r !== best) duplicates.push({ ...r, chosen: best });
+  }
+  return [kept, duplicates];
+}
+
+export function buildCoposExport(catalogInput, mappingInput = {}, options = {}) {
+  const catalog = normalizeCatalog(catalogInput);
+  const selectedSlugs = options.databases ? new Set(options.databases) : null;
+  const products = selectedSlugs ? catalog.products.filter((p) => selectedSlugs.has(p.source_slug)) : catalog.products;
+  const selectedNames = [...new Set(products.map((p) => p.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const autoMap = autoCategoryMap(selectedNames, mappingInput);
+  const categoryMap = {};
+  for (const name of selectedNames) {
+    categoryMap[name] = { ...autoMap[name], ...(mappingInput.categories?.[name] || {}) };
+  }
+  const existing = mappingInput.categories || {};
+  for (const [name, entry] of Object.entries(existing)) {
+    if (!categoryMap[name]) categoryMap[name] = { ...autoMap[name], ...entry };
+  }
+  const defaults = { ...DEFAULT_MAPPING, ...mappingInput };
+  const [kept, duplicates] = dedupeCatalog(products);
+  const warnings = [];
+  const usedCategories = [...new Set(kept.map((r) => r.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const catRows = [];
+  for (const name of usedCategories) {
+    const entry = categoryMap[name] || autoMap[name] || {};
+    let code = cleanText(entry.code || categoryCodeFor(name)).toUpperCase();
+    let desc = cleanText(entry.description || categoryDescription(name));
+    if (desc.length > 30) {
+      warnings.push({ level: "warn", code, message: `category description truncated to 30 chars: '${name}'` });
+      desc = desc.slice(0, 30).trim();
+    }
+    if (code.length > 8) {
+      warnings.push({ level: "warn", code, message: `category code '${code}' longer than 8 chars; CoPOS allows 8` });
+    }
+    catRows.push({
+      code: code.slice(0, 8), description: desc, food_item: yn(entry.food ?? defaults.default_food, "Y"),
+      random_weight: yn(entry.random_weight ?? "N", "N"),
+      margin: entry.margin ?? defaults.default_margin,
+    });
+  }
+  const itemRows = [];
+  const pricingRows = [];
+  const seenUpc = new Set();
+  const categoryByCode = new Map(catRows.map((c) => [c.code, c]));
+  for (const r of kept) {
+    const upc = displayUpc(r.upc);
+    if (!upc) continue;
+    if (seenUpc.has(upc)) {
+      warnings.push({ level: "warn", code: upc, message: "duplicate UPC/PLU after cleanup; keeping first row" });
+      continue;
+    }
+    seenUpc.add(upc);
+    if (isGtinKey(r.canonical_key) && !gtinValid(r.upc)) {
+      warnings.push({ level: "warn", code: upc, message: "UPC/EAN check digit invalid (recorded anyway)" });
+    }
+    const desc = cleanText(r.title || r.description || r.brand || upc);
+    if (desc.length > 40) warnings.push({ level: "info", code: upc, message: "description longer than 40 chars; not truncated" });
+    const catName = r.category || "";
+    const entry = catName ? (categoryMap[catName] || {}) : {};
+    if (!catName) warnings.push({ level: "warn", code: upc, message: "no category; using Uncategorized defaults" });
+    const catCode = cleanText(entry.code || "UNCAT").slice(0, 8);
+    const row = Object.fromEntries(ITEM_KEYS.map((k) => [k, ""]));
+    const dept = String(entry.department ?? defaults.default_department ?? "1");
+    const rw = yn(entry.random_weight ?? "N", "N");
+    let margin = parseNumber(entry.margin ?? defaults.default_margin);
+    if (margin === null && (entry.margin === "" || entry.margin === null)) margin = null;
+    const price = r.price;
+    const localCost = r.cost;
+    let unitSrp = null, unitCost = null;
+    if (price !== null && price > 0 && localCost !== null && localCost >= 0) {
+      unitSrp = Math.round(price * 100) / 100;
+      unitCost = Math.round(localCost * 100) / 100;
+    } else if (price !== null && price > 0 && margin !== null) {
+      unitSrp = Math.round(price * 100) / 100;
+      unitCost = Math.round(price * (1 - margin / 100) * 100) / 100;
+    } else if (price !== null && price > 0) {
+      unitSrp = Math.round(price * 100) / 100;
+    } else {
+      warnings.push({ level: "info", code: upc, message: "no price; SRP/cost left blank" });
+    }
+    const brand = r.brand || "";
+    const brandCodeOut = defaults.brand_codes?.[brand] || brandCode(brand);
+    const vendor = defaults.default_vendor || "";
+    const keywords = splitKeywords(brand, catName, desc).slice(0, 7);
+    Object.assign(row, {
+      code: upc, description: desc, department: dept, category_code: catCode,
+      brand_code: brandCodeOut, vendor_code: vendor,
+      unit_cost: unitCost !== null ? unitCost.toFixed(2) : "",
+      margin: margin !== null && unitSrp !== null ? String(margin) : "",
+      unit_srp: unitSrp !== null ? unitSrp.toFixed(2) : "",
+      pack_size: cleanSize(r.size),
+      item_units: rw === "Y" ? "LBS" : (defaults.default_units || "EA"),
+      food_item: yn(entry.food ?? defaults.default_food, "Y"), random_weight: rw,
+      ebt_eligible: yn(defaults.default_ebt, "Y"), discountable: yn(defaults.default_discountable, "Y"),
+      taxable: yn(defaults.default_taxable, "N"), shelf_tags: yn(defaults.default_shelf_tags, "Y"),
+      receipt_desc: receiptDescription(desc),
+      expiry_days: String(defaults.default_expiry_days ?? ""),
+      qty_on_hand: String(Math.max(0, Math.trunc(r.qty || 0))),
+      active: "Y",
+      date_added: formatDateUs(String(r.created_at || "").slice(0, 10)),
+      location: "",
+    });
+    keywords.forEach((kw, i) => { row[`keyword${i + 1}`] = kw; });
+    itemRows.push(row);
+    if (unitSrp !== null || unitCost !== null) {
+      pricingRows.push({
+        code: upc, description: desc,
+        unit_cost: unitCost !== null ? unitCost.toFixed(2) : "",
+        unit_srp: unitSrp !== null ? unitSrp.toFixed(2) : "",
+        qty_case: "", case_cost: "", case_retail: "",
+      });
+    }
+    if (categoryByCode.size && catName && !categoryByCode.has(catCode)) {
+      // category row exists for each used category name; code duplicates possible
+    }
+  }
+  for (const d of duplicates) {
+    warnings.push({ level: "info", code: displayUpc(d.upc), message: `duplicate GTIN in ${d.source_db} merged into ${d.chosen.source_db} row` });
+  }
+  const prefix = String(options.prefix || "001").replace(/[^A-Za-z0-9]/g, "") || "001";
+  const files = {
+    categories: { name: "ITMCAT.TXT", text: writeTableText(CATEGORY_COLUMNS, catRows, { preamble: CATEGORY_PREAMBLE }) },
+    items: { name: `ITEMS${prefix}.TXT`, text: writeTableText(ITEM_COLUMNS, itemRows, { preamble: ITEM_PREAMBLE }) },
+  };
+  if (options.write_pricing !== false && pricingRows.length) {
+    files.pricing = { name: `IPTMP${prefix}.TXT`, text: writeTableText(PRICING_COLUMNS, pricingRows, { preamble: PRICING_PREAMBLE }) };
+  }
+  const summary = {
+    databases: catalog.databases,
+    local_rows: products.length, items: itemRows.length, categories: catRows.length,
+    pricing_rows: pricingRows.length, duplicates_merged: duplicates.length,
+    warnings: warnings.filter((w) => w.level === "warn").length,
+    notes: warnings.filter((w) => w.level !== "warn").length,
+    duplicates: duplicates.map((d) => ({ upc: d.upc, source_db: d.source_db, kept_db: d.chosen.source_db, title: d.title || "" })),
+  };
+  const manifest = {
+    generated_at: new Date().toISOString(),
+    source: "spoiled-rotten.date /co-pos/bridge (cloud inventory catalog)",
+    files: Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v.name])),
+    summary,
+    warnings: warnings.filter((w) => w.level === "warn"),
+    notes: warnings.filter((w) => w.level !== "warn"),
+  };
+  files.manifest = { name: "manifest.json", text: JSON.stringify(manifest, null, 2) + "\n" };
+  return {
+    files, manifest, summary, warnings, itemRows, categoryRows: catRows,
+    pricingRows, mapping: { ...mappingInput, ...defaults, categories: categoryMap },
+  };
+}

@@ -9,7 +9,7 @@
 |---|---|
 | **Name** | Spoilage Tracker (cloud umbrella: Spoiled Rotten) |
 | **Repos** | https://github.com/Punkmaxxx/spoilage-tracker (public, `main`) · private data repo `Punkmaxxx/spoilage-tracker-data` |
-| **Live** | https://spoiled-rotten.date (`/` landing, `/spoilage/`, `/inventory/`; also `www`) |
+| **Live** | https://spoiled-rotten.date (`/` landing, `/spoilage/`, `/inventory/`, `/co-pos/` simulator & bridge area; also `www`) |
 | **Local path** | `/home/zoat/Public/sandbox/spoilage-tracker` |
 | **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
@@ -21,6 +21,29 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **CoPOS area (`/co-pos/`, 2026-12-19):** dedicated area with portal
+  (`public/co-pos/`), blue-screen web simulator (`/co-pos/sim/`) and bridge
+  (`/co-pos/bridge/`), sharing the existing session cookie/roles and D1.
+  Worker modules `src/copos_sim.js`, `src/copos_bridge.js`,
+  `src/copos_app_source.js`; browser/Node shared stdlib codecs
+  `public/co-pos/lib/{format,plan,xlsx,zip}.js`; migration `0010_copos.sql`
+  creates empty `copos_*` tables (no store data seeded). Routes `/api/copos/*`
+  behind normal auth. Home landing card + Spoilage/Inventory nav links added;
+  shell cache bumped to `spoiled-rotten-shell-v15` and now pre-caches
+  `/co-pos/` + `/co-pos/style.css`. `npm test` now **49/49** (adds
+  `tests/copos.test.mjs` + synthetic `.xlsx` fixture). Browser-verified
+  end-to-end with wrangler dev + disposable D1 (login, all simulator screens,
+  register sale with sale price + tax, XLSX/TXT import, bridge export/ZIP,
+  field-only price overwrite, new target DB, counts preview/apply preserving
+  shelf/back). **Deployed 2026-12-19:** Worker
+  `effb0d5a-2296-4160-bdc4-cdb6eab6ca94`; production D1 has migration
+  `0010_copos.sql` applied (7 `copos_*` tables, meta defaults, 0 seeded
+  items/categories/etc.). Live checks: `/co-pos/`, `/co-pos/sim/`,
+  `/co-pos/bridge/`, new assets 200; home + Spoilage/Inventory links;
+  shell cache v15; CSP headers; unauthenticated `/api/copos/*` 401. Deploy/
+  migration details in `web/README.md` → "CoPOS area". Web limits: no
+  TLOG/sale-file/movement/location import, no merge or backup download, single
+  tax rate, no local SQLite simulator DB.
 - **Code audit hardening (2026-12-19)** — audited all five repos and fixed
   concrete findings: Worker sessions are `v3` and bind to the current
   credential (named-user PBKDF2 hash+salt or legacy `APP_PASSWORD`), so
@@ -467,7 +490,7 @@
   heading-click sort, hiding checkboxes/inline selects/row editor/toolbar
   add-edit controls. Worker deployed
   `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`; shell cache bumped to
-  `spoiled-rotten-shell-v13`. Verified local desktop+mobile+wrangler-dev
+  `spoiled-rotten-shell-v15`. Verified local desktop+mobile+wrangler-dev
   browser flows (zero CSP violations), local D1 migration, production D1
   schema/count query, production asset contents (`pfSrp`, `pfCost`, `pfVendor`,
   `anomaliesBtn`, `mobileTableBtn`, shell v13). Tests: `npm test` 36/36,
@@ -629,7 +652,7 @@
     area insets; `viewport-fit=cover` +
     `mobile-web-app-capable`/`apple-mobile-web-app-*` meta; stats grammar
     (`1 unit`/`1 entry`). Desktop CSS unchanged.
-  - **Service worker v13 (formerly v12):** `spoiled-rotten-shell-v13` network-first shell now
+  - **Service worker v13 (formerly v12):** `spoiled-rotten-shell-v15` network-first shell now
     pre-caches `/camera-scan.js`, `/camera-scan.css`,
     `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm` so the scanner
     and WASM decoder work offline. No Worker JS/routes or D1 migration
@@ -647,7 +670,7 @@
     remain `<table>` 940px min-width. Production (mobile iPhone UA, logged
     out login page): `body.is-mobile`, `#cameraScanBtn` present/unhidden,
     direct overlay test decoded EAN-13 → `036000291452` using production WASM,
-    service worker installed `spoiled-rotten-shell-v13` containing camera +
+    service worker installed `spoiled-rotten-shell-v15` containing camera +
     vendor assets, offline reload served cached shell/login; production
     desktop UA: button absent on both apps, tables unchanged. Deployed Worker
     version: `531ae475-a84a-4452-b64b-79e2ee7311d7` (supersedes
@@ -679,7 +702,7 @@
 - **Spoilage web app** (`/spoilage/`): scanner bursts → 2-field expiry modal
   (date + stock) → D1; status table, source filter, report, export.
 - **Offline / local device backups:** both web apps are PWAs — `/sw.js`
-  shell cache (`spoiled-rotten-shell-v13`, network-first online + cached
+  shell cache (`spoiled-rotten-shell-v15`, network-first online + cached
   offline fallback, camera/vendor assets pre-cached), localStorage state snapshots
   (`spoilage_local_cache_v1`, `spoilage_catalog_v1`,
   `inventory_local_cache_v1`) and outbox queues
@@ -781,9 +804,13 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/src/lookup.js` | provider chain + inference/measures |
 | `web/src/catalog.js` | generated 60 categories + 66 rules |
 | `web/src/sync.js` | change feed + bulk import |
-| `web/public/index.html` | landing |
-| `web/public/spoilage/`, `web/public/inventory/` | app UIs |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v13`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM) |
+| `web/src/copos_sim.js` | CoPOS simulator API (items/categories/locations/meta/counts/sales/reports/exports/imports, read-only app source) |
+| `web/src/copos_bridge.js` | CoPOS bridge API (cloud catalog, field-selective safe item import, counts preserving shelf/back split) |
+| `web/src/copos_app_source.js` | read-only derived CoPOS view over cloud inventory catalog for simulator SOURCE=app |
+| `web/public/index.html` | landing (includes CoPOS Area card) |
+| `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
+| `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v15`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |

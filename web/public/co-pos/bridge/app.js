@@ -1,0 +1,600 @@
+// CoPOS Bridge web app (Export cloud inventory -> CoPOS files; import CoPOS -> inventory).
+import { initAuth, roleLabel } from "../auth.js";
+import {
+  DEFAULT_MAPPING, autoCategoryMap, buildCoposExport, detectTextKind,
+  parseCategoryText, parsePricingText, parseCountsText, parseLocationText,
+  cleanText, parseNumber,
+} from "../lib/format.js";
+import {
+  parseCoposItemsText, parseCoposItemsFromRows, buildImportPlan,
+  compareCounts, resolveFieldSelection, fieldSelectionLabel, FIELD_SPECS,
+  ALL_IMPORT_FIELDS,
+} from "../lib/plan.js";
+import { parseCoposItemXlsx } from "../lib/xlsx.js";
+import { makeZip } from "../lib/zip.js";
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const MAPPING_KEY = "copos_bridge_mapping_v1";
+
+const state = {
+  session: null, catalog: null, selectedDbs: new Set(),
+  mapping: { categories: {} },
+  exportResult: null, previewKey: "categories",
+  tab: "export",
+  importData: null, importPlan: null, countsPreview: null,
+  busy: false, selectedFileKey: null,
+};
+let auth;
+
+function notice(msg, isError = false) {
+  const el = $("notice");
+  if (!el) return;
+  el.textContent = msg || "";
+  el.classList.toggle("error", Boolean(isError) && Boolean(msg));
+}
+function logLine(line) {
+  const el = $("importLog");
+  if (!el) return;
+  el.textContent += (el.textContent ? "\n" : "") + line;
+}
+function canWrite() { return Boolean(state.session?.permissions?.canWriteInventory); }
+function isAdmin() { return Boolean(state.session?.permissions?.canManageDatabases); }
+
+function loadSavedMapping() {
+  try {
+    const raw = localStorage.getItem(MAPPING_KEY);
+    if (!raw) return { categories: {} };
+    const parsed = JSON.parse(raw);
+    return { categories: parsed && typeof parsed.categories === "object" ? parsed.categories : {} };
+  } catch (_) { return { categories: {} }; }
+}
+function saveMapping() {
+  try { localStorage.setItem(MAPPING_KEY, JSON.stringify(state.mapping)); } catch (_) {}
+}
+
+async function loadCatalog(quiet = false) {
+  const data = await auth.api("/api/copos/bridge/catalog");
+  state.catalog = data;
+  const validSlugs = new Set(data.databases.map((d) => d.slug));
+  if (!state.selectedDbs.size) for (const d of data.databases) state.selectedDbs.add(d.slug);
+  for (const s of [...state.selectedDbs]) if (!validSlugs.has(s)) state.selectedDbs.delete(s);
+  renderCatalogMeta();
+  renderDbPicker();
+  renderMappingTable();
+  renderTargetSelect();
+  if (!quiet) notice("");
+}
+
+function renderCatalogMeta() {
+  const c = state.catalog;
+  const el = $("stats");
+  if (!el || !c) return;
+  el.textContent = `${c.databases.length} database(s) · ${c.products.length.toLocaleString()} product(s) · ${c.categories.length} categories`;
+}
+
+function renderDbPicker() {
+  const box = $("dbPicker");
+  if (!box || !state.catalog) return;
+  if (!state.catalog.databases.length) {
+    box.innerHTML = `<div class="hint">No cloud inventory databases yet. Add products in Barcode Inventory first.</div>`;
+    return;
+  }
+  box.innerHTML = state.catalog.databases.map((d) => `<label class="db-check">
+    <input type="checkbox" data-db="${esc(d.slug)}" ${state.selectedDbs.has(d.slug) ? "checked" : ""}>
+    <span>${esc(d.label)}</span>
+    <span class="count">${d.count} items · ${d.units} units</span>
+  </label>`).join("");
+  box.querySelectorAll("input[data-db]").forEach((cb) => cb.addEventListener("change", () => {
+    if (cb.checked) state.selectedDbs.add(cb.dataset.db); else state.selectedDbs.delete(cb.dataset.db);
+    invalidateExport();
+  }));
+}
+
+function usedCategories() {
+  const set = new Set((state.catalog?.products || []).map((p) => p.category).filter(Boolean));
+  return [...set].sort((a, b) => a.localeCompare(b));
+}
+
+function mergedMappingEntries() {
+  const used = usedCategories();
+  const auto = autoCategoryMap(used, DEFAULT_MAPPING);
+  const out = [];
+  for (const name of used) {
+    const override = state.mapping.categories?.[name] || {};
+    out.push([name, { ...auto[name], ...override }]);
+  }
+  return out;
+}
+
+function renderMappingTable() {
+  const body = $("mapBody");
+  if (!body) return;
+  const entries = mergedMappingEntries();
+  if (!entries.length) {
+    body.innerHTML = `<tr><td colspan="7" class="wrap-more">No categorized products in the cloud catalog yet. The export will use Uncategorized defaults.</td></tr>`;
+    return;
+  }
+  body.innerHTML = entries.map(([name, e]) => `<tr data-cat="${esc(name)}">
+    <td class="cat-name" title="${esc(name)}">${esc(name)}</td>
+    <td>${mapInput(name, "code", e.code, 8, "text")}</td>
+    <td>${mapInput(name, "description", e.description, 30, "text")}</td>
+    <td>${mapInput(name, "department", e.department, 4, "text", "70px")}</td>
+    <td>${mapSelect(name, "food", e.food, ["Y", "N"], "56px")}</td>
+    <td>${mapSelect(name, "random_weight", e.random_weight, ["Y", "N"], "56px")}</td>
+    <td>${mapInput(name, "margin", e.margin, 6, "number", "70px")}</td>
+  </tr>`).join("");
+  body.querySelectorAll("input[data-field], select[data-field]").forEach((el) => {
+    const cat = el.dataset.cat, field = el.dataset.field;
+    el.addEventListener("change", () => {
+      if (!state.mapping.categories[cat]) state.mapping.categories[cat] = {};
+      state.mapping.categories[cat][field] = el.value;
+      saveMapping();
+      invalidateExport();
+    });
+  });
+}
+function mapInput(cat, field, value, maxlength, type, width = "") {
+  return `<input type="${type}" data-cat="${esc(cat)}" data-field="${field}" value="${esc(value ?? "")}" ${maxlength ? `maxlength="${maxlength}"` : ""} ${width ? `style="width:${width}"` : ""}>`;
+}
+function mapSelect(cat, field, value, options, width) {
+  return `<select data-cat="${esc(cat)}" data-field="${field}" style="width:${width}">${options.map((o) => `<option value="${o}" ${String(value || "").toUpperCase() === o ? "selected" : ""}>${o}</option>`).join("")}</select>`;
+}
+
+function invalidateExport() {
+  state.exportResult = null;
+  $("exportSummary").innerHTML = "";
+  $("exportWarnings").innerHTML = "";
+  $("exportDownloads").innerHTML = "";
+  $("exportPreviewWrap").classList.add("hidden");
+  $("downloadZipBtn").disabled = true;
+  if (state.catalog) notice("Export inputs changed — press Generate CoPOS files again.", false);
+}
+
+function generateExport() {
+  if (!state.catalog) { notice("Catalog is not loaded yet.", true); return; }
+  if (!state.selectedDbs.size) { notice("Select at least one inventory database to export.", true); return; }
+  const prefix = ($("prefixInput")?.value || "001").trim() || "001";
+  const writePricing = Boolean($("writePricing")?.checked);
+  try {
+    const built = buildCoposExport(state.catalog, { ...state.mapping, categories: state.mapping.categories || {} }, {
+      databases: [...state.selectedDbs], prefix, write_pricing: writePricing,
+    });
+    state.exportResult = built;
+    state.previewKey = built.files.items ? "items" : "categories";
+    renderExportResult(built);
+    notice(`Generated ${built.summary.items} items, ${built.summary.categories} categories, ${built.summary.pricing_rows} pricing rows (${built.summary.warnings} warnings).`);
+  } catch (err) {
+    notice(err.message || "Export failed.", true);
+  }
+}
+
+function renderExportResult(built) {
+  const s = built.summary;
+  $("exportSummary").innerHTML = [
+    ["Local rows", s.local_rows], ["Items", s.items], ["Categories", s.categories],
+    ["Pricing rows", s.pricing_rows], ["Duplicates merged", s.duplicates_merged],
+    ["Warnings", s.warnings], ["Notes", s.notes],
+  ].map(([k, v]) => `<div class="summary-card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  const warns = built.warnings || [];
+  const shown = warns.slice(0, 40);
+  $("exportWarnings").innerHTML = shown.map((w) => `<div class="${w.level === "warn" ? "warn-item" : "note-item"}">${esc(w.level === "warn" ? "WARN" : "NOTE")} ${esc(w.code || "")} — ${esc(w.message)}</div>`).join("")
+    + (warns.length > shown.length ? `<div class="wrap-more">… ${warns.length - shown.length} more warning(s) in manifest.json</div>` : "");
+  const downloads = $("exportDownloads");
+  downloads.innerHTML = "";
+  for (const [key, f] of Object.entries(built.files)) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "btn"; b.textContent = `Download ${f.name}`;
+    b.addEventListener("click", () => downloadText(f.name, f.text, f.name.endsWith(".json") ? "application/json" : "text/tab-separated-values"));
+    downloads.appendChild(b);
+  }
+  $("downloadZipBtn").disabled = false;
+  const sel = $("previewSelect");
+  sel.innerHTML = Object.entries(built.files).map(([k, f]) => `<option value="${k}">${esc(f.name)}</option>`).join("");
+  sel.value = state.previewKey;
+  $("exportPreviewWrap").classList.remove("hidden");
+  renderPreview();
+  sel.onchange = () => { state.previewKey = sel.value; renderPreview(); };
+}
+
+function renderPreview() {
+  const built = state.exportResult;
+  if (!built) return;
+  const key = state.previewKey;
+  const f = built.files[key] || Object.values(built.files)[0];
+  if (!f) return;
+  $("previewMeta").textContent = `${f.text.length.toLocaleString()} chars · ${f.text.split(/\r?\n/).length.toLocaleString()} lines`;
+  const limit = 24000;
+  $("filePreview").textContent = f.text.length > limit
+    ? f.text.slice(0, limit) + `\n… [preview truncated — download ${f.name} for the full file]`
+    : f.text;
+}
+
+function downloadText(name, text, mime = "text/plain") {
+  const blob = text instanceof Blob ? text : new Blob([text], { type: mime + ";charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function downloadZip() {
+  const built = state.exportResult;
+  if (!built) return;
+  const zip = makeZip(Object.values(built.files).map((f) => ({ name: f.name, data: f.text })));
+  downloadText("copos-export.zip", new Blob([zip], { type: "application/zip" }), "application/zip");
+  notice("Downloaded copos-export.zip.");
+}
+
+// ---------------------------------------------------------------------------
+// Tabs
+// ---------------------------------------------------------------------------
+function setTab(tab) {
+  state.tab = tab;
+  $("tabExport").classList.toggle("active", tab === "export");
+  $("tabImport").classList.toggle("active", tab === "import");
+  $("exportPanel").classList.toggle("hidden", tab !== "export");
+  $("importPanel").classList.toggle("hidden", tab !== "import");
+}
+
+// ---------------------------------------------------------------------------
+// Import
+// ---------------------------------------------------------------------------
+function renderTargetSelect() {
+  if (!state.catalog || !$("targetSelect")) return;
+  const sel = $("targetSelect");
+  const prev = sel.value;
+  const existing = state.catalog.databases.map((d) => `<option value="${esc(d.slug)}">${esc(d.label)} (${d.count})</option>`).join("");
+  const hasCoposImport = state.catalog.databases.some((d) => d.slug === "copos-import");
+  sel.innerHTML = `${existing}<option value="__new__">+ New database label…</option>`;
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  else if (hasCoposImport) sel.value = "copos-import";
+  else sel.value = "__new__";
+  updateNewTargetVisibility();
+  sel.onchange = () => { updateNewTargetVisibility(); clearPlan(); };
+}
+function updateNewTargetVisibility() {
+  const wrap = $("newTargetWrap");
+  if (!wrap) return;
+  wrap.classList.toggle("hidden", $("targetSelect")?.value !== "__new__");
+}
+function chosenTargetLabel() {
+  const sel = $("targetSelect");
+  if (!sel) return "copos-import";
+  if (sel.value === "__new__") return ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
+  const db = state.catalog?.databases.find((d) => d.slug === sel.value);
+  return db ? db.label : ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
+}
+function selectedFieldsFromUi() {
+  const boxes = [...document.querySelectorAll("#fieldChecks input[data-field]")];
+  const sel = boxes.filter((b) => b.checked).map((b) => b.dataset.field);
+  if (!sel.length) throw new Error("Select at least one import field (or use All fields).");
+  if (sel.length === ALL_IMPORT_FIELDS.length) return null;
+  return sel;
+}
+function setFieldChecks(fields) {
+  const all = fields === "all" || fields === null;
+  for (const b of document.querySelectorAll("#fieldChecks input[data-field]")) {
+    b.checked = all ? true : fields.includes(b.dataset.field);
+  }
+  clearPlan();
+}
+function clearPlan() {
+  state.importPlan = null;
+  $("applyPlanBtn").disabled = true;
+  $("planSummary").innerHTML = "";
+  $("planWarnings").innerHTML = "";
+  $("planTableWrap").innerHTML = "";
+  $("planMeta").textContent = "";
+  state.countsPreview = null;
+  if ($("applyCountsBtn")) $("applyCountsBtn").disabled = true;
+  if ($("countsSummary")) $("countsSummary").innerHTML = "";
+  if ($("countsTableWrap")) $("countsTableWrap").innerHTML = "";
+  if ($("countsMeta")) $("countsMeta").textContent = "";
+}
+
+function clearImportPanels() {
+  $("itemsImportOptions").classList.add("hidden");
+  $("countsImportOptions").classList.add("hidden");
+  $("passiveImportInfo").classList.add("hidden");
+  $("importFileSummary").innerHTML = "";
+  $("passiveInfoBody").innerHTML = "";
+  $("importLog").textContent = "";
+  clearPlan();
+}
+
+async function handleImportFile(file) {
+  if (!file) return;
+  if (!state.catalog) await loadCatalog(true).catch(() => {});
+  clearImportPanels();
+  state.importData = null;
+  state.selectedFileKey = null;
+  $("fileInfo").textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
+  logLine(`Reading ${file.name}…`);
+  try {
+    const low = file.name.toLowerCase();
+    if (low.endsWith(".xlsx") || low.endsWith(".xlsm")) {
+      const parsed = await parseCoposItemXlsx(await file.arrayBuffer());
+      const rows = parseCoposItemsFromRows(parsed.rows);
+      state.importData = { kind: "items", rows, fileName: file.name, sourceKind: "xlsx", meta: parsed.meta, rawCount: parsed.rows.length };
+      logLine(`CoPOS 4.1 XLSX parsed: ${parsed.rows.length} item row(s), sheet ${parsed.meta.sheet}; extras: ${parsed.meta.extra_headers.join(", ") || "none"}; ignored headers: ${parsed.meta.ignored_headers.join(", ") || "none"}.`);
+      renderImportFileSummary();
+      notice(`XLSX parsed: ${parsed.rows.length} item rows. Nothing written yet — review fields and preview.`);
+      return;
+    }
+    const text = await file.text();
+    const kind = detectTextKind(file.name, text);
+    logLine(`Detected file kind: ${kind}`);
+    if (kind === "items") {
+      const rows = parseCoposItemsText(text);
+      state.importData = { kind: "items", rows, fileName: file.name, sourceKind: "template", rawCount: rows.length };
+      renderImportFileSummary();
+      notice(`ITEMS template parsed: ${rows.length} item rows. Review fields and preview.`);
+    } else if (kind === "pricing") {
+      const pricing = parsePricingText(text);
+      const rows = parseCoposItemsFromRows(pricing.map((r) => ({
+        code: r.code, description: r.description, unit_cost: r.unit_cost, unit_srp: r.unit_srp,
+        qty_case: r.qty_case, case_cost: r.case_cost, case_retail: r.case_retail,
+      })));
+      state.importData = { kind: "items", rows, fileName: file.name, sourceKind: "pricing", rawCount: rows.length };
+      logLine(`Pricing file parsed: ${rows.length} price row(s) — use Price (SRP) field with Preview/Apply.`);
+      renderImportFileSummary();
+      notice(`IPTMP pricing parsed: ${rows.length} rows. Tick Prices only and preview to update SRPs.`);
+    } else if (kind === "counts") {
+      const rows = parseCountsText(text);
+      const m = /IN(\d{4})(\d{2})/i.exec(file.name);
+      const month = m ? `${m[1]}-${m[2]}` : "";
+      state.importData = { kind: "counts", rows, month, fileName: file.name, rawCount: rows.length };
+      logLine(`Counts parsed: ${rows.length} row(s), month ${month || "(current)"}.`);
+      renderImportFileSummary();
+      notice(`Counts parsed: ${rows.length} rows. Compare counts before applying.`);
+    } else if (kind === "categories") {
+      const rows = parseCategoryText(text);
+      state.importData = { kind: "categories", rows, fileName: file.name, rawCount: rows.length };
+      logLine(`Categories parsed: ${rows.length} row(s) (reference only — categories are exported from cloud inventory; use CoPOS simulator 4.2 or ITMCAT in 10.6 to load categories into the simulator).`);
+      renderImportFileSummary();
+    } else if (kind === "location") {
+      const rows = parseLocationText(text);
+      state.importData = { kind: "location", rows, fileName: file.name, rawCount: rows.length };
+      logLine(`Location file parsed: ${rows.length} location row(s) (reference only in web bridge).`);
+      renderImportFileSummary();
+    } else {
+      state.importData = { kind: kind || "unknown", rows: [], fileName: file.name, rawCount: 0 };
+      logLine(`File kind ${kind}; no web bridge parser/apply for this file type yet.`);
+      renderImportFileSummary();
+    }
+  } catch (err) {
+    logLine(`ERROR: ${err.message || err}`);
+    notice(err.message || "Could not parse file.", true);
+  }
+}
+
+function renderImportFileSummary() {
+  const d = state.importData;
+  if (!d) return;
+  $("importFileSummary").innerHTML = [
+    ["File kind", d.kind === "items" ? (d.sourceKind === "xlsx" ? "items (XLSX snapshot)" : d.sourceKind === "pricing" ? "pricing → items" : "items template") : d.kind],
+    ["Parsed rows", d.rows.length], ["Source rows", d.rawCount ?? d.rows.length],
+  ].map(([k, v]) => `<div class="summary-card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  if (d.kind === "items") {
+    $("itemsImportOptions").classList.remove("hidden");
+    renderTargetSelect();
+    updateNewTargetVisibility();
+    $("planMeta").textContent = `${d.rows.length} row(s) parsed — fields selectable; match by canonical UPC/alt code against ${state.catalog?.products.length || 0} cloud product rows.`;
+    logLine(`Rows ready for bridge import: ${d.rows.length}.`);
+  } else if (d.kind === "counts") {
+    $("countsImportOptions").classList.remove("hidden");
+    $("countsMeta").textContent = `${d.rows.length} count row(s) · file month ${d.month || "(current)"}`;
+  } else {
+    $("passiveImportInfo").classList.remove("hidden");
+    const preview = (d.rows || []).slice(0, 120).map((r) => `${r.code || r.location_code || ""} — ${r.description || ""}${r.quantity !== undefined ? " — qty " + r.quantity : (r.linear_feet !== undefined ? " — " + r.linear_feet + " ft" : "")}`).join("\n");
+    $("passiveInfoBody").innerHTML = `<p class="hint">${esc(d.kind)} file has ${d.rows.length} parsed row(s). This type is shown for reference only in the web bridge; no inventory writes apply.</p>`
+      + (preview ? `<pre class="file-preview">${esc(preview)}</pre>` : "");
+  }
+}
+
+function previewPlan() {
+  if (!state.importData || state.importData.kind !== "items") return;
+  let fields;
+  try { fields = selectedFieldsFromUi(); } catch (err) { notice(err.message, true); return; }
+  const options = {
+    fields,
+    overwrite: Boolean($("optOverwrite").checked),
+    overwrite_qty: Boolean($("optOverwriteQty").checked),
+    apply_new: !Boolean($("optNoNew").checked),
+    target_label: chosenTargetLabel(),
+    mapping: state.mapping,
+  };
+  try {
+    const plan = buildImportPlan(state.importData.rows, state.catalog, options);
+    state.importPlan = { plan, options };
+    renderPlan(plan, options);
+    logLine(`Plan built: matched ${plan.counts.matched}, new ${plan.counts.new}, conflicts ${plan.counts.conflicts}, duplicate CoPOS rows ${plan.counts.duplicate_copos}. Fields: ${fieldSelectionLabel(plan.selected_fields)}.`);
+    $("applyPlanBtn").disabled = !canWrite() || !plan.entries.length;
+    if (!canWrite()) notice("Plan ready, but your account is read-only — applying is disabled.", true);
+    else notice("Plan ready — review below, then Apply import.");
+  } catch (err) {
+    notice(err.message || "Could not build import plan.", true);
+  }
+}
+
+function renderPlan(plan, options) {
+  const c = plan.counts;
+  $("planSummary").innerHTML = [
+    ["Matched", c.matched], ["New", c.new], ["Conflicts", c.conflicts],
+    ["Duplicate CoPOS", c.duplicate_copos], ["Fields", fieldSelectionLabel(plan.selected_fields)],
+    ["Target DB", plan.target_label || options.target_label],
+  ].map(([k, v]) => `<div class="summary-card"><div class="k">${esc(k)}</div><div class="v" style="${k === "Fields" || k === "Target DB" ? "font-size:14px" : ""}">${esc(v)}</div></div>`).join("");
+  $("planMeta").textContent = `Options: ${options.overwrite ? "overwrite differing fields" : "fill empty only"} · ${options.overwrite_qty ? "overwrite QOH" : "leave existing quantities"} · ${options.apply_new ? "create new items" : "update existing only"}`;
+  const warns = [];
+  for (const e of plan.entries) {
+    if (e.conflicts?.length) warns.push({ level: "warn", text: `${e.item_code}: conflicts — ${e.conflicts.map((x) => `${FIELD_SPECS[x.field]?.gui_label || x.field}: local ${JSON.stringify(x.ours)} vs CoPOS ${JSON.stringify(x.copos)}`).join("; ")}` });
+  }
+  const shownWarn = warns.slice(0, 60);
+  $("planWarnings").innerHTML = shownWarn.map((w) => `<div class="${w.level === "warn" ? "warn-item" : "note-item"}">${esc(w.text)}</div>`).join("")
+    + (warns.length > shownWarn.length ? `<div class="wrap-more">… ${warns.length - shownWarn.length} more conflicted item(s)</div>` : "");
+  const shown = plan.entries.slice(0, 250);
+  const fillKeys = (e) => Object.keys(e.fill || {}).filter((k) => k !== "upc" && k !== "lookup_status" && k !== "lookup_sources").map((k) => `${FIELD_SPECS[k]?.gui_label || k}=${esc(e.fill[k])}`).join(", ");
+  const conflictText = (e) => (e.conflicts || []).map((x) => `${FIELD_SPECS[x.field]?.gui_label || x.field}: ${esc(x.ours)}→${esc(x.copos)}`).join("; ");
+  $("planTableWrap").innerHTML = shown.length ? `<table class="plan-table">
+    <thead><tr><th>Status</th><th>CoPOS code</th><th>CoPOS description</th><th>Match / local</th><th>Fill / change</th><th>Conflicts</th></tr></thead>
+    <tbody>${shown.map((e) => {
+      const localText = e.local ? `${e.local.db || e.local.db_slug} · ${e.local.upc}` : "—";
+      return `<tr class="${e.status === "new" ? "row-new" : ""}">
+        <td><span class="status-pill ${e.status === "matched" ? "status-matched" : "status-new"}">${e.status === "new" ? "new" : "matched"}</span>${(e.conflicts || []).length ? `<br><span class="status-pill status-conflict">${e.conflicts.length} conflict(s)</span>` : ""}</td>
+        <td class="mono">${esc(e.item_code || "")}</td>
+        <td title="${esc(e.copos?.description || "")}">${esc(e.copos?.description || "")}</td>
+        <td title="${esc(localText)}">${esc(localText)}</td>
+        <td title="${fillKeys(e)}">${fillKeys(e) || "—"}</td>
+        <td title="${conflictText(e)}">${conflictText(e) || "—"}</td>
+      </tr>`;
+    }).join("")}</tbody></table>${plan.entries.length > shown.length ? `<div class="wrap-more">Preview shows first ${shown.length} of ${plan.entries.length} entries; Apply processes all rows in batches.</div>` : ""}`
+    : `<div class="wrap-more">No entries — the file had no usable item codes.</div>`;
+}
+
+async function applyPlan() {
+  if (!state.importPlan || !canWrite() || state.busy) return;
+  const { options } = state.importPlan;
+  const rows = state.importData.rows;
+  state.busy = true;
+  $("applyPlanBtn").disabled = true;
+  let added = 0, updated = 0, skipped = 0, conflicts = 0, createdDb = false, errors = 0;
+  try {
+    logLine(`Applying import to target "${options.target_label}" in batches…`);
+    for (let i = 0; i < rows.length; i += 200) {
+      const chunk = rows.slice(i, i + 200);
+      const res = await auth.api("/api/copos/bridge/import", {
+        method: "POST", body: {
+          rows: chunk, fields: options.fields, overwrite: options.overwrite,
+          overwrite_qty: options.overwrite_qty, apply_new: options.apply_new,
+          target_label: options.target_label, mapping: options.mapping,
+        },
+      });
+      added += res.added || 0; updated += res.updated || 0; skipped += res.skipped || 0;
+      conflicts += res.conflicts || 0; errors += (res.items || []).filter((x) => x.status === "missing_local").length;
+      createdDb = createdDb || Boolean(res.created_db);
+      logLine(`  ${Math.min(i + 200, rows.length)}/${rows.length} — added ${added}, updated ${updated}, skipped ${skipped}${res.created_db ? ", target database created" : ""}`);
+    }
+    logLine(`DONE — added ${added}, updated ${updated}, skipped ${skipped}, conflicts seen ${conflicts}, created target DB ${createdDb ? "yes" : "no"}.`);
+    notice(`Import applied: added ${added}, updated ${updated}, skipped ${skipped}.`);
+    state.importPlan = null;
+    await loadCatalog(true);
+  } catch (err) {
+    logLine(`ERROR: ${err.message || err}`);
+    notice(err.message || "Import failed.", true);
+  } finally {
+    state.busy = false;
+    $("applyPlanBtn").disabled = true;
+  }
+}
+
+function previewCounts() {
+  if (!state.importData || state.importData.kind !== "counts") return;
+  try {
+    const result = compareCounts(state.importData.rows, state.catalog);
+    state.countsPreview = result;
+    const matched = result.entries.filter((e) => e.matched);
+    const variance = matched.filter((e) => e.delta !== 0);
+    $("countsSummary").innerHTML = [
+      ["Total rows", result.counts.total], ["Matched", result.counts.matched],
+      ["Not found", result.counts.not_found], ["Variance rows", variance.length],
+    ].map(([k, v]) => `<div class="summary-card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+    $("countsMeta").textContent = `${state.importData.rows.length} row(s) · month ${state.importData.month || "(current)"} · updates matched cloud inventory rows and preserves shelf/back split`;
+    const shown = result.entries.slice(0, 300);
+    $("countsTableWrap").innerHTML = shown.length ? `<table class="counts-table">
+      <thead><tr><th>Code</th><th>Status</th><th>Local product</th><th>Current QOH</th><th>Counted</th><th>Variance</th></tr></thead>
+      <tbody>${shown.map((e) => `<tr>
+        <td class="mono">${esc(e.code)}</td>
+        <td>${e.matched ? (e.delta === 0 ? `<span class="status-pill status-matched">match</span>` : `<span class="status-pill status-conflict">variance</span>`) : `<span class="status-pill status-unchanged">not found</span>`}</td>
+        <td title="${esc(e.title || "")}">${e.matched ? `${esc(e.source_db)} · ${esc(e.upc)} — ${esc(e.title || "")}` : "—"}</td>
+        <td>${e.matched ? esc(e.current_qty) : "—"}</td>
+        <td>${esc(e.counted_qty)}</td>
+        <td>${e.matched ? esc(e.delta) : "—"}</td>
+      </tr>`).join("")}</tbody></table>${result.entries.length > shown.length ? `<div class="wrap-more">Showing first ${shown.length} of ${result.entries.length} rows.</div>` : ""}`
+      : `<div class="wrap-more">No count rows parsed.</div>`;
+    $("applyCountsBtn").disabled = !canWrite() || !matched.length;
+    if (!canWrite()) notice("Counts compared, but your account is read-only — applying is disabled.", true);
+    else notice("Counts compared — review and Apply counts.");
+    logLine(`Counts comparison: matched ${result.counts.matched}, not found ${result.counts.not_found}, variance ${variance.length}.`);
+  } catch (err) { notice(err.message || "Could not compare counts.", true); }
+}
+
+async function applyCounts() {
+  if (!state.importData || state.importData.kind !== "counts" || !canWrite() || state.busy) return;
+  state.busy = true;
+  $("applyCountsBtn").disabled = true;
+  let updated = 0, notFound = 0, skipped = 0;
+  try {
+    const rows = state.importData.rows;
+    logLine(`Applying counts for month ${state.importData.month || "(current)"} in batches…`);
+    for (let i = 0; i < rows.length; i += 200) {
+      const chunk = rows.slice(i, i + 200).map((r) => ({ code: r.code, quantity: r.quantity }));
+      const res = await auth.api("/api/copos/bridge/import/counts", { method: "POST", body: { rows: chunk, month: state.importData.month || "" } });
+      updated += res.updated || 0; notFound += res.not_found || 0; skipped += res.skipped || 0;
+      logLine(`  ${Math.min(i + 200, rows.length)}/${rows.length} — updated ${updated}, not found ${notFound}`);
+    }
+    logLine(`DONE — updated ${updated}, not found ${notFound}, skipped ${skipped}.`);
+    notice(`Counts applied: updated ${updated}, not found ${notFound}.`);
+    await loadCatalog(true);
+  } catch (err) {
+    logLine(`ERROR: ${err.message || err}`);
+    notice(err.message || "Counts import failed.", true);
+  } finally {
+    state.busy = false;
+    $("applyCountsBtn").disabled = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Boot / events
+// ---------------------------------------------------------------------------
+async function boot(session) {
+  state.session = session;
+  state.mapping = loadSavedMapping();
+  $("tabExport").addEventListener("click", () => setTab("export"));
+  $("tabImport").addEventListener("click", () => setTab("import"));
+  $("refreshCatalogBtn").addEventListener("click", async () => {
+    try { await loadCatalog(); notice("Catalog refreshed."); } catch (err) { notice(err.message, true); }
+  });
+  $("autoMapBtn").addEventListener("click", () => {
+    state.mapping = { categories: {} };
+    saveMapping();
+    renderMappingTable();
+    invalidateExport();
+    notice("Category mapping reset to deterministic auto codes.");
+  });
+  $("generateBtn").addEventListener("click", generateExport);
+  $("downloadZipBtn").addEventListener("click", downloadZip);
+  $("prefixInput").addEventListener("change", invalidateExport);
+  $("writePricing").addEventListener("change", invalidateExport);
+  $("importFile").addEventListener("change", (ev) => {
+    const f = ev.target.files?.[0];
+    if (f) handleImportFile(f);
+  });
+  $("fieldsAllBtn").addEventListener("click", () => setFieldChecks("all"));
+  $("fieldsPricesBtn").addEventListener("click", () => setFieldChecks(["price"]));
+  for (const el of document.querySelectorAll("#fieldChecks input[data-field], #optOverwrite, #optOverwriteQty, #optNoNew, #newTargetInput")) {
+    el.addEventListener("change", () => {
+      if (el.id === "newTargetInput") clearPlan();
+      else clearPlan();
+    });
+  }
+  $("previewPlanBtn").addEventListener("click", previewPlan);
+  $("applyPlanBtn").addEventListener("click", applyPlan);
+  $("previewCountsBtn").addEventListener("click", previewCounts);
+  $("applyCountsBtn").addEventListener("click", applyCounts);
+  await loadCatalog();
+  setInterval(async () => {
+    if (!auth.requireAuth() || state.busy || state.tab !== "export") return;
+    const tag = document.activeElement?.tagName;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+    try { await loadCatalog(true); } catch (_) { /* quiet */ }
+  }, 30000);
+}
+
+auth = initAuth({
+  title: "CoPOS Bridge",
+  subtitle: "Inventory ↔ CoPOS translation · shared Spoiled Rotten login",
+  onReady: boot,
+});
+auth.start();
