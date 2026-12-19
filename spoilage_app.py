@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 
 from spoilage_db import (APP_NAME, EXPORT_FIELDS, REPORT_DAYS,
                          ReferenceCatalog, SpoilageStore, build_entries,
-                         daily_report_text, expiring_entries, export_rows,
+                         csv_safe, daily_report_text, expiring_entries, export_rows,
                          filter_entries, is_valid_gtin, normalize_code,
                          normalize_location, parse_date_input, parse_quantity,
                          red_flag_items)
@@ -1645,7 +1645,8 @@ class SpoilageApp:
                 with open(path, "w", newline="", encoding="utf-8") as fh:
                     writer = csv.DictWriter(fh, fieldnames=list(EXPORT_FIELDS))
                     writer.writeheader()
-                    writer.writerows(out_rows)
+                    writer.writerows({k: csv_safe(v) for k, v in row.items()}
+                                     for row in out_rows)
         except OSError as exc:
             self._log(f"Export failed: {exc}")
             return

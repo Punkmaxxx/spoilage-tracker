@@ -21,6 +21,30 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Code audit hardening (2026-12-19)** — audited all five repos and fixed
+  concrete findings: Worker sessions are `v3` and bind to the current
+  credential (named-user PBKDF2 hash+salt or legacy `APP_PASSWORD`), so
+  changing a password/rotating the legacy secret invalidates older cookies
+  (existing production sessions must sign in once); login rejects
+  oversized username/password and burns PBKDF2 time for unknown usernames;
+  legacy admin password change clears `legacy=1`; `POST
+  /api/inventory/queue/drain` requires `canWriteInventory` (non-POST 405);
+  PATCH `/api/inventory/products/:upc` has route-level `canWriteInventory`;
+  malformed percent-encoded path params return 400; product PATCH, spoilage
+  PATCH/DELETE and desktop↔D1 bulk spoilage sync use compare-and-swap
+  retries and re-run per-field conflict checks; revive upserts use
+  `MAX(rev+1, excluded.rev)`; lookup retry limit counts the claimed attempt
+  (max 3); `ensureSyncRev` prevents sync-cursor lag; bulk sync normalizes
+  `deleted` and caps quantities; all CSV exports neutralize spreadsheet
+  formulas; desktop quantity input/bounds validated, image links restricted
+  to http(s), and `SyncedInventoryDB.set_quantity` pushes shelf/back stock;
+  CoPOS bridge count/import writes preserve shelf/back split; bulk spoilage
+  sync re-reads via `findSyncTarget` on CAS retry. Verified `npm test` 36/36,
+  `test_inventory` 111/111, `test_spoilage` 32/32, `copos-bridge` 29 (2
+  headless skips), `copos-sim` 38 (xvfb), wrangler-dev HTTP concurrency and
+  permission checks, and production deploy `8927721f-0daf-4654-b836-31b7fc74f584`
+  with matching asset hashes, hardening headers, 405 drain GET, 400 malformed
+  path, and live D1 state read.
 - `python3 -m unittest test_spoilage`: **32 offline tests**; desktop GUI
   verified under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
   dialog/strikethrough, report, recipients, plus new table headings and audit
@@ -55,9 +79,10 @@
     active). `inventory_products` now uses vendor/srp/cost/shelf_stock/
     back_stock (1,220 total units, shelf 1,220, back 0, SRP migrated on 162
     rows); old fields dropped by `0008_product_fields.sql`.
-  - Latest deployed Worker version: `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`
-    (product fields + stock split + audit highlights/Anomalies + compact
-    mobile cards/Table mode; see dated blocks below for feature details).
+  - Latest deployed Worker version: `8927721f-0daf-4654-b836-31b7fc74f584`
+    (code-audit hardening: v3 credential-bound sessions, route permission
+    guards, CAS concurrency retries, safe URL decoding, CSV-injection guards;
+    supersedes `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`).
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
     scanner bursts + manual entry; scans save a placeholder row + quantity
@@ -410,8 +435,9 @@
   `spoiled-rotten-shell-v13`. Verified local desktop+mobile+wrangler-dev
   browser flows (zero CSP violations), local D1 migration, production D1
   schema/count query, production asset contents (`pfSrp`, `pfCost`, `pfVendor`,
-  `anomaliesBtn`, `mobileTableBtn`, shell v13). Tests: `npm test` 33/33,
-  `test_inventory` 110/110, `test_spoilage` 32/32. Docs updated in both repos.
+  `anomaliesBtn`, `mobileTableBtn`, shell v13). Tests: `npm test` 36/36,
+  `test_inventory` 111/111, `test_spoilage` 32/32. Docs updated in both repos.
+  Latest deployed Worker `8927721f-0daf-4654-b836-31b7fc74f584` (audit fixes).
   D1 production snapshot now 7 DBs / 1,200 active / 1,197 unique UPCs / 16
   active expirations (102 units, 7 thrown; 6 soft-deleted).
 - **Multi-select + bulk re-lookup (desktop and web)** (2026-12-18) —
@@ -424,8 +450,8 @@
   blocking the Tk thread; `_queue_refresh()` returns bool and supports quiet
   bulk use. `TestBulkRelookup` covers screen-order selection, all-rows
   queued, already-queued summary, empty-selection hint, and live queue FIFO →
-  `test_inventory` **106/106** at the time (**110/110 now** after the
-  2026-12-19 product-field/migration/stock-warning tests; clean under
+  `test_inventory` **106/106** at the time (**111/111 now** after the
+  2026-12-19 product-field/migration/stock-warning/audit-hardening tests; clean under
   `-W error::ResourceWarning`).
   Web `/inventory/`: selection checkboxes in each Status cell, tri-state
   select-all-visible header checkbox, Ctrl/Cmd-click toggle, Shift-click range
@@ -494,7 +520,8 @@
   continuous mode. API adds `CameraScanner.playBeep`. Tests:
   `camera.test.mjs` fake-`AudioContext` test verifies exactly one sine
   oscillator at 1760 Hz, context resume/unlock, and no-Web-Audio no-op →
-  `npm test` **33/33**. Browser verification with real iPhone touch
+  `npm test` **33/33** at the time (**36/36 now** with session tests). Browser
+  verification with real iPhone touch
   emulation + real WASM EAN-13 decode (`036000291452`) + trusted tap on the
   camera button: single oscillator at 1760 Hz, no errors, delivery modal
   opened. Production `/camera-scan.js` hash matches local and contains
@@ -669,17 +696,22 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (product fields + stock split + audit
-highlights/Anomalies + compact mobile cards/Table mode + multi-select + bulk
-re-lookup + security headers + single-tone camera scan ding + mobile camera
-scanner + mobile web redesign + network-first shell v13):
-`b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a` (supersedes
-`395ddbf8-4ac5-4502-b22e-f7a07cf852ab`; D1 migrations 0005, 0006, 0007, and
+Current deployed Worker version (code-audit hardening + product fields +
+stock split + audit highlights/Anomalies + compact mobile cards/Table mode +
+multi-select + bulk re-lookup + security headers + single-tone camera scan ding
++ mobile camera scanner + mobile web redesign + network-first shell v13):
+`8927721f-0daf-4654-b836-31b7fc74f584` (supersedes
+`b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`; D1 migrations 0005, 0006, 0007, and
 0008 applied remote; pre-0008 export backup kept in scratch).
-Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
+Tests: `cd web && npm test` (Node built-in test runner, 36 tests) plus
 `python3 -m unittest test_spoilage` (32) and
-`python3 -m unittest test_inventory` (110). Production verification after
-deploy: asset hashes for `/inventory/app.js`, `/inventory/style.css`,
+`python3 -m unittest test_inventory` (111). Production verification after
+deploy: `/api/health` 200 with HSTS/CSP/XCTO/XFO/Permissions headers;
+`/api/inventory/queue/drain` GET with token → 405, unauthenticated → 401;
+`/api/products/%E0%A4%A` with token → 400 bad encoding; `/api/session`
+unauthenticated → `{authenticated:false}`; `/inventory/app.js`,
+`/spoilage/app.js`, `/sw.js` SHA-256 match local (`csvCell` guard present).
+Earlier browser verification: asset hashes for `/inventory/app.js`, `/inventory/style.css`,
 `/inventory/`, `/camera-scan.css`, `/sw.js` match local; production browser
 (admin login, CSP listener active) selected 2 rows via checkboxes, saw
 `↻ Re-lookup selected (2)`, stubbed fetch confirmed 2 sequential relookup
@@ -722,7 +754,7 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 33 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, camera mobile detection/normalization/error copy/Web Audio ding |
+| `web/tests/` | Node tests (`npm test`, 36 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls
@@ -779,8 +811,8 @@ anomaly/mobile-table controls and shell cache v13.
   `copos-bridge/samples`) now starts with a concise **Features** list;
   READMEs and HANDOFFs were re-audited against the current code (product
   fields, stock split warning, audit highlights/Anomalies, mobile cards/Table
-  mode, shell v13, migration 0008, Worker `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`,
-  tests 110/32/33 and CoPOS 29/33). `spoilage-tracker-data` gained
+  mode, shell v13, migration 0008, Worker `8927721f-0daf-4654-b836-31b7fc74f584`,
+  tests 111/32/36 and CoPOS 29/38). `spoilage-tracker-data` gained
   `HANDOFF.md` (it previously had no handoff document).
 
 ## Next steps / ideas (current)

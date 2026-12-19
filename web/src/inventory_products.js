@@ -1,7 +1,8 @@
 // Inventory product handlers: scan, edit, delete, re-lookup.
 
 import {
-  json, apiError, readJson, nowIso, nextRev, opIdFrom, findCachedOp, rememberOp,
+  json, apiError, readJson, nowIso, nextRev, ensureSyncRev, opIdFrom,
+  findCachedOp, rememberOp,
 } from "./util.js";
 import { lookupProduct } from "./lookup.js";
 import { mapProduct, loadCategories } from "./inventory.js";
@@ -168,7 +169,7 @@ export async function handleScan(request, env, auth = null) {
          updated_at = excluded.updated_at,
          created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
          updated_by = excluded.updated_by,
-         rev = excluded.rev,
+         rev = MAX(inventory_products.rev + 1, excluded.rev),
          deleted = 0
        WHERE inventory_products.deleted = 1`
     ).bind(...values).run();
@@ -195,7 +196,7 @@ export async function handleScan(request, env, auth = null) {
          updated_at = excluded.updated_at,
          created_by = CASE WHEN inventory_products.deleted = 1 THEN excluded.created_by ELSE inventory_products.created_by END,
          updated_by = excluded.updated_by,
-         rev = excluded.rev,
+         rev = MAX(inventory_products.rev + 1, excluded.rev),
          deleted = 0`
     ).bind(...values).run();
   }
@@ -203,6 +204,9 @@ export async function handleScan(request, env, auth = null) {
   const finalRow = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
+  if (finalRow && Number(finalRow.rev || 0) > rev) {
+    await ensureSyncRev(env, finalRow.rev);
+  }
   const needLookup = !finalRow || finalRow.lookup_status !== "found";
   const lookup = { queued: false, attempted: false, found: false, source: "", had_error: false };
   if (needLookup) {
@@ -235,7 +239,7 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
     return apiError("forbidden", "Staff can amend inventory quantities only (quantity on hand, shelf stock, back stock), not product metadata.", 403);
   }
   const dbSlug = url.searchParams.get("db") || body.db || "";
-  const existing = await getProductRow(env, dbSlug, upc);
+  let existing = await getProductRow(env, dbSlug, upc);
   if (!existing) return apiError("not_found", "Product not found.", 404);
   const opId = opIdFrom(request, body);
   const cached = await findCachedOp(env, opId);
@@ -303,68 +307,99 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
   if (!Object.keys(updates).length) return apiError("bad_input", "Nothing to update.", 400);
 
   const actor = actorLabel(auth);
-  const now = nowIso();
-  const meta = parseFieldMeta(existing.field_updates);
-  const currentRev = Number(existing.rev || 0);
-
-  if (!force) {
-    if (baseFields) {
-      // Per-field concurrency: only fields the client edited whose current
-      // stored value differs from the client's baseline conflict; unrelated
-      // field edits elsewhere merge cleanly.
-      const conflicts = detectFieldConflicts({
-        updates, baseFields, existing, meta,
-        fallbackActor: existing.updated_by || "",
-        fallbackAt: existing.updated_at || "",
-      });
-      if (conflicts.length) {
-        const labels = conflicts.map((c) =>
-          `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
-          `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
-        const first = conflicts[0];
-        const who = first.updated_by || existing.updated_by || "";
+  let finalRow = null;
+  let applied = false;
+  // Optimistic compare-and-swap retry: if another request writes this row
+  // between our read and UPDATE, re-read and re-evaluate conflicts so
+  // same-field edits get a prompt and different-field edits merge cleanly.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) {
+      existing = await getProductRow(env, dbSlug, upc);
+      if (!existing) return apiError("not_found", "Product not found.", 404);
+    }
+    const now = nowIso();
+    const meta = parseFieldMeta(existing.field_updates);
+    const currentRev = Number(existing.rev || 0);
+    if (!force) {
+      if (baseFields) {
+        // Per-field concurrency: only fields the client edited whose current
+        // stored value differs from the client's baseline conflict; unrelated
+        // field edits elsewhere merge cleanly.
+        const conflicts = detectFieldConflicts({
+          updates, baseFields, existing, meta,
+          fallbackActor: existing.updated_by || "",
+          fallbackAt: existing.updated_at || "",
+        });
+        if (conflicts.length) {
+          const labels = conflicts.map((c) =>
+            `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
+            `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
+          const first = conflicts[0];
+          const who = first.updated_by || existing.updated_by || "";
+          return json({
+            error: "conflict",
+            message: `${upc}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+            product: mapProduct(existing),
+            conflicts,
+            conflict: {
+              db_slug: dbSlug, upc,
+              expected_rev: hasBaseRev ? baseRev : currentRev,
+              current_rev: currentRev,
+              updated_by: who,
+              updated_at: first.updated_at || existing.updated_at || "",
+            },
+          }, 409);
+        }
+      } else if (hasBaseRev && currentRev !== baseRev) {
+        // Legacy whole-row revision check (older clients that omit base_fields).
+        const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
         return json({
           error: "conflict",
-          message: `${upc}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+          message: `${upc} was edited${who} on another device.`,
           product: mapProduct(existing),
-          conflicts,
           conflict: {
-            db_slug: dbSlug, upc,
-            expected_rev: hasBaseRev ? baseRev : currentRev,
-            current_rev: currentRev,
-            updated_by: who,
-            updated_at: first.updated_at || existing.updated_at || "",
+            db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
+            updated_by: existing.updated_by || "", updated_at: existing.updated_at || "",
           },
         }, 409);
       }
-    } else if (hasBaseRev && currentRev !== baseRev) {
-      // Legacy whole-row revision check (older clients that omit base_fields).
-      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
-      return json({
-        error: "conflict",
-        message: `${upc} was edited${who} on another device.`,
-        product: mapProduct(existing),
-        conflict: {
-          db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
-          updated_by: existing.updated_by || "", updated_at: existing.updated_at || "",
-        },
-      }, 409);
+    }
+
+    const rev = await nextRev(env);
+    const changedFields = changedUpdateFields(existing, updates);
+    const write = {
+      ...updates,
+      updated_at: now,
+      updated_by: actor,
+      rev,
+      field_updates: mergeFieldMeta(existing.field_updates, changedFields, actor, now, rev),
+    };
+    const sets = Object.keys(write).map((k) => `${k} = ?`).join(", ");
+    const res = await env.DB.prepare(
+      `UPDATE inventory_products SET ${sets} WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+    ).bind(...Object.values(write), dbSlug, upc, currentRev).run();
+    if (Number(res.meta?.changes || 0) > 0) {
+      finalRow = await env.DB.prepare(
+        "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+      ).bind(dbSlug, upc).first();
+      applied = true;
+      break;
     }
   }
-
-  const rev = await nextRev(env);
-  const changedFields = changedUpdateFields(existing, updates);
-  updates.updated_at = now;
-  updates.updated_by = actor;
-  updates.rev = rev;
-  updates.field_updates = mergeFieldMeta(existing.field_updates, changedFields, actor, now, rev);
-  const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
-  await env.DB.prepare(
-    `UPDATE inventory_products SET ${sets} WHERE db_slug = ? AND upc = ? AND deleted = 0`
-  ).bind(...Object.values(updates), dbSlug, upc).run();
-  const finalRow = await env.DB.prepare(
-    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
-  ).bind(dbSlug, upc).first();
+  if (!applied || !finalRow) {
+    const latest = await getProductRow(env, dbSlug, upc);
+    if (!latest) return apiError("not_found", "Product not found.", 404);
+    return json({
+      error: "conflict",
+      message: `${upc} changed on another device while saving — reload and try again.`,
+      product: mapProduct(latest),
+      conflict: {
+        db_slug: dbSlug, upc, expected_rev: baseRev,
+        current_rev: Number(latest.rev || 0),
+        updated_by: latest.updated_by || "", updated_at: latest.updated_at || "",
+      },
+    }, 409);
+  }
   const action = suppliedEditable.length === 1 && suppliedEditable[0] === "quantity_on_hand"
     ? "amend-quantity" : "edit-product";
   const notices = (!force && hasBaseRev)
@@ -411,10 +446,29 @@ export async function handleDeleteProduct(request, env, upc, url, auth = null) {
       }, 409);
     }
   }
-  const rev = await nextRev(env);
-  await env.DB.prepare(
-    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
-  ).bind(rev, nowIso(), actorLabel(auth), dbSlug, upc).run();
+  let rev = await nextRev(env);
+  let delRes = await env.DB.prepare(
+    "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?"
+  ).bind(rev, nowIso(), actorLabel(auth), dbSlug, upc, Number(existing.rev || 0)).run();
+  if (Number(delRes.meta?.changes || 0) === 0 && force) {
+    delRes = await env.DB.prepare(
+      "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND upc = ? AND deleted = 0"
+    ).bind(rev, nowIso(), actorLabel(auth), dbSlug, upc).run();
+  }
+  if (Number(delRes.meta?.changes || 0) === 0) {
+    const latest = await getProductRow(env, dbSlug, upc);
+    if (!latest) return apiError("not_found", "Product not found.", 404);
+    return json({
+      error: "conflict",
+      message: `${upc} changed on another device while deleting — reload and try again.`,
+      product: mapProduct(latest),
+      conflict: {
+        db_slug: dbSlug, upc, expected_rev: Number(body.base_rev || 0),
+        current_rev: Number(latest.rev || 0), updated_by: latest.updated_by || "",
+        updated_at: latest.updated_at || "",
+      },
+    }, 409);
+  }
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).run();
@@ -568,9 +622,10 @@ export async function drainLookupQueue(env, opts = {}) {
         await env.DB.prepare("DELETE FROM inventory_lookup_queue WHERE id = ?")
           .bind(job.id).run();
         summary.found += 1;
-      } else if (result.had_error && Number(job.attempts || 0) < 3) {
+      } else if (result.had_error && Number(job.attempts || 0) + 1 < 3) {
         // Network trouble: keep the placeholder + pending marker and let a
-        // later waitUntil/cron/poll retry (max 3 attempts).
+        // later waitUntil/cron/poll retry (max 3 attempts total; the claim
+        // above already incremented attempts by one).
         await env.DB.prepare(
           "UPDATE inventory_lookup_queue SET state = 'queued', started_at = '', last_error = ? WHERE id = ?"
         ).bind("network error during lookup", job.id).run();

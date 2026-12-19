@@ -100,7 +100,7 @@ export async function handleSyncInventory(request, env, auth = null) {
   };
   const rows = clean.map((p) => {
     const nowStamp = now;
-    const qty = Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0));
+    const qty = Math.min(100000000, Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0)));
     const shelfRaw = p.shelf_stock;
     const shelf = shelfRaw === null || shelfRaw === undefined ? qty
       : Math.max(0, Math.trunc(Number(shelfRaw) || 0));
@@ -121,7 +121,7 @@ export async function handleSyncInventory(request, env, auth = null) {
       text(p.lookup_status || "not_found"), text(p.lookup_sources),
       qty,
       text(p.last_scanned_at), text(p.created_at) || nowStamp,
-      text(p.updated_at) || nowStamp, 0, p.deleted ? 1 : 0,
+      text(p.updated_at) || nowStamp, 0, Number(p.deleted || 0) ? 1 : 0,
     ];
   });
 
@@ -264,7 +264,7 @@ export async function handleSyncInventoryAdd(request, env, auth = null) {
     return Number.isFinite(n) ? n : null;
   };
   const rows = clean.map((p) => {
-    const qty = Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0));
+    const qty = Math.min(100000000, Math.max(0, Math.trunc(Number(p.quantity_on_hand) || 0)));
     const shelfRaw = p.shelf_stock;
     const shelf = shelfRaw === null || shelfRaw === undefined ? qty
       : Math.max(0, Math.trunc(Number(shelfRaw) || 0));

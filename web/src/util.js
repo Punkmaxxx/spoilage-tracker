@@ -134,6 +134,15 @@ export async function getSyncRev(env) {
   return Number(row?.value || 0);
 }
 
+/** Keep the global change-feed cursor at least as high as a row revision. */
+export async function ensureSyncRev(env, rev) {
+  const n = Math.max(0, Math.trunc(Number(rev) || 0));
+  if (!n) return;
+  await env.DB.prepare(
+    "UPDATE meta SET value = ? WHERE key = 'sync_rev' AND CAST(value AS INTEGER) < ?"
+  ).bind(String(n), n).run();
+}
+
 export function opIdFrom(request, body) {
   const fromBody = body && typeof body === "object" ? body.op_id : "";
   const raw = fromBody || request.headers.get("X-Op-Id") || "";
@@ -176,11 +185,24 @@ export async function hmacHex(secret, message) {
   return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+async function sessionVersion(env, user) {
+  // Bind each signed session to the credential it was issued under. Changing a
+  // password (or rotating the legacy APP_PASSWORD) changes this fingerprint,
+  // so older cookies stop validating instead of living out their full TTL.
+  const legacy = Number((user && user.legacy) || 0) === 1;
+  const cred = legacy
+    ? `legacy:${env.APP_PASSWORD || ""}`
+    : `hash:${(user && user.password_hash) || ""}:${(user && user.password_salt) || ""}`;
+  const digest = await hmacHex(env.SESSION_SECRET || "", `session-version:${cred}`);
+  return digest.slice(0, 16);
+}
+
 export async function issueSession(env, user) {
   if (!env.SESSION_SECRET) throw new Error("SESSION_SECRET secret is not set.");
   const uid = Number(user && user.id ? user.id : 0);
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const payload = `v2.${uid}.${exp}`;
+  const ver = await sessionVersion(env, user);
+  const payload = `v3.${uid}.${exp}.${ver}`;
   const sig = await hmacHex(env.SESSION_SECRET, payload);
   return `${payload}.${sig}`;
 }
@@ -188,14 +210,15 @@ export async function issueSession(env, user) {
 export async function verifySessionToken(env, token) {
   if (!token || !env.SESSION_SECRET) return null;
   const parts = String(token).split(".");
-  if (parts.length !== 4 || parts[0] !== "v2") return null;
+  if (parts.length !== 5 || parts[0] !== "v3") return null;
   const uid = Number(parts[1]);
   const exp = Number(parts[2]);
+  const ver = parts[3];
   if (!Number.isFinite(uid) || !Number.isFinite(exp) ||
       exp < Math.floor(Date.now() / 1000)) return null;
-  const expected = await hmacHex(env.SESSION_SECRET, `v2.${parts[1]}.${parts[2]}`);
-  if (!timingSafeEqual(parts[3], expected)) return null;
-  return { uid, exp };
+  const expected = await hmacHex(env.SESSION_SECRET, `v3.${parts[1]}.${parts[2]}.${parts[3]}`);
+  if (!timingSafeEqual(parts[4], expected)) return null;
+  return { uid, exp, ver };
 }
 
 export function getCookie(request, name) {
@@ -264,20 +287,23 @@ export async function getAuth(request, env) {
   if (session && env && env.DB) {
     try {
       const row = await env.DB.prepare(
-        "SELECT id, username, display_name, role, must_change_password, active FROM users WHERE id = ?"
+        "SELECT id, username, display_name, role, must_change_password, active, legacy, password_hash, password_salt FROM users WHERE id = ?"
       ).bind(session.uid).first();
       if (row && Number(row.active || 0) === 1) {
-        const role = ["admin", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
-        return {
-          id: row.id,
-          username: row.username,
-          display_name: row.display_name || row.username,
-          role,
-          must_change_password: Number(row.must_change_password || 0) === 1,
-          via: "session",
-          device,
-          permissions: permissionsFor(role),
-        };
+        const expectedVer = await sessionVersion(env, row);
+        if (timingSafeEqual(session.ver, expectedVer)) {
+          const role = ["admin", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
+          return {
+            id: row.id,
+            username: row.username,
+            display_name: row.display_name || row.username,
+            role,
+            must_change_password: Number(row.must_change_password || 0) === 1,
+            via: "session",
+            device,
+            permissions: permissionsFor(role),
+          };
+        }
       }
     } catch (_) { /* fall through to token */ }
   }

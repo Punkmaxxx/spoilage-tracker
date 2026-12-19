@@ -1056,6 +1056,14 @@ def daily_report_text(entries: list[dict], today: date | None = None,
     return "\n".join(lines).rstrip() + "\n"
 
 
+def csv_safe(value):
+    """Neutralize spreadsheet formula prefixes before CSV export."""
+    if isinstance(value, str) and value and (
+            value[0] in "=+-@\t\r" or value.lstrip()[:1] in "=+-@"):
+        return "'" + value
+    return value
+
+
 def export_rows(entries: list[dict]) -> list[dict]:
     """Rows reduced to export fields (CSV column order / JSON objects)."""
     return [{key: e.get(key, "") for key in EXPORT_FIELDS} for e in entries]

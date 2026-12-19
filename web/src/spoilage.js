@@ -318,7 +318,7 @@ export async function handleInventoryCheck(request, env, auth = null) {
 }
 
 export async function handleUpdateEntry(request, env, id, auth = null) {
-  const existing = await getEntry(env, id);
+  let existing = await getEntry(env, id);
   if (!existing) return apiError("not_found", "Entry not found.", 404);
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
@@ -358,56 +358,88 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
   if (!keys.length) return apiError("bad_input", "Nothing to update.", 400);
 
   const actor = actorLabel(auth);
-  const now = nowIso();
-  const currentRev = Number(existing.rev || 0);
-  if (!force) {
-    if (baseFields) {
-      const conflicts = detectFieldConflicts({
-        updates, baseFields, existing,
-        meta: parseFieldMeta(existing.field_updates),
-        fallbackActor: existing.updated_by || "",
-        fallbackAt: existing.updated_at || "",
-      });
-      if (conflicts.length) {
-        const labels = conflicts.map((c) =>
-          `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
-          `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
-        const first = conflicts[0];
+  let entry = null;
+  let applied = false;
+  const metaKeys = Object.keys(updates);
+  // Compare-and-swap retry so concurrent edits cannot silently overwrite
+  // each other: a lost race re-reads the row and re-runs field conflict checks.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (attempt > 0) {
+      existing = await getEntry(env, id);
+      if (!existing) return apiError("not_found", "Entry not found.", 404);
+    }
+    const now = nowIso();
+    const currentRev = Number(existing.rev || 0);
+    if (!force) {
+      if (baseFields) {
+        const conflicts = detectFieldConflicts({
+          updates, baseFields, existing,
+          meta: parseFieldMeta(existing.field_updates),
+          fallbackActor: existing.updated_by || "",
+          fallbackAt: existing.updated_at || "",
+        });
+        if (conflicts.length) {
+          const labels = conflicts.map((c) =>
+            `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
+            `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
+          const first = conflicts[0];
+          return json({
+            error: "conflict",
+            message: `Entry #${id}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+            entry: existing,
+            conflicts,
+            conflict: { id: Number(id), expected_rev: hasBaseRev ? baseRev : currentRev, current_rev: currentRev,
+                        updated_by: first.updated_by || existing.updated_by || "",
+                        updated_at: first.updated_at || existing.updated_at || "" },
+          }, 409);
+        }
+      } else if (hasBaseRev && currentRev !== baseRev) {
+        const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
         return json({
           error: "conflict",
-          message: `Entry #${id}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+          message: `Entry #${id} was edited${who} on another device.`,
           entry: existing,
-          conflicts,
-          conflict: { id: Number(id), expected_rev: hasBaseRev ? baseRev : currentRev, current_rev: currentRev,
-                      updated_by: first.updated_by || existing.updated_by || "",
-                      updated_at: first.updated_at || existing.updated_at || "" },
+          conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
+                      updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
         }, 409);
       }
-    } else if (hasBaseRev && currentRev !== baseRev) {
-      const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
-      return json({
-        error: "conflict",
-        message: `Entry #${id} was edited${who} on another device.`,
-        entry: existing,
-        conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
-                    updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
-      }, 409);
+    }
+
+    const rev = await nextRev(env);
+    const changedFields = changedUpdateFields(existing, updates);
+    const write = {
+      ...updates,
+      updated_at: now,
+      updated_by: actor,
+      rev,
+      field_updates: mergeFieldMeta(existing.field_updates, changedFields, actor, now, rev),
+    };
+    const sets = Object.keys(write).map((k) => `${k} = ?`).join(", ");
+    const res = await env.DB.prepare(
+      `UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0 AND rev = ?`
+    ).bind(...Object.values(write), Number(id), currentRev).run();
+    if (Number(res.meta?.changes || 0) > 0) {
+      entry = await getEntry(env, id);
+      if (!entry) return apiError("not_found", "Entry not found.", 404);
+      applied = true;
+      break;
     }
   }
-
-  const rev = await nextRev(env);
-  const changedFields = changedUpdateFields(existing, updates);
-  updates.updated_at = now;
-  updates.updated_by = actor;
-  updates.rev = rev;
-  updates.field_updates = mergeFieldMeta(existing.field_updates, changedFields, actor, now, rev);
-  const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
-  await env.DB.prepare(`UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0`)
-    .bind(...Object.values(updates), Number(id)).run();
-  const entry = await getEntry(env, id);
+  if (!applied || !entry) {
+    const latest = await getEntry(env, id);
+    if (!latest) return apiError("not_found", "Entry not found.", 404);
+    return json({
+      error: "conflict",
+      message: `Entry #${id} changed on another device while saving — reload and try again.`,
+      entry: latest,
+      conflict: { id: Number(id), expected_rev: baseRev,
+                  current_rev: Number(latest.rev || 0),
+                  updated_by: latest.updated_by || "", updated_at: latest.updated_at || "" },
+    }, 409);
+  }
   const notices = (!force && hasBaseRev)
-    ? otherFieldNotices(existing.field_updates, baseRev, keys) : [];
-  const onlyThrown = keys.length === 1 && keys[0] === "thrown_away";
+    ? otherFieldNotices(existing.field_updates, baseRev, metaKeys) : [];
+  const onlyThrown = metaKeys.length === 1 && metaKeys[0] === "thrown_away";
   const action = onlyThrown ? "throw-away" : "edit-checkin";
   const editDetail = onlyThrown
     ? (updates.thrown_away > 0
@@ -449,11 +481,28 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
     }
   }
 
-  const rev = await nextRev(env);
-  const now = nowIso();
-  await env.DB.prepare(
-    "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE id = ?"
-  ).bind(rev, now, actorLabel(auth), Number(id)).run();
+  let rev = await nextRev(env);
+  let now = nowIso();
+  let delRes = await env.DB.prepare(
+    "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0 AND rev = ?"
+  ).bind(rev, now, actorLabel(auth), Number(id), Number(existing.rev || 0)).run();
+  if (Number(delRes.meta?.changes || 0) === 0 && force) {
+    delRes = await env.DB.prepare(
+      "UPDATE expirations SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted = 0"
+    ).bind(rev, now, actorLabel(auth), Number(id)).run();
+  }
+  if (Number(delRes.meta?.changes || 0) === 0) {
+    const latest = await getEntry(env, id);
+    if (!latest) return apiError("not_found", "Entry not found.", 404);
+    return json({
+      error: "conflict",
+      message: `Entry #${id} changed on another device while deleting — reload and try again.`,
+      entry: latest,
+      conflict: { id: Number(id), expected_rev: Number(body.base_rev || 0),
+                  current_rev: Number(latest.rev || 0),
+                  updated_by: latest.updated_by || "", updated_at: latest.updated_at || "" },
+    }, 409);
+  }
   await logActivity(env, auth, "delete-checkin", {
     target: existing.upc, detail: `deleted entry #${id}${force ? " (forced)" : ""}`,
   });
@@ -590,80 +639,110 @@ export async function handleSyncSpoilage(request, env, auth = null) {
         continue;
       }
 
-      // Existing row: determine fields to apply.
+      // Existing row: determine fields to apply, with a compare-and-swap retry
+      // if another edit/sync writes the row between our read and UPDATE.
       const base = raw.base_fields && typeof raw.base_fields === "object" && !Array.isArray(raw.base_fields)
         ? raw.base_fields : null;
-      const apply = {};
-      const identityKey = clientKey || row.client_key || "";
-      if (base) {
-        for (const field of SYNC_FIELDS) {
-          if (!(field in fields)) continue;
-          if (Object.prototype.hasOwnProperty.call(base, field)
-              && valuesEqual(field, base[field], fields[field])) {
-            continue; // local value unchanged since last sync
+      let done = false;
+      for (let attempt = 0; attempt < 4 && !done; attempt += 1) {
+        if (attempt > 0) {
+          matched = await findSyncTarget(env, raw, fields);
+          row = matched.row;
+          if (!row) {
+            errors.push({ client_key: clientKey, error: "Entry disappeared while syncing; retry." });
+            done = true;
+            break;
           }
-          if (Object.prototype.hasOwnProperty.call(base, field)
-              && !valuesEqual(field, base[field], row[field])) {
-            conflicts.push({
-              client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
-              field, label: fieldLabel(field),
-              local_value: fields[field], cloud_value: row[field] ?? "",
-            });
-            continue; // keep cloud value on conflict
-          }
-          apply[field] = fields[field];
-        }
-      } else {
-        const incomingTs = syncTime(fields.updated_at );
-        const cloudTs = syncTime(row.updated_at);
-        const localWins = incomingTs >= cloudTs;
-        for (const field of SYNC_FIELDS) {
-          if (!(field in fields)) continue;
-          if (valuesEqual(field, row[field] ?? "", fields[field])) continue;
-          if (localWins) apply[field] = fields[field];
-          else {
-            conflicts.push({
-              client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
-              field, label: fieldLabel(field),
-              local_value: fields[field], cloud_value: row[field] ?? "",
-            });
+          if (Number(row.deleted || 0) === 1) {
+            unchanged += 1;
+            done = true;
+            break;
           }
         }
-      }
-
-      const updates = {};
-      for (const [field, value] of Object.entries(apply)) {
-        if (!valuesEqual(field, row[field] ?? "", value)) updates[field] = value;
-      }
-      const nextQty = updates.quantity !== undefined ? updates.quantity : Number(row.quantity || 0);
-      const nextThrown = updates.thrown_away !== undefined ? updates.thrown_away : Number(row.thrown_away || 0);
-      if (nextThrown > nextQty) {
-        throw new Error(`Thrown away units cannot exceed the entry's units (${nextQty}).`);
-      }
-
-      const dataKeys = Object.keys(updates);
-      if (!dataKeys.length) {
-        // Adopt the client key one time so subsequent lookups are stable.
-        if (!row.client_key && clientKey) {
-          await env.DB.prepare("UPDATE expirations SET client_key = ? WHERE id = ?")
-            .bind(clientKey, Number(row.id)).run();
+        const apply = {};
+        const pendingConflicts = [];
+        const identityKey = clientKey || row.client_key || "";
+        if (base) {
+          for (const field of SYNC_FIELDS) {
+            if (!(field in fields)) continue;
+            if (Object.prototype.hasOwnProperty.call(base, field)
+                && valuesEqual(field, base[field], fields[field])) {
+              continue; // local value unchanged since last sync
+            }
+            if (Object.prototype.hasOwnProperty.call(base, field)
+                && !valuesEqual(field, base[field], row[field])) {
+              pendingConflicts.push({
+                client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
+                field, label: fieldLabel(field),
+                local_value: fields[field], cloud_value: row[field] ?? "",
+              });
+              continue; // keep cloud value on conflict
+            }
+            apply[field] = fields[field];
+          }
+        } else {
+          const incomingTs = syncTime(fields.updated_at);
+          const cloudTs = syncTime(row.updated_at);
+          const localWins = incomingTs >= cloudTs;
+          for (const field of SYNC_FIELDS) {
+            if (!(field in fields)) continue;
+            if (valuesEqual(field, row[field] ?? "", fields[field])) continue;
+            if (localWins) apply[field] = fields[field];
+            else {
+              pendingConflicts.push({
+                client_key: identityKey || row.client_key || "", cloud_id: Number(row.id),
+                field, label: fieldLabel(field),
+                local_value: fields[field], cloud_value: row[field] ?? "",
+              });
+            }
+          }
         }
-        unchanged += 1;
-        continue;
-      }
 
-      const now = nowIso();
-      const rev = await nextRev(env);
-      const changedFields = changedUpdateFields(row, updates);
-      updates.updated_at = now;
-      updates.updated_by = actor;
-      updates.rev = rev;
-      updates.field_updates = mergeFieldMeta(row.field_updates, changedFields, actor, now, rev);
-      if (!row.client_key && clientKey) updates.client_key = clientKey;
-      const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
-      await env.DB.prepare(`UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0`)
-        .bind(...Object.values(updates), Number(row.id)).run();
-      updated += 1;
+        const updates = {};
+        for (const [field, value] of Object.entries(apply)) {
+          if (!valuesEqual(field, row[field] ?? "", value)) updates[field] = value;
+        }
+        const nextQty = updates.quantity !== undefined ? updates.quantity : Number(row.quantity || 0);
+        const nextThrown = updates.thrown_away !== undefined ? updates.thrown_away : Number(row.thrown_away || 0);
+        if (nextThrown > nextQty) {
+          throw new Error(`Thrown away units cannot exceed the entry's units (${nextQty}).`);
+        }
+
+        const dataKeys = Object.keys(updates);
+        if (!dataKeys.length) {
+          // Adopt the client key one time so subsequent lookups are stable.
+          if (!row.client_key && clientKey) {
+            await env.DB.prepare("UPDATE expirations SET client_key = ? WHERE id = ? AND (client_key IS NULL OR client_key = '')")
+              .bind(clientKey, Number(row.id)).run();
+          }
+          conflicts.push(...pendingConflicts);
+          unchanged += 1;
+          done = true;
+          break;
+        }
+
+        const now = nowIso();
+        const rev = await nextRev(env);
+        const changedFields = changedUpdateFields(row, updates);
+        updates.updated_at = now;
+        updates.updated_by = actor;
+        updates.rev = rev;
+        updates.field_updates = mergeFieldMeta(row.field_updates, changedFields, actor, now, rev);
+        if (!row.client_key && clientKey) updates.client_key = clientKey;
+        const sets = Object.keys(updates).map((k) => `${k} = ?`).join(", ");
+        const res = await env.DB.prepare(
+          `UPDATE expirations SET ${sets} WHERE id = ? AND deleted = 0 AND rev = ?`
+        ).bind(...Object.values(updates), Number(row.id), Number(row.rev || 0)).run();
+        if (Number(res.meta?.changes || 0) > 0) {
+          conflicts.push(...pendingConflicts);
+          updated += 1;
+          done = true;
+          break;
+        }
+      }
+      if (!done) {
+        errors.push({ client_key: clientKey, error: "Entry changed on another device while syncing; retry." });
+      }
     } catch (err) {
       errors.push({ client_key: clientKey, error: err.message || String(err) });
     }

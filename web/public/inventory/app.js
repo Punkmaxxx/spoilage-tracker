@@ -1684,9 +1684,12 @@
     if (!state.authed || state.offlineMode || !navigator.onLine || queuePollBusy) return;
     queuePollBusy = true;
     const prev = state.serverQueue;
+    const perms = state.permissions || defaultPermissions(state.role);
     try {
       try {
-        await api("/api/inventory/queue/drain", { method: "POST", body: { limit: 2 } });
+        if (perms.canWriteInventory) {
+          await api("/api/inventory/queue/drain", { method: "POST", body: { limit: 2 } });
+        }
       } catch (err) {
         if (err && err.status === 401) return;
       }
@@ -2128,6 +2131,8 @@
   // -----------------------------------------------------------------------
   function csvCell(value) {
     let s = String(value ?? "");
+    // Neutralize spreadsheet formulas (CSV injection) before quoting.
+    if (/^[=+\-@\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) s = "'" + s;
     if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
     return s;
   }

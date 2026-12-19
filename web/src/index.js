@@ -119,7 +119,9 @@ async function handleApi(request, env, url, ctx) {
     return apiError("method_not_allowed", "Method not allowed.", 405);
   }
   if (path.startsWith("/api/products/") && method === "GET") {
-    const upc = decodeURIComponent(path.slice("/api/products/".length));
+    let upc;
+    try { upc = decodeURIComponent(path.slice("/api/products/".length)); }
+    catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
     return spoilage.handleProductLookup(env, upc);
   }
   if (path === "/api/report" && method === "GET") return spoilage.handleReport(env, url);
@@ -162,12 +164,19 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/inventory/queue" && method === "GET") {
     return invprod.handleQueueStatus(env);
   }
-  if (path === "/api/inventory/queue/drain" && method === "POST") {
+  if (path === "/api/inventory/queue/drain" && method === "GET") {
+    return apiError("method_not_allowed", "Method not allowed.", 405);
+  }
+  if (path === "/api/inventory/queue/drain") {
+    if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (!auth.permissions.canWriteInventory) return forbid();
     return invprod.handleDrainQueue(request, env, url);
   }
   const dbMatch = /^\/api\/inventory\/databases\/([^/]+)(?:\/(clear|copy))?$/.exec(path);
   if (dbMatch) {
-    const slug = decodeURIComponent(dbMatch[1]);
+    let slug;
+    try { slug = decodeURIComponent(dbMatch[1]); }
+    catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
     const action = dbMatch[2] || "";
     if ((action === "clear" && method === "POST") ||
         (action === "copy" && method === "POST") ||
@@ -183,8 +192,13 @@ async function handleApi(request, env, url, ctx) {
   }
   const prodMatch = /^\/api\/inventory\/products\/([^/]+)$/.exec(path);
   if (prodMatch) {
-    const upc = decodeURIComponent(prodMatch[1]);
-    if (method === "PATCH") return invprod.handleUpdateProduct(request, env, upc, url, auth);
+    let upc;
+    try { upc = decodeURIComponent(prodMatch[1]); }
+    catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+    if (method === "PATCH") {
+      if (!auth.permissions.canWriteInventory) return forbid();
+      return invprod.handleUpdateProduct(request, env, upc, url, auth);
+    }
     if (method === "DELETE") {
       if (!auth.permissions.canDeleteInventory) return forbid();
       return invprod.handleDeleteProduct(request, env, upc, url, auth);

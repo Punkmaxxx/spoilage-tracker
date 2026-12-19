@@ -75,6 +75,9 @@ export async function handleLogin(request, env) {
   if (!username || !password) {
     return apiError("invalid_login", "Enter your username and password.", 400);
   }
+  if (username.length > 100 || password.length > 500) {
+    return apiError("invalid_credentials", "Incorrect username or password.", 401);
+  }
   const key = username.toLowerCase();
   const user = await env.DB.prepare(
     "SELECT * FROM users WHERE lower(username) = ? AND active = 1"
@@ -86,6 +89,10 @@ export async function handleLogin(request, env) {
     } else {
       ok = await verifyPassword(password, user);
     }
+  } else {
+    // Burn comparable PBKDF2 time for unknown usernames so response timing
+    // does not reveal which account names exist.
+    await hashPassword(password, "00000000000000000000000000000000");
   }
   if (!ok) {
     return apiError("invalid_credentials", "Incorrect username or password.", 401);
@@ -145,7 +152,7 @@ export async function handleChangePassword(request, env, auth) {
   const now = nowIso();
   await env.DB.prepare(
     `UPDATE users SET password_hash = ?, password_salt = ?, password_iterations = ?,
-       must_change_password = 0, updated_at = ? WHERE id = ?`
+       legacy = 0, must_change_password = 0, updated_at = ? WHERE id = ?`
   ).bind(hash, salt, PBKDF2_ITERATIONS, now, auth.id).run();
   const row = await env.DB.prepare("SELECT * FROM users WHERE id = ?").bind(auth.id).first();
   await logActivity(env, auth, "password-change", { target: auth.username, detail: "changed their password" });

@@ -38,6 +38,7 @@ plain text + color-coded HTML.
 - **Audit catalog highlights + Anomalies popup**, plus Audit inventory stock counts.
 - **Web/desktop parity** — two-way D1 sync, additive multi-user Sync Data, 30s auto-refresh, offline PWA caches/outboxes, and Live Mode.
 - **Mobile web apps** — camera barcode scanner, compact inventory cards, and a read-only scrollable Table mode with heading sorting.
+- **Audit-hardened cloud/desktop I/O** — password-bound session cookies, per-field optimistic concurrency (CAS) retries, formula-neutralized CSV exports, bounded quantities/logins, and role-checked queue drain.
 
 ## Detailed features
 
@@ -833,14 +834,14 @@ name in barcode-inventory shows up here automatically.
 | `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
 | `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
 | `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/tests/` | Node test suite (`npm test`, 33 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, camera mobile detection/normalization/error copy/Web Audio ding |
+| `web/tests/` | Node test suite (`npm test`, 36 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
 python3 -m unittest test_spoilage -v   # 32 offline tests
-cd web && npm test                     # 33 Node tests (fields/lookup/outbox/report + camera mobile/normalization/ding)
+cd web && npm test                     # 36 Node tests (fields/lookup/outbox/report/session + camera mobile/normalization/ding)
 ```
 
 ## Notes & limits

@@ -77,7 +77,7 @@ POST   /api/inventory/categories        {name} add category
 POST   /api/inventory/scan              {db, upc, quantity_delta?, audit?} increment/audit-check + save placeholder + queue lookup
                                        audit:true => audit:{ignored:true} for existing active UPCs (no mutation), audit:{added:true} for new 
 GET    /api/inventory/queue             per-database pending lookup counts
-POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups
+POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups (admin/staff write permission; GET 405)
 POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
@@ -149,8 +149,30 @@ and refreshed rows, and mobile card layout checkboxes/toolbar.
   mode-off removal of highlights; desktop GUI Xvfb run verified new table
   headings/columns and audit tags; migration applied to local + production D1
   with production counts intact (1,200 active products, qty 1,220, shelf
-  1,220, back 0, SRP migrated 162), Worker deployed `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`.
-  Tests: `npm test` 33/33, `test_inventory` 110/110, `test_spoilage` 32/32.
+  1,220, back 0, SRP migrated 162), Worker deployed `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`
+  (latest after audit fixes: `8927721f-0daf-4654-b836-31b7fc74f584`).
+  Tests: `npm test` 36/36, `test_inventory` 111/111, `test_spoilage` 32/32.
+
+**Code audit hardening (2026-12-19):** session cookies are now `v3` and bound
+to the user's current credential (named-user PBKDF2 hash+salt, or the legacy
+`APP_PASSWORD` fingerprint), so changing a password or rotating the legacy
+secret invalidates old sessions; login rejects oversized username/password
+(input capped at 100/500 chars) and burns equivalent PBKDF2 time for unknown
+usernames; `POST /api/inventory/queue/drain` requires `canWriteInventory`
+(GET/non-POST → 405); PATCH `/api/inventory/products/:upc` has a route-level
+`canWriteInventory` guard; malformed percent-encoded URL segments return 400;
+product/entry updates and desktop↔D1 spoilage sync use compare-and-swap
+retries (`rev = ?`) and re-run per-field conflict checks so concurrent writes
+neither silently lose edits nor overwrite different fields; revive upserts use
+`MAX(rev+1, excluded.rev)`, failed lookup retries count the claimed attempt
+(max 3), and `ensureSyncRev` keeps the global change cursor at least at the
+row's new revision; bulk sync normalizes `deleted` and bounds quantities;
+CSV exports neutralize formula-leading cells (`=`,`+`,`-`,`@`,tab/CR); desktop
+and web CSV exports (`csv_safe`/`csvCell`) are guarded. Verified locally with
+Node 36/36, Python 32/32 and 111/111, and wrangler-dev HTTP tests (403/405,
+400 bad encoding, concurrent PATCH one-200/one-409, spoilage sync conflict,
+old-cookie invalidation after password change). **Existing production sessions
+are invalidated by the v3 cookie change — users sign in again once.**
 
 Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
 Pet Food Facts -> Open Products Facts -> UPCitemdb trial -> Open Library
@@ -594,7 +616,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 33 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs` |
+| `tests/` | Node test suite (`npm test`, 36 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs` |
 | `migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
@@ -649,7 +671,7 @@ vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (33 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (36 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -666,4 +688,4 @@ Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
 copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`).
 Python desktop suites live in the sibling repos (`python3 -m unittest
 test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
-`barcode-inventory` `python3 -m unittest test_inventory` → 110 tests).
+`barcode-inventory` `python3 -m unittest test_inventory` → 111 tests).

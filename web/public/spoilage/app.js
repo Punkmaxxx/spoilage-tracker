@@ -1714,6 +1714,8 @@
   // -----------------------------------------------------------------------
   function csvCell(value) {
     let s = String(value ?? "");
+    // Neutralize spreadsheet formulas (CSV injection) before quoting.
+    if (/^[=+\-@\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) s = "'" + s;
     if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
