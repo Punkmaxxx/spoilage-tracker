@@ -39,6 +39,10 @@
     sortCol: "last_scanned",
     sortDesc: true,
     selectedUpc: null,
+    selectedUpcs: new Set(),
+    selectionAnchor: null,
+    visibleRows: [],
+    relookupBusy: false,
     modal: null,
     editing: null,
     scanQueue: [],
@@ -161,7 +165,7 @@
     const idx = state.products.findIndex((p) => p.upc === product.upc);
     if (idx >= 0) state.products[idx] = product;
     else state.products.unshift(product);
-    if (select) state.selectedUpc = product.upc;
+    if (select) selectOnly(product.upc);
     recomputeStats();
     render();
     cacheState(state.dbSlug);
@@ -451,6 +455,20 @@
       const th = document.createElement("th");
       th.dataset.col = col.key;
       if (col.numeric) th.classList.add("stock");
+      if (col.key === "status") {
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = "selectAllRows";
+        cb.className = "row-select row-select-all";
+        cb.setAttribute("aria-label", "Select all visible products");
+        cb.title = "Select all visible products";
+        cb.addEventListener("click", (ev) => ev.stopPropagation());
+        cb.addEventListener("change", () => { selectAllVisible(cb.checked); render(); });
+        th.appendChild(cb);
+        const label = document.createElement("span");
+        label.className = "th-label";
+        th.appendChild(label);
+      }
       th.addEventListener("click", () => {
         if (state.sortCol === col.key) state.sortDesc = !state.sortDesc;
         else { state.sortCol = col.key; state.sortDesc = false; }
@@ -463,7 +481,12 @@
   function updateHeader() {
     for (const th of el.headRow.children) {
       const col = COLUMNS.find((c) => c.key === th.dataset.col);
-      th.textContent = col ? col.label : th.dataset.col;
+      const oldArrow = th.querySelector(".arrow");
+      if (oldArrow) oldArrow.remove();
+      const labelHost = th.querySelector(".th-label");
+      const labelText = col ? col.label : th.dataset.col;
+      if (labelHost) labelHost.textContent = labelText;
+      else th.textContent = labelText;
       if (th.dataset.col === state.sortCol) {
         th.classList.add("sorted");
         const arrow = document.createElement("span");
@@ -521,13 +544,29 @@
   }
 
   function updateActionButtons() {
-    const exists = state.products.some((p) => p.upc === state.selectedUpc);
+    pruneSelection();
+    const selected = selectedProducts();
+    const count = selected.length;
     const p = state.permissions || defaultPermissions(state.role);
     const canEdit = p.canEditProductMetadata || p.canAmendInventory;
-    el.editBtn.disabled = !exists || !canEdit;
-    el.deleteBtn.disabled = !exists || !p.canDeleteInventory;
-    el.editBtn.title = canEdit ? "" : "Your permission level cannot edit products";
-    el.deleteBtn.title = p.canDeleteInventory ? "" : "Admin permission required to delete";
+    el.editBtn.disabled = count !== 1 || !canEdit;
+    el.editBtn.title = !canEdit ? "Your permission level cannot edit products"
+      : (count > 1 ? "Select a single product to edit" : "");
+    el.deleteBtn.disabled = count === 0 || !p.canDeleteInventory;
+    el.deleteBtn.textContent = count > 1 ? `Delete (${count})` : "Delete";
+    el.deleteBtn.title = p.canDeleteInventory
+      ? (count > 1 ? "Delete all selected products" : "")
+      : "Admin permission required to delete";
+    if (el.relookupBtn) {
+      const show = !!p.canRelookup;
+      el.relookupBtn.classList.toggle("hidden", !show);
+      el.relookupBtn.disabled = !show || count === 0 || state.relookupBusy;
+      el.relookupBtn.textContent = state.relookupBusy
+        ? "Re-lookup running…"
+        : (count > 1 ? `↻ Re-lookup selected (${count})` : "↻ Re-lookup selected");
+      el.relookupBtn.title = !show ? "Admin permission required for re-lookup"
+        : (count ? `Re-lookup ${count} selected product${count === 1 ? "" : "s"} online (queued one at a time)` : "Select one or more products to re-lookup");
+    }
   }
 
   function categoryOptionsFor(product) {
@@ -594,28 +633,137 @@
     }
   }
 
+  function clearSelection() {
+    state.selectedUpcs.clear();
+    state.selectedUpc = null;
+    state.selectionAnchor = null;
+  }
+
+  function pruneSelection() {
+    const available = new Set(state.products.map((p) => p.upc));
+    for (const upc of [...state.selectedUpcs]) {
+      if (!available.has(upc)) state.selectedUpcs.delete(upc);
+    }
+    if (state.selectionAnchor && !available.has(state.selectionAnchor)) state.selectionAnchor = null;
+    if (!state.selectedUpc || !state.selectedUpcs.has(state.selectedUpc)) {
+      state.selectedUpc = state.selectedUpcs.size ? [...state.selectedUpcs].pop() : null;
+    }
+  }
+
+  function selectOnly(upc) {
+    state.selectedUpcs.clear();
+    if (upc) {
+      state.selectedUpcs.add(upc);
+      state.selectedUpc = upc;
+      state.selectionAnchor = upc;
+    } else {
+      state.selectedUpc = null;
+      state.selectionAnchor = null;
+    }
+  }
+
+  function toggleSelected(upc, force) {
+    if (!upc) return;
+    const on = force === undefined ? !state.selectedUpcs.has(upc) : Boolean(force);
+    if (on) {
+      state.selectedUpcs.add(upc);
+      state.selectedUpc = upc;
+    } else {
+      state.selectedUpcs.delete(upc);
+      if (state.selectedUpc === upc) {
+        state.selectedUpc = state.selectedUpcs.size ? [...state.selectedUpcs].pop() : null;
+      }
+    }
+    state.selectionAnchor = upc;
+  }
+
+  function selectRange(rows, upc, additive) {
+    if (!additive) state.selectedUpcs.clear();
+    let anchorIdx = rows.findIndex((p) => p.upc === state.selectionAnchor);
+    if (anchorIdx < 0) anchorIdx = rows.findIndex((p) => p.upc === upc);
+    const targetIdx = rows.findIndex((p) => p.upc === upc);
+    if (anchorIdx < 0 || targetIdx < 0) { selectOnly(upc); return; }
+    const lo = Math.min(anchorIdx, targetIdx);
+    const hi = Math.max(anchorIdx, targetIdx);
+    for (let i = lo; i <= hi; i++) state.selectedUpcs.add(rows[i].upc);
+    state.selectedUpc = upc;
+  }
+
+  function selectAllVisible(on) {
+    const rows = state.visibleRows || [];
+    if (on) {
+      for (const p of rows) state.selectedUpcs.add(p.upc);
+      if (rows.length) {
+        state.selectedUpc = rows[rows.length - 1].upc;
+        if (!state.selectionAnchor) state.selectionAnchor = rows[0].upc;
+      }
+    } else {
+      for (const p of rows) state.selectedUpcs.delete(p.upc);
+      if (!state.selectedUpcs.has(state.selectedUpc)) {
+        state.selectedUpc = state.selectedUpcs.size ? [...state.selectedUpcs].pop() : null;
+      }
+    }
+  }
+
+  function selectedProducts() {
+    if (!state.selectedUpcs.size) return [];
+    const out = [];
+    const seen = new Set();
+    for (const p of filteredProducts()) {
+      if (state.selectedUpcs.has(p.upc)) { out.push(p); seen.add(p.upc); }
+    }
+    for (const p of state.products) {
+      if (state.selectedUpcs.has(p.upc) && !seen.has(p.upc)) out.push(p);
+    }
+    return out;
+  }
+
   function renderTable(rows) {
+    state.visibleRows = rows;
     el.entriesBody.textContent = "";
+    const selSet = state.selectedUpcs;
     for (const p of rows) {
       const found = p.lookup_status === "found";
       const tr = document.createElement("tr");
       tr.dataset.upc = p.upc;
-      const selected = p.upc === state.selectedUpc;
+      const selected = selSet.has(p.upc);
       tr.className = (found ? "level-ok" : "level-notfound") + (selected ? " selected" : "");
-      tr.addEventListener("click", () => {
-        if (state.selectedUpc !== p.upc) {
-          state.selectedUpc = p.upc;
-          render();
-        }
+      tr.addEventListener("click", (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest("input, select, button")) return;
+        if (ev.shiftKey) selectRange(rows, p.upc, ev.ctrlKey || ev.metaKey);
+        else if (ev.ctrlKey || ev.metaKey) toggleSelected(p.upc);
+        else selectOnly(p.upc);
+        render();
       });
       tr.addEventListener("dblclick", (ev) => {
-        if (ev.target && ev.target.closest && ev.target.closest("select")) return;
+        if (ev.target && ev.target.closest && ev.target.closest("select, input, button")) return;
+        selectOnly(p.upc);
         editProduct(p.upc);
       });
 
       const statusTd = document.createElement("td");
       statusTd.className = "status-cell " + (found ? "found" : "missing");
-      statusTd.textContent = found ? "Found" : "Not found";
+      const statusWrap = document.createElement("span");
+      statusWrap.className = "row-select-wrap";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "row-select";
+      cb.checked = selected;
+      cb.setAttribute("aria-label", `Select ${p.title || p.upc}`);
+      cb.title = "Select for bulk actions";
+      cb.addEventListener("click", (ev) => ev.stopPropagation());
+      cb.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      cb.addEventListener("dblclick", (ev) => ev.stopPropagation());
+      cb.addEventListener("change", (ev) => {
+        ev.stopPropagation();
+        toggleSelected(p.upc, cb.checked);
+        render();
+      });
+      const statusText = document.createElement("span");
+      statusText.className = "status-text";
+      statusText.textContent = found ? "Found" : "Not found";
+      statusWrap.append(cb, statusText);
+      statusTd.appendChild(statusWrap);
       tr.appendChild(statusTd);
 
       const upcTd = document.createElement("td");
@@ -676,6 +824,14 @@
 
       el.entriesBody.appendChild(tr);
     }
+    const allCb = el.headRow.querySelector("#selectAllRows");
+    if (allCb) {
+      let visibleSelected = 0;
+      for (const p of rows) if (selSet.has(p.upc)) visibleSelected++;
+      allCb.checked = rows.length > 0 && visibleSelected === rows.length;
+      allCb.indeterminate = visibleSelected > 0 && visibleSelected < rows.length;
+      allCb.disabled = rows.length === 0;
+    }
     el.emptyState.classList.toggle("hidden", rows.length > 0);
   }
 
@@ -699,7 +855,7 @@
       state.products = data.products || [];
       state.stats = data.stats || { products: 0, identified: 0, units: 0 };
       if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
-      if (!state.products.some((p) => p.upc === state.selectedUpc)) state.selectedUpc = null;
+      pruneSelection();
       updateDbSelect();
       render();
       cacheState(state.dbSlug);
@@ -721,7 +877,7 @@
           state.products = cached.products || [];
           state.stats = cached.stats || { products: 0, identified: 0, units: 0 };
           if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
-          if (!state.products.some((p) => p.upc === state.selectedUpc)) state.selectedUpc = null;
+          pruneSelection();
           updateDbSelect();
           render();
           notice(`Offline — showing local backup for "${state.dbSlug}".`);
@@ -818,11 +974,15 @@
   }
 
   function editSelected() {
-    if (!state.selectedUpc) {
-      notice("Select a product first (or double-click a row).", true);
+    const selected = selectedProducts();
+    if (selected.length !== 1) {
+      notice(selected.length > 1
+        ? "Select a single product to edit."
+        : "Select a product first (or double-click a row).", true);
       return;
     }
-    editProduct(state.selectedUpc);
+    state.selectedUpc = selected[0].upc;
+    editProduct(selected[0].upc);
   }
 
   function replaceProduct(updated) {
@@ -986,6 +1146,15 @@
     }
   }
 
+  async function relookupOne(product) {
+    const data = await api("/api/inventory/relookup", {
+      method: "POST",
+      body: { db: product.db_slug, upc: product.upc, op_id: opId() },
+    });
+    replaceProduct(data.product);
+    return data;
+  }
+
   async function relookupCurrent() {
     const product = state.editing;
     if (!product) return;
@@ -997,11 +1166,7 @@
     el.pfError.textContent = "";
     el.pfRelookupBtn.disabled = true;
     try {
-      const data = await api("/api/inventory/relookup", {
-        method: "POST",
-        body: { db: product.db_slug, upc: product.upc, op_id: opId() },
-      });
-      replaceProduct(data.product);
+      const data = await relookupOne(product);
       const updated = data.product;
       for (const [key, id] of FORM_FIELDS) el[id].value = updated[key] || "";
       el.pfQuantity.value = String(updated.quantity_on_hand ?? 0);
@@ -1024,59 +1189,149 @@
     }
   }
 
+  async function relookupSelected() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canRelookup) {
+      notice("Admin permission required for re-lookup.", true);
+      return;
+    }
+    const products = selectedProducts();
+    if (!products.length) {
+      notice("Select at least one product to re-lookup.", true);
+      return;
+    }
+    if (state.relookupBusy) return;
+    state.relookupBusy = true;
+    updateActionButtons();
+    let found = 0, noMatch = 0, errors = 0, done = 0, offlineStopped = false;
+    try {
+      for (const product of products) {
+        notice(`Re-looking up ${done + 1}/${products.length}: ${product.upc}…`);
+        try {
+          const data = await relookupOne(product);
+          if (data.lookup && data.lookup.found) found++;
+          else if (data.lookup && data.lookup.had_error) errors++;
+          else noMatch++;
+        } catch (err) {
+          errors++;
+          if (err && err.offline) {
+            offlineStopped = true;
+            notice(`Re-lookup needs a connection — stopped after ${done} of ${products.length}.`, true);
+            break;
+          }
+        }
+        done++;
+      }
+    } finally {
+      state.relookupBusy = false;
+    }
+    updateActionButtons();
+    if (!offlineStopped) {
+      notice(`Re-lookup finished: ${found} found, ${noMatch} no match, ${errors} error${errors === 1 ? "" : "s"} (${products.length} selected).`);
+    }
+  }
+
   async function deleteSelected() {
     const perms = state.permissions || defaultPermissions(state.role);
     if (!perms.canDeleteInventory) {
       notice("Admin permission is required to delete products.", true);
       return;
     }
-    if (!state.selectedUpc) {
+    const products = selectedProducts();
+    if (!products.length) {
       notice("Select a product to delete.", true);
       return;
     }
-    const p = state.products.find((x) => x.upc === state.selectedUpc);
-    if (!p) return;
-    const label = `${p.title || "(no title)"} — UPC ${p.upc} (qty ${p.quantity_on_hand})`;
-    if (!window.confirm(`Delete this product from "${state.dbSlug}"?\n\n${label}`)) return;
-    const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(state.dbSlug)}`;
-    const body = { db: state.dbSlug, op_id: opId(), base_rev: Number(p.rev || 0) };
-    const applyDeleted = () => {
-      state.products = state.products.filter((x) => x.upc !== p.upc);
-      state.selectedUpc = null;
-      recomputeStats();
-      render();
-      cacheState(state.dbSlug);
-      notice(`Deleted ${p.title || p.upc} from ${state.dbSlug}.`);
-    };
-    try {
-      await api(path, { method: "DELETE", body });
-      applyDeleted();
-    } catch (err) {
-      if (err && err.offline) {
-        queueOp("DELETE", path, { db: state.dbSlug, op_id: opId() });
+    const labelFor = (p) => `${p.title || "(no title)"} — UPC ${p.upc} (qty ${p.quantity_on_hand})`;
+    if (products.length === 1) {
+      const p = products[0];
+      if (!window.confirm(`Delete this product from "${state.dbSlug}"?\n\n${labelFor(p)}`)) return;
+      const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(state.dbSlug)}`;
+      const body = { db: state.dbSlug, op_id: opId(), base_rev: Number(p.rev || 0) };
+      const applyDeleted = () => {
+        state.products = state.products.filter((x) => x.upc !== p.upc);
+        state.selectedUpcs.delete(p.upc);
+        if (state.selectedUpc === p.upc) {
+          state.selectedUpc = state.selectedUpcs.size ? [...state.selectedUpcs].pop() : null;
+        }
+        if (state.selectionAnchor === p.upc) {
+          state.selectionAnchor = state.selectedUpcs.size ? [...state.selectedUpcs][0] : null;
+        }
+        recomputeStats();
+        render();
+        cacheState(state.dbSlug);
+        notice(`Deleted ${p.title || p.upc} from ${state.dbSlug}.`);
+      };
+      try {
+        await api(path, { method: "DELETE", body });
         applyDeleted();
-        notice(`Deleted ${p.title || p.upc} offline — will sync.`);
-        return;
+      } catch (err) {
+        if (err && err.offline) {
+          queueOp("DELETE", path, { db: state.dbSlug, op_id: opId() });
+          applyDeleted();
+          notice(`Deleted ${p.title || p.upc} offline — will sync.`);
+          return;
+        }
+        if (err && err.status === 409 && err.conflict) {
+          const conflict = err.conflict;
+          resolveConflict(conflict, {
+            onForce: async (cd) => {
+              await api(path, { method: "DELETE", body: {
+                db: state.dbSlug, op_id: opId(),
+                base_rev: Number(cd.conflict.current_rev || 0), force: true,
+              }});
+              applyDeleted();
+            },
+            onKeep: async (cd) => {
+              replaceProduct(cd.product);
+              cacheState(state.dbSlug);
+              notice(`Delete cancelled — kept data edited by ${cd.conflict.updated_by || "another device"}.`, true);
+            },
+          });
+          return;
+        }
+        notice(`Delete failed: ${err.message}`, true);
       }
-      if (err && err.status === 409 && err.conflict) {
-        const conflict = err.conflict;
-        resolveConflict(conflict, {
-          onForce: async (cd) => {
-            await api(path, { method: "DELETE", body: {
-              db: state.dbSlug, op_id: opId(),
-              base_rev: Number(cd.conflict.current_rev || 0), force: true,
-            }});
-            applyDeleted();
-          },
-          onKeep: async (cd) => {
-            replaceProduct(cd.product);
-            cacheState(state.dbSlug);
-            notice(`Delete cancelled — kept data edited by ${cd.conflict.updated_by || "another device"}.`, true);
-          },
-        });
-        return;
+      return;
+    }
+    const preview = products.slice(0, 6).map(labelFor).join("\n") +
+      (products.length > 6 ? `\n…and ${products.length - 6} more` : "");
+    if (!window.confirm(`Delete ${products.length} selected products from "${state.dbSlug}"?\n\n${preview}`)) return;
+    let deleted = 0, failed = 0, offlineStopped = false;
+    for (const p of products) {
+      const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(state.dbSlug)}`;
+      const body = { db: state.dbSlug, op_id: opId(), base_rev: Number(p.rev || 0) };
+      try {
+        await api(path, { method: "DELETE", body });
+      } catch (err) {
+        if (err && err.offline) {
+          queueOp("DELETE", path, { db: state.dbSlug, op_id: opId() });
+          offlineStopped = true;
+        } else if (err && err.status === 409 && err.conflict) {
+          notice(`Bulk delete stopped at ${p.upc}: ${err.message || "changed elsewhere"}.`, true);
+          failed++;
+          break;
+        } else {
+          notice(`Delete failed for ${p.upc}: ${err.message}`, true);
+          failed++;
+          continue;
+        }
       }
-      notice(`Delete failed: ${err.message}`, true);
+      state.products = state.products.filter((x) => x.upc !== p.upc);
+      state.selectedUpcs.delete(p.upc);
+      deleted++;
+      if (offlineStopped) break;
+      if (deleted % 10 === 0) notice(`Deleting selected products… ${deleted}/${products.length}`);
+    }
+    state.selectedUpc = state.selectedUpcs.size ? [...state.selectedUpcs].pop() : null;
+    state.selectionAnchor = state.selectedUpcs.size ? [...state.selectedUpcs][0] : null;
+    recomputeStats();
+    render();
+    cacheState(state.dbSlug);
+    if (offlineStopped) {
+      notice(`Deleted ${deleted} offline — remaining selected products were not deleted because the connection dropped.`, true);
+    } else {
+      notice(`Deleted ${deleted} of ${products.length} selected products${failed ? ` (${failed} failed)` : ""}.`);
     }
   }
 
@@ -1159,7 +1414,7 @@
         notice(`Deleted database "${db.label}".`);
         if (state.dbSlug === db.slug) {
           await loadState("");
-          state.selectedUpc = null;
+          clearSelection();
         }
       }
       await loadState(state.dbSlug);
@@ -1463,7 +1718,7 @@
       const idx = state.products.findIndex((p) => p.upc === item.upc);
       if (idx >= 0) state.products[idx] = product;
       else state.products.unshift(product);
-      state.selectedUpc = item.upc;
+      selectOnly(item.upc);
       recomputeStats();
       render();
       cacheState(state.dbSlug);
@@ -1564,7 +1819,7 @@
                 }
               }
               if (item.db === state.dbSlug) {
-                state.selectedUpc = item.upc;
+                selectOnly(item.upc);
                 recomputeStats();
                 cacheState(state.dbSlug);
                 render();
@@ -1748,7 +2003,7 @@
       state.products = cached.products || [];
       state.stats = cached.stats || { products: 0, identified: 0, units: 0 };
       if (state.dbSlug) localStorage.setItem("inv_db_slug", state.dbSlug);
-      state.selectedUpc = state.products.some((p) => p.upc === state.selectedUpc) ? state.selectedUpc : null;
+      pruneSelection();
       updateDbSelect();
       render();
     }
@@ -2123,6 +2378,7 @@
       state.user = null;
       state.permissions = null;
       state.role = "readonly";
+      clearSelection();
       showLoginView();
     });
 
@@ -2134,7 +2390,7 @@
 
     el.dbSelect.addEventListener("change", async () => {
       state.dbSlug = el.dbSelect.value;
-      state.selectedUpc = null;
+      clearSelection();
       localStorage.setItem("inv_db_slug", state.dbSlug);
       try { await loadState(state.dbSlug); focusScanInput(20); }
       catch (err) { notice(`Could not load database: ${err.message}`, true); }
@@ -2230,6 +2486,7 @@
 
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
+    el.relookupBtn.addEventListener("click", relookupSelected);
     el.refreshBtn.addEventListener("click", async () => {
       try { await loadState(state.dbSlug); notice("Refreshed."); }
       catch (err) { notice(`Refresh failed: ${err.message}`, true); }
@@ -2433,7 +2690,7 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditBtn", "inventoryAuditBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
       "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
       "scanInput", "scanBtn", "queueHint", "searchInput", "notice",

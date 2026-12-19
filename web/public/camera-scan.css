@@ -821,6 +821,8 @@ body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8) {
 body.is-mobile.inventory-app #entriesTable tbody td:nth-child(8)::before { content: none; }
 
 /* Selected card + color status accents */
+body.is-mobile .row-select { width: 20px; height: 20px; }
+body.is-mobile .row-select-wrap { gap: 8px; }
 body.is-mobile tbody tr.selected {
   outline: 2px solid var(--accent, #0a84ff);
   outline-offset: 1px;

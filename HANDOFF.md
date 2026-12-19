@@ -51,8 +51,8 @@
     269, Dips dinners deserts 100, Dairy 328, Default 2); reference view
     exposes **1,128** unique UPCs; **1** active expiry entry (6 units, all 6
     thrown away; 5 soft-deleted rows); 5 users (5 admins, all active).
-  - Latest deployed Worker version: `50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`
-    (security headers; see dated blocks below for feature details).
+  - Latest deployed Worker version: `395ddbf8-4ac5-4502-b22e-f7a07cf852ab`
+    (multi-select + bulk re-lookup; see dated blocks below for feature details).
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
     scanner bursts + manual entry; scans save a placeholder row + quantity
@@ -381,6 +381,38 @@
   `sync-spoilage` activity. Production verification: `/spoilage/` shell v11,
   app/style hashes match deploy, `/api/expirations` returns thrown/remaining
   values above; offline reload served cached shell.
+- **Multi-select + bulk re-lookup (desktop and web)** (2026-12-18) —
+  Desktop scanner: `_selected_codes()` returns every selected Treeview row in
+  screen order; `↻ Re-lookup` (`_refresh_selected()`) queues **all** selected
+  rows onto the per-database FIFO lookup queue (summary log `Queued N
+  product(s) for re-lookup`, skips/reports already-queued rows). Live Mode
+  now queues re-lookups on the live worker with `action:"relookup"`,
+  `_live_relookup_codes` dedupe, and `relookup` result events instead of
+  blocking the Tk thread; `_queue_refresh()` returns bool and supports quiet
+  bulk use. `TestBulkRelookup` covers screen-order selection, all-rows
+  queued, already-queued summary, empty-selection hint, and live queue FIFO →
+  `test_inventory` **106/106** (clean under `-W error::ResourceWarning`).
+  Web `/inventory/`: selection checkboxes in each Status cell, tri-state
+  select-all-visible header checkbox, Ctrl/Cmd-click toggle, Shift-click range
+  (20px touch checkboxes on mobile), toolbar admin-only **↻ Re-lookup
+  selected** (`#relookupBtn`, count label, busy state) loops selected rows
+  sequentially through `POST /api/inventory/relookup`, updates each row, and
+  reports found/no-match/error counts; **Edit product…** requires exactly one
+  selection; **Delete** handles single or bulk selected rows. Selection
+  persists across re-renders/auto-refresh and clears on DB switch/logout.
+  Browser-verified locally and on production (CSP active, zero violations):
+  checkboxes + Ctrl/Shift range + select-all, two selected rows produced two
+  sequential relookup calls and updated titles (`localhost` + production
+  Worker); mobile card layout checkbox/toolbar checked. Asset hashes for
+  `/inventory/app.js`, `/inventory/style.css`, `/inventory/`, `/camera-scan.css`,
+  `/sw.js` match local. Deployed Worker version:
+  `395ddbf8-4ac5-4502-b22e-f7a07cf852ab` (supersedes
+  `50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`). Docs updated (barcode-inventory
+  README/HANDOFF, spoilage-tracker README/web README/HANDOFF). Also on
+  2026-12-19 UTC: legacy `admin` password rotated via Worker `APP_PASSWORD`
+  secret and verified by production login; Boone promoted to admin and Novi
+  added as admin (both D1, forced first-login password change; docs updated
+  to 5 admin users, commit `75c4f23`).
 - **Security hardening + repo audit** (2026-12-18) — Worker responses now add
   `Strict-Transport-Security`, `X-Content-Type-Options`, `X-Frame-Options`,
   `Referrer-Policy`, `Permissions-Policy` (`camera=(self)`) and a
@@ -599,24 +631,30 @@ code, DMARC, SPF live in Cloudflare DNS); D1 daily email verified end-to-end.
 Don't commit `.dev.vars`, `seed.sql`, `.brevo-api-key`,
 `.cloudflare-dns-token`, or any credentials. Worker routes/custom domains:
 `spoiled-rotten.date`, `www.spoiled-rotten.date`; `workers_dev = false`.
-Current deployed Worker version (security headers + single-tone camera scan
-ding + mobile camera scanner + mobile web redesign + network-first shell v12):
-`50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6` (supersedes
-`9d88be7a-cc53-479e-81ab-38561ad881bf`; D1 migrations 0005, 0006, and 0007
+Current deployed Worker version (multi-select + bulk re-lookup + security
+headers + single-tone camera scan ding + mobile camera scanner + mobile web
+redesign + network-first shell v12):
+`395ddbf8-4ac5-4502-b22e-f7a07cf852ab` (supersedes
+`50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`; D1 migrations 0005, 0006, and 0007
 applied remote; no new D1 migration needed — `client_key` existed from 0001).
 Tests: `cd web && npm test` (Node built-in test runner, 33 tests) plus
 `python3 -m unittest test_spoilage` (32) and
-`python3 -m unittest test_inventory` (101). Production verification after
-deploy: static `/spoilage/`, `/inventory/`, `/spoilage/app.js`, `/sw.js`,
-`/camera-scan.js` and `/api/health` all carry HSTS/CSP/XCTO/XFO/Referrer/
-Permissions-Policy headers; `_headers` 404s; `/camera-scan.js` and `/sw.js`
-hashes match local; CSP-active mobile camera WASM decode + single 1760 Hz
-ding + delivery modal verified locally with zero CSP violations; unauth API
-still 401; `/api/expirations` returns 1 entry and `/api/meta` reports 6
-databases / 1,128 unique UPCs; D1 active products 1,130 match local
-databases exactly; desktop↔D1 CLI sync idempotent (last local sync 16:00 UTC,
-1 entry in parity). `client_key` is actively set (desk-… on desktop, legacy
-adoption preserved ids 1/2; row 3 uses cloud:3).
+`python3 -m unittest test_inventory` (106). Production verification after
+deploy: asset hashes for `/inventory/app.js`, `/inventory/style.css`,
+`/inventory/`, `/camera-scan.css`, `/sw.js` match local; production browser
+(admin login, CSP listener active) selected 2 rows via checkboxes, saw
+`↻ Re-lookup selected (2)`, stubbed fetch confirmed 2 sequential relookup
+calls and updated titles, zero CSP violations; static `/spoilage/`,
+`/inventory/`, `/spoilage/app.js`, `/sw.js`, `/camera-scan.js` and
+`/api/health` all carry HSTS/CSP/XCTO/XFO/Referrer/Permissions-Policy headers;
+`_headers` 404s; CSP-active mobile camera WASM decode + single 1760 Hz ding +
+delivery modal verified locally with zero CSP violations; unauth API still
+401; `/api/expirations` returns 1 entry and `/api/meta` reports 6 databases /
+1,128 unique UPCs; D1 active products 1,130 match local databases exactly;
+desktop↔D1 CLI sync idempotent (last local sync 16:00 UTC, 1 entry in parity);
+D1 users 5 (legacy admin, zack, boone, ira, novi — all admins). `client_key` is
+actively set (desk-… on desktop, legacy adoption preserved ids 1/2; row 3 uses
+cloud:3).
 
 ## Files that matter
 

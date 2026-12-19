@@ -74,6 +74,26 @@ POST   /api/sync/inventory/add          additive-only Sync Data push (missing DB
 GET    /api/sync/inventory/export       active catalog snapshot (databases + categories + products + rev) for Sync Data pull
 ```
 
+**Multi-select + bulk actions (inventory web app):** every product's Status
+cell has a selection checkbox (`input.row-select`), the Status header has a
+tri-state **select-all-visible** checkbox, and on desktop **Ctrl/Cmd-click**
+toggles a row while **Shift-click** selects a range in current sorted/filtered
+order (mobile uses the 20px touch checkboxes). Selection survives re-renders
+and auto-refreshes, and clears on database switch/logout. The toolbar has an
+admin-only **↻ Re-lookup selected** button (`#relookupBtn`, label shows the
+selected count and `Re-lookup running…` while busy): it loops through all
+selected products in current view order, calls `POST /api/inventory/relookup`
+one at a time with a fresh `op_id`, replaces each returned product row, and
+reports `Re-lookup finished: N found, M no match, K errors (N selected)`; it
+stops early if the connection goes offline. **Edit product…** is enabled only
+when exactly one product is selected; **Delete** deletes the single product
+(as before) or, with multiple selected, confirms and deletes all selected
+products sequentially (stops on conflict/connection loss). Row clicks,
+checkbox clicks, inline category `<select>`s, and double-click editing operate
+independently. Browser-verified: checkboxes + Ctrl/Shift range selection,
+select-all, admin bulk Re-lookup of 2 selected products with sequential calls
+and refreshed rows, and mobile card layout checkboxes/toolbar.
+
 Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
 Pet Food Facts -> Open Products Facts -> UPCitemdb trial -> Open Library
 (ISBN-13). English measure conversion, brand normalization, and the
@@ -585,4 +605,4 @@ Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
 copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`).
 Python desktop suites live in the sibling repos (`python3 -m unittest
 test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
-`barcode-inventory` `python3 -m unittest test_inventory` → 101 tests).
+`barcode-inventory` `python3 -m unittest test_inventory` → 106 tests).

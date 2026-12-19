@@ -139,7 +139,9 @@ One Cloudflare Worker + D1 backend now serves both apps:
   prefilled absolute stock, Enter or 5-second auto-save, scan next UPC to save
   and advance), **Sync Data modal** (add local new items to cloud, bring cloud
   new items into local, merge both ways additive-only, or wipe local backup
-  and refresh from cloud), database management (new/rename/copy/clear/delete),
+  and refresh from cloud), multi-select checkboxes + Shift/Ctrl-click range +
+  select-all and admin **↻ Re-lookup selected** (bulk sequential re-lookup) /
+  bulk Delete selected, database management (new/rename/copy/clear/delete),
   export. Audit buttons sit on their own row below the database selector; Sync
   Data is on the top toolbar row. Switching/creating databases never drops a
   lookup backlog; audit modes stay active across database switches.
