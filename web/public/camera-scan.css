@@ -8,15 +8,21 @@
   position: fixed;
   inset: 0;
   z-index: 45;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-height: 100dvh;
   background: #050608;
   color: #fff;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   -webkit-tap-highlight-color: transparent;
   -webkit-user-select: none;
   user-select: none;
+  overflow: hidden;
 }
 .camera-stage {
   position: relative;
+  isolation: isolate;
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -27,11 +33,20 @@
 .camera-video {
   position: absolute;
   inset: 0;
+  z-index: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
   background: #000;
-  transform: translateZ(0);
+  pointer-events: none;
+  /* No transform/translateZ: promoted video layers render above sibling
+     controls on some mobile Safari/WebView versions. */
+}
+.camera-video::-webkit-media-controls,
+.camera-video::-webkit-media-controls-enclosure,
+.camera-video::-webkit-media-controls-panel {
+  display: none !important;
+  -webkit-appearance: none !important;
 }
 .camera-topbar {
   position: relative;

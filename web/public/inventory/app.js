@@ -16,9 +16,9 @@
   const EXPORT_FIELDS = [
     "db_slug", "upc", "title", "brand", "vendor", "description",
     "category", "gpc_category", "size", "image_url", "srp", "cost",
-    "shelf_stock", "back_stock", "allergens", "ingredients", "nutriments",
-    "lookup_status", "lookup_sources", "quantity_on_hand", "last_scanned_at",
-    "created_at", "updated_at",
+    "shelf_stock", "back_stock", "discontinued", "allergens", "ingredients",
+    "nutriments", "lookup_status", "lookup_sources", "quantity_on_hand",
+    "last_scanned_at", "created_at", "updated_at", "updated_by",
   ];
   const FORM_FIELDS = [
     ["title", "pfTitle"], ["brand", "pfBrand"], ["vendor", "pfVendor"],
@@ -29,6 +29,7 @@
   ];
   const PRICE_FIELDS = new Set(["srp", "cost"]);
   const STOCK_FIELDS = new Set(["shelf_stock", "back_stock", "quantity_on_hand"]);
+  const FLAG_FIELDS = new Set(["discontinued"]);
 
   const state = {
     authed: false,
@@ -76,7 +77,7 @@
   let undoActor = "";
   const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfVendor", "pfCategory",
     "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfAllergens",
-    "pfDescription", "pfIngredients", "pfNutriments"];
+    "pfDescription", "pfIngredients", "pfNutriments", "pfDiscontinued"];
 
   function $(id) { return document.getElementById(id); }
   function opId() {
@@ -882,6 +883,7 @@
       tr.dataset.upc = p.upc;
       const selected = selSet.has(p.upc);
       let trClass = (found ? "level-ok" : "level-notfound") + (selected ? " selected" : "");
+      if (Number(p.discontinued || 0)) trClass += " discontinued-row";
       if (state.auditMode) {
         if (marks.new.has(p.upc)) trClass += " audit-new-row";
         else if (marks.scanned.size && !marks.scanned.has(p.upc)) trClass += " audit-missing-row";
@@ -938,6 +940,13 @@
       const titleTd = document.createElement("td");
       if (!p.title) titleTd.className = "empty-title";
       titleTd.textContent = p.title || "(no title)";
+      if (Number(p.discontinued || 0)) {
+        const badge = document.createElement("span");
+        badge.className = "discontinued-badge";
+        badge.textContent = "Discontinued";
+        badge.title = "Kept in the database; no longer carried. Uncheck in product details if available again.";
+        titleTd.append(" ", badge);
+      }
       tr.appendChild(titleTd);
 
       const brandTd = document.createElement("td");
@@ -1286,6 +1295,7 @@
     el.pfShelf.value = String(product.shelf_stock ?? 0);
     el.pfBack.value = String(product.back_stock ?? 0);
     el.pfQuantity.value = String(product.quantity_on_hand ?? 0);
+    el.pfDiscontinued.checked = Boolean(Number(product.discontinued || 0));
     categorySelectValue(product.category || "");
     for (const id of METADATA_FIELD_IDS) el[id].disabled = !perms.canEditProductMetadata;
     el.pfShelf.disabled = !canStock;
@@ -1339,13 +1349,17 @@
       const n = Number(raw);
       return Number.isFinite(n) ? Math.trunc(n) : raw;
     }
+    if (FLAG_FIELDS.has(key)) {
+      const s = String(value ?? "").trim().toLowerCase();
+      return (value === true || s === "1" || s === "true" || s === "yes" || s === "on") ? 1 : 0;
+    }
     return String(value ?? "").trim();
   }
 
   function sameFormValue(key, a, b) {
     const x = normFormValue(key, a);
     const y = normFormValue(key, b);
-    if (PRICE_FIELDS.has(key) || STOCK_FIELDS.has(key)) {
+    if (FLAG_FIELDS.has(key) || PRICE_FIELDS.has(key) || STOCK_FIELDS.has(key)) {
       if (x === null || y === null) return x === y;
       if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) < 1e-9;
       return x === y;
@@ -1368,6 +1382,7 @@
     if (perms.canEditProductMetadata) {
       for (const [key, id] of FORM_FIELDS) desired[key] = el[id].value;
       desired.category = el.pfCategory.value;
+      desired.discontinued = el.pfDiscontinued.checked ? 1 : 0;
       for (const [key, inputEl, label] of [["srp", el.pfSrp, "SRP"], ["cost", el.pfCost, "Cost"]]) {
         const raw = inputEl.value.trim();
         if (raw === "") {
@@ -1417,7 +1432,7 @@
     for (const k of changedKeys) {
       body[k] = desired[k];
       baseFields[k] = product[k] === undefined
-        ? (PRICE_FIELDS.has(k) ? null : (STOCK_FIELDS.has(k) ? 0 : ""))
+        ? (PRICE_FIELDS.has(k) ? null : (STOCK_FIELDS.has(k) || FLAG_FIELDS.has(k) ? 0 : ""))
         : product[k];
     }
     const path = `/api/inventory/products/${encodeURIComponent(product.upc)}?db=${encodeURIComponent(product.db_slug)}`;
@@ -1523,6 +1538,7 @@
       el.pfShelf.value = String(updated.shelf_stock ?? 0);
       el.pfBack.value = String(updated.back_stock ?? 0);
       el.pfQuantity.value = String(updated.quantity_on_hand ?? 0);
+      el.pfDiscontinued.checked = Boolean(Number(updated.discontinued || 0));
       categorySelectValue(updated.category || "");
       updateStockWarning();
       el.productModalMeta.textContent =
@@ -3126,8 +3142,8 @@
       "productModal", "productModalTitle", "productModalUpc", "productModalMeta",
       "productForm", "pfTitle", "pfBrand", "pfVendor", "pfCategory",
       "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfShelf", "pfBack",
-      "pfQuantity", "pfStockWarning", "pfAllergens", "pfDescription",
-      "pfIngredients", "pfNutriments", "pfError",
+      "pfQuantity", "pfDiscontinued", "pfStockWarning", "pfAllergens",
+      "pfDescription", "pfIngredients", "pfNutriments", "pfError",
       "pfRelookupBtn", "pfCancelBtn", "pfSaveBtn",
       "newDbModal", "newDbForm", "newDbLabel", "newDbError", "newDbCancel",
       "manageDbModal", "manageDbList", "manageDbError", "manageDbClose",

@@ -14,6 +14,7 @@ export const FIELD_LABELS = {
   cost: "Cost",
   shelf_stock: "Shelf stock",
   back_stock: "Back stock",
+  discontinued: "Discontinued",
   allergens: "Allergens",
   ingredients: "Ingredients",
   nutriments: "Nutriment JSON",
@@ -26,6 +27,13 @@ export const FIELD_LABELS = {
 
 const PRICE_FIELDS = new Set(["srp", "cost"]);
 const QTY_FIELDS = new Set(["shelf_stock", "back_stock", "quantity_on_hand", "quantity", "thrown_away"]);
+const FLAG_FIELDS = new Set(["discontinued"]);
+
+function normalizeFlag(value) {
+  if (value === true || value === 1 || value === "1") return 1;
+  const s = String(value ?? "").trim().toLowerCase();
+  return (s === "1" || s === "true" || s === "yes" || s === "on") ? 1 : 0;
+}
 
 export function fieldLabel(field) {
   return FIELD_LABELS[field] || String(field || "");
@@ -39,6 +47,9 @@ export function normalizeFieldValue(field, value) {
     if (s === "") return null;
     const n = Number(s);
     return Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : s;
+  }
+  if (FLAG_FIELDS.has(field)) {
+    return normalizeFlag(value);
   }
   if (QTY_FIELDS.has(field)) {
     const n = Number(String(value ?? "").trim());
@@ -56,7 +67,7 @@ export function valuesEqual(field, a, b) {
     if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) < 1e-9;
     return x === y;
   }
-  if (QTY_FIELDS.has(field)) {
+  if (QTY_FIELDS.has(field) || FLAG_FIELDS.has(field)) {
     if (typeof x === "number" && typeof y === "number") return x === y;
     return x === y;
   }

@@ -14,12 +14,13 @@ const TEXT_FIELDS = [
 ];
 const PRICE_FIELDS = ["srp", "cost"];
 const QTY_FIELDS = ["shelf_stock", "back_stock", "quantity_on_hand"];
+const FLAG_FIELDS = ["discontinued"];
 const STOCK_EDITABLE_FIELDS = ["quantity_on_hand", "shelf_stock", "back_stock"];
 const EDITABLE_FIELDS = [
-  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS, ...FLAG_FIELDS,
 ];
 const PRODUCT_COPY_COLS = [
-  "upc", ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+  "upc", ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS, ...FLAG_FIELDS,
   "lookup_status", "lookup_sources", "last_scanned_at", "created_at",
   "updated_at", "created_by", "updated_by",
 ];
@@ -32,6 +33,7 @@ export function mapProduct(row) {
     quantity_on_hand: Number(row.quantity_on_hand || 0),
     shelf_stock: Number(row.shelf_stock || 0),
     back_stock: Number(row.back_stock || 0),
+    discontinued: Number(row.discontinued || 0) ? 1 : 0,
     srp: row.srp === null || row.srp === undefined ? null : Number(row.srp),
     cost: row.cost === null || row.cost === undefined ? null : Number(row.cost),
     lookup_status: row.lookup_status || "not_found",

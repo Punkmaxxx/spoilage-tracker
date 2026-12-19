@@ -19,13 +19,32 @@ const TEXT_FIELDS = [
 ];
 const PRICE_FIELDS = ["srp", "cost"];
 const QTY_FIELDS = ["shelf_stock", "back_stock", "quantity_on_hand"];
+const FLAG_FIELDS = ["discontinued"];
 const STOCK_EDITABLE_FIELDS = new Set(["quantity_on_hand", "shelf_stock", "back_stock"]);
 const EDITABLE_FIELDS = [
-  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
+  ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS, ...FLAG_FIELDS,
 ];
 const MAX_QTY = 100000000;
 
-function historyValue(value) {
+function toFlag(value) {
+  if (value === true || value === 1 || value === "1") return 1;
+  const s = String(value ?? "").trim().toLowerCase();
+  return (s === "1" || s === "true" || s === "yes" || s === "on") ? 1 : 0;
+}
+
+function parseFlagInput(value) {
+  if (value === true || value === false || value === 1 || value === 0) {
+    return value ? 1 : 0;
+  }
+  if (value === null || value === undefined) return 0;
+  const s = String(value).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(s)) return 1;
+  if (["", "0", "false", "no", "off"].includes(s)) return 0;
+  return null;
+}
+
+function historyValue(value, field = "") {
+  if (field === "discontinued") return toFlag(value) ? "yes" : "no";
   if (value === null || value === undefined || value === "") return "—";
   const s = String(value);
   return s.length > 32 ? `${s.slice(0, 29)}…` : s;
@@ -47,7 +66,7 @@ function inventorySummary(kind, beforeRow, afterRow, changes, upc) {
   const title = (afterRow && afterRow.title) || (beforeRow && beforeRow.title) || upc;
   const changed = Object.entries(changes || {});
   const bits = changed.slice(0, 4).map(([field, c]) =>
-    `${fieldLabel(field)} ${historyValue(c.before)} → ${historyValue(c.after)}`);
+    `${fieldLabel(field)} ${historyValue(c.before, field)} → ${historyValue(c.after, field)}`);
   if (!beforeRow) {
     return `Added product ${title} (UPC ${upc})` +
       (afterRow ? ` · qty ${afterRow.quantity_on_hand}` : "") +
@@ -101,6 +120,12 @@ function normalizeRestoreProduct(payload, dbSlug, upc, existing) {
     if (!Number.isSafeInteger(q) || q < 0 || q > MAX_QTY) throw new Error(`${field} is out of range.`);
     out[field] = q;
   }
+  for (const field of FLAG_FIELDS) {
+    if (!(field in src)) continue;
+    const flag = parseFlagInput(src[field]);
+    if (flag === null) throw new Error(`${field} must be yes or no.`);
+    out[field] = flag;
+  }
   if ("field_updates" in src) {
     const fu = src.field_updates;
     out.field_updates = typeof fu === "string" ? fu : JSON.stringify(fu && typeof fu === "object" ? fu : {});
@@ -112,7 +137,7 @@ function normalizeRestoreProduct(payload, dbSlug, upc, existing) {
   const defaults = {
     ...Object.fromEntries(TEXT_FIELDS.map((f) => [f, ""])),
     srp: null, cost: null,
-    shelf_stock: 0, back_stock: 0,
+    shelf_stock: 0, back_stock: 0, discontinued: 0,
     quantity_on_hand: 0,
     lookup_status: "not_found", lookup_sources: "",
     last_scanned_at: "", created_at: nowIso(), created_by: "",
@@ -408,6 +433,12 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
         return apiError("bad_input", `${label} is too large.`, 400);
       }
       updates[key] = q;
+    } else if (FLAG_FIELDS.includes(key)) {
+      const flag = parseFlagInput(body[key]);
+      if (flag === null) {
+        return apiError("bad_input", "Discontinued must be yes or no.", 400);
+      }
+      updates[key] = flag;
     } else {
       let sv = body[key] === null || body[key] === undefined ? "" : String(body[key]);
       if (key === "category") {
@@ -786,7 +817,7 @@ export async function drainLookupQueue(env, opts = {}) {
 // ---------------------------------------------------------------------------
 
 const RESTORE_COLS = [
-  ...TEXT_FIELDS, "srp", "cost", "shelf_stock", "back_stock",
+  ...TEXT_FIELDS, "srp", "cost", "shelf_stock", "back_stock", "discontinued",
   "lookup_status", "lookup_sources", "quantity_on_hand", "last_scanned_at",
   "created_at", "created_by", "updated_by", "field_updates",
 ];
@@ -967,7 +998,7 @@ export async function handleUndoInventory(request, env, url, auth = null) {
         const c = changes[field] || {};
         const after = Object.prototype.hasOwnProperty.call(c, "after") ? c.after : current[field];
         if (!valuesEqual(field, current[field], after)) {
-          conflicts.push(`${fieldLabel(field)} is now ${historyValue(current[field])} (was ${historyValue(after)})`);
+          conflicts.push(`${fieldLabel(field)} is now ${historyValue(current[field], field)} (was ${historyValue(after, field)})`);
         }
       }
       if (conflicts.length) {
@@ -978,7 +1009,7 @@ export async function handleUndoInventory(request, env, url, auth = null) {
         const c = changes[field] || {};
         const before = Object.prototype.hasOwnProperty.call(c, "before") ? c.before : null;
         if (!valuesEqual(field, current[field], before ?? "")) {
-          updates[field] = before ?? (PRICE_FIELDS.includes(field) ? null : "");
+          updates[field] = before ?? (PRICE_FIELDS.includes(field) ? null : (FLAG_FIELDS.includes(field) ? 0 : ""));
         }
       }
       if (!Object.keys(updates).length) {

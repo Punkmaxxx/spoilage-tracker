@@ -18,7 +18,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 - **Shared multi-user cloud backend** — one Cloudflare Worker + D1 at `spoiled-rotten.date` with authenticated admin/staff/read-only roles.
 - **`/spoilage/`** — delivery and inventory-check modes, thrown-away tracking with strikethrough, status list, 7-day color report with red flags, recipient management and immediate email.
 - **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference.
-- **Product fields** — Vendor, SRP, Cost, Shelf stock and Back stock; edit-window recount warning when the stock split does not match quantity on hand.
+- **Product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and Discontinued; edit-window recount warning when the stock split does not match quantity on hand; discontinued products stay in the catalog (and sync/export) with a row badge and a details checkbox.
 - **Audit catalog** — green highlights for newly added items, amber for unscanned catalog items, and an Anomalies popup; plus Audit inventory and bulk re-lookup/delete.
 - **Undo changes…** — both web apps show a query window listing the last 4 edits by the signed-in user; selectively undo a scan, quantity/field edit, add, delete, thrown-away mark, or inventory-check lot replacement. Stale same-field conflicts are refused (409) until newer edits are undone; entries are removed from history as they are undone.
 - **Sync and offline support** — additive Sync Data, two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
@@ -30,7 +30,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | Table / view | Purpose |
 |---|---|
 | `inventory_databases` | labeled aisle databases (slug, label, sort_order, rev, deleted) |
-| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, vendor, description, category, gpc_category, size, image_url, srp, cost, shelf_stock, back_stock, allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
+| `inventory_products` | full barcode-inventory schema per `(db_slug, upc)`: title, brand, vendor, description, category, gpc_category, size, image_url, srp, cost, shelf_stock, back_stock, discontinued (0/1), allergens, ingredients, nutriments, lookup_status/sources, quantity_on_hand, timestamps, rev, deleted, `field_updates` (per-field last editor/time/rev JSON) |
 | `inventory_categories` | 60 preset categories plus custom additions |
 | `inventory_lookup_queue` | per-database pending online lookups (`db_slug`, `upc`, `state`, `attempts`, timestamps); `UNIQUE(db_slug, upc)` |
 | `expirations` | spoilage entries (soft delete with `deleted` + `rev`, `field_updates` per-field editor metadata, `location` shelf/backstock, `entry_mode` delivery/inventory, `thrown_away` units thrown away, `client_key` stable desktop↔D1 sync id; remaining = quantity - thrown_away) |
@@ -186,7 +186,21 @@ and refreshed rows, and mobile card layout checkboxes/toolbar.
   browser UI dialogs for both apps; desktop dialogs under Xvfb; migration 0009
   applied to local + production D1 (backup before apply), 0 history rows and
   1,200 active products / 16 active expirations retained.
-  Tests: `npm test` **54/54**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
+  Tests at that time: `npm test` **54/54**, `test_inventory` **115/115**, `test_spoilage` **35/35** (now **55/55**, **121/121**, **35/35**).
+
+- **Discontinued products (2026-12-19):** `migrations/0011_discontinued.sql`
+  adds `inventory_products.discontinued INTEGER NOT NULL DEFAULT 0`.
+  `/inventory/` product details has a **Discontinued / no longer available —
+  keep in database** checkbox (metadata permission; staff cannot change it),
+  rows show a `Discontinued` badge and muted title styling, exports and
+  sync change feed/export/add include the flag, and edits are undoable and
+  conflict-checked like other product fields. Copy database includes the flag.
+- **Mobile camera overlay fix (2026-12-19):** on phones the camera `<video>`
+  now has `playsinline`/`webkit-playsinline`/`x5-playsinline` and
+  `disablePictureInPicture` in the overlay markup/start path, native controls
+  hidden, `z-index: 0`, `pointer-events: none`, no `translateZ(0)`, and the
+  stage uses `isolation: isolate` with `100dvh` overlay height so the video can
+  never render full-screen over the title/viewfinder/status/Done buttons.
 
 **Code audit hardening (2026-12-19):** session cookies are now `v3` and bound
 to the user's current credential (named-user PBKDF2 hash+salt, or the legacy
@@ -274,7 +288,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v15` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v16` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -534,7 +548,9 @@ The static shells and their JS modules are served by Workers Assets; every `/api
 
 `migrations/0010_copos.sql` creates the simulator tables (no data seeded): `copos_items` (73 template columns mirroring `copos-sim` minus `old_code`, with `rev`, timestamps, indices), `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, and `copos_meta` (`store_name`, `tax_rate=7.0`, `member_discount_rate=10.0`, `next_category_int`, `rev`). Import the store's terminal export into the simulator via `10.6` (or `POST /api/copos/sim/import/rows` batches) — the local 18,511-row `databasedec2026.xlsx` is not committed and no production CoPOS data is seeded by the migration.
 
-**Deployed 2026-12-19:** latest Worker version `bba063ca-a702-451d-b467-c177fbb0997f` (CoPOS audit hardening second pass; supersedes `024f6861-1d7e-451c-98f1-5fd9fa6d6af8` and `effb0d5a-2296-4160-bdc4-cdb6eab6ca94`). Migration `0010_copos.sql` was applied to production D1 (`spoilage-tracker-db`): all seven `copos_*` tables exist with `copos_meta` defaults (`tax_rate=7.0`, `member_discount_rate=10.0`, empty item/category/location/count/sales tables waiting for the first import). Live checks passed for `/`, `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/`, all new JS/CSS/lib assets (200; updated `format.js`, simulator and bridge `app.js` served and verified to contain the audit changes), the home CoPOS card and Spoilage/Inventory nav links, shell cache `spoiled-rotten-shell-v15`, security headers/CSP, and unauthenticated `/api/copos/*` returning 401. Authenticated simulator/bridge flows were verified end-to-end against a local disposable D1 (login, simulator screens, register sale at sale price + regular-SRP return, netted reports, inventory counts, partial item edits, admin-only location delete, TXT/ITMCAT/XLSX imports, source switch, bridge export/ZIP, category auto-mapping import, price-only overwrite, new target DB creation, duplicate counts preview/apply, 200-row batched imports, and bridge layout at 1280px).
+**Deployed 2026-12-19:** latest Worker version `dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e` (field-feedback release: mobile camera overlay inline-video/stacking fix, inventory Discontinued flag, desktop multi-select delete support mirrored here; shell cache `spoiled-rotten-shell-v16`; supersedes `bba063ca-a702-451d-b467-c177fbb0997f`). Migration `0011_discontinued.sql` applied to production D1 after backup export (`scratch/prod-backup/pre-0011.sql`); production active products retained (3,784 active; 3,874 units; 0 flagged initially) with `discontinued` default 0. Live checks: `/api/health` 200, `/`, `/inventory/`, `/inventory/app.js`, `/camera-scan.js`, `/camera-scan.css`, `/sw.js` 200 with new markers (`webkit-playsinline`, `disablePictureInPicture`, `z-index: 0`, `pfDiscontinued`, `discontinued-badge`, shell v16), security headers intact, unauthenticated `/api/inventory/state` 401. Local wrangler-dev API verified flag edit/conflict/invalid/scan-preserve/undo/history/restore/sync-add/export/copy & cleanup; mobile 390×844 emulation verified video `z-index:0`, controls clickable above it, and camera scan; desktop Xvfb GUI verified multi-select delete + discontinued quick/detail controls. Tests: web `npm test` **55/55**, `test_inventory` **121/121**, `test_spoilage` **35/35**.
+
+**Deployed 2026-12-19 (CoPOS audit second pass):** Worker version `bba063ca-a702-451d-b467-c177fbb0997f` (CoPOS audit hardening second pass; supersedes `024f6861-1d7e-451c-98f1-5fd9fa6d6af8` and `effb0d5a-2296-4160-bdc4-cdb6eab6ca94`). Migration `0010_copos.sql` was applied to production D1 (`spoilage-tracker-db`): all seven `copos_*` tables exist with `copos_meta` defaults (`tax_rate=7.0`, `member_discount_rate=10.0`, empty item/category/location/count/sales tables waiting for the first import). Live checks passed for `/`, `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/`, all new JS/CSS/lib assets (200; updated `format.js`, simulator and bridge `app.js` served and verified to contain the audit changes), the home CoPOS card and Spoilage/Inventory nav links, shell cache `spoiled-rotten-shell-v15`, security headers/CSP, and unauthenticated `/api/copos/*` returning 401. Authenticated simulator/bridge flows were verified end-to-end against a local disposable D1 (login, simulator screens, register sale at sale price + regular-SRP return, netted reports, inventory counts, partial item edits, admin-only location delete, TXT/ITMCAT/XLSX imports, source switch, bridge export/ZIP, category auto-mapping import, price-only overwrite, new target DB creation, duplicate counts preview/apply, 200-row batched imports, and bridge layout at 1280px).
 
 ## Sync Data and multi-user operation
 
@@ -578,7 +594,11 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `body.is-mobile` CSS applies. Desktop table/toolbar/modal layouts are
   unchanged. No desktop Python app changes.
 - **Overlay (`CameraScanner.open`)**: full-screen fixed overlay with `<video
-  playsinline muted autoplay>` (`facingMode: ideal environment`, ideal
+  playsinline webkit-playsinline muted autoplay disablepictureinpicture>`
+  (explicit `playsinline`/`webkit-playsinline`/`x5-playsinline` set before
+  `srcObject`, no native controls/PiP, `z-index:0` below stacked topbar/
+  middle/bottom controls, no `translateZ(0)`, stage `isolation:isolate`,
+  overlay height `100dvh`; `facingMode: ideal environment`, ideal
   1920×1080 with a `video:true` fallback), centered rounded viewfinder +
   animated scan line, title/hint/status/last-scan/count, **Done/Cancel** (X
   also closes), **Light** torch toggle (only if the track reports
@@ -650,7 +670,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
   skipped so the keyboard does not pop over the camera CTA; manual field still
   works via tap/scan. Desktop CSS is untouched.
-- **Service worker:** shell cache `spoiled-rotten-shell-v15` pre-caches
+- **Service worker:** shell cache `spoiled-rotten-shell-v16` pre-caches
   `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
@@ -668,7 +688,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v15`
+  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v16`
   with **network-first** fetch so online devices always pick up new shell
   assets immediately after a deploy, cache as offline fallback; also caches
   the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
@@ -724,13 +744,13 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/copos_bridge.js` | CoPOS bridge API: cloud inventory catalog (`GET /api/copos/bridge/catalog`), field-selective safe item import (batch re-plan, field metadata, new-target creation permission), counts apply preserving shelf/back split |
 | `src/copos_app_source.js` | Read-only derived CoPOS view over cloud `inventory_products` / `inventory_databases` for simulator SOURCE=app |
 | `public/co-pos/` | Portal (`index.html`, `style.css`, `auth.js`), simulator (`sim/`), bridge (`bridge/`), shared stdlib browser codecs (`lib/format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v15`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v16`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 54 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs`, `copos.test.mjs` (+ `tests/fixtures/copos-itemdb.xlsx` synthetic CoPOS 4.1 workbook) |
-| `migrations/0001_init.sql` ... `0010_copos.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history`/CoPOS simulator tables (`copos_items`, `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, `copos_meta`) |
+| `tests/` | Node test suite (`npm test`, 55 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs`, `copos.test.mjs` (+ `tests/fixtures/copos-itemdb.xlsx` synthetic CoPOS 4.1 workbook) |
+| `migrations/0001_init.sql` ... `0011_discontinued.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history`/CoPOS simulator tables/product discontinued flag |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
@@ -751,6 +771,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thro
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0008_product_fields.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0009_edit_history.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0010_copos.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0011_discontinued.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
@@ -786,7 +807,7 @@ vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (54 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (55 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,

@@ -29,6 +29,12 @@ test("normalizeFieldValue / valuesEqual handle prices, quantities and text", () 
   assert.equal(fieldLabel("shelf_stock"), "Shelf stock");
   assert.equal(fieldLabel("brand"), "Brand");
   assert.equal(fieldLabel("expiration_date"), "Expiration date");
+  assert.equal(normalizeFieldValue("discontinued", "yes"), 1);
+  assert.equal(normalizeFieldValue("discontinued", "0"), 0);
+  assert.equal(normalizeFieldValue("discontinued", true), 1);
+  assert.equal(valuesEqual("discontinued", 0, "false"), true);
+  assert.equal(valuesEqual("discontinued", 0, 1), false);
+  assert.equal(fieldLabel("discontinued"), "Discontinued");
 });
 
 test("parseFieldMeta tolerates missing/invalid JSON and non-objects", () => {

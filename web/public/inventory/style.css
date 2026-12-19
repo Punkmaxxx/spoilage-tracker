@@ -503,3 +503,34 @@ body.is-mobile .anomaly-chip { font-size: 10px; padding: 1px 6px; }
 .undo-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.18); background: #eef5ff; }
 .undo-item .undo-time { font-size: 12px; color: var(--secondary); }
 .undo-item .undo-summary { font-size: 14px; line-height: 1.35; }
+
+/* Discontinued / no longer available products */
+.form-grid label.check-field {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.form-grid label.check-field input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+.discontinued-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #ffedd5;
+  color: #9a3412;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+tbody tr.discontinued-row td:nth-child(3) { color: #6b7280; }

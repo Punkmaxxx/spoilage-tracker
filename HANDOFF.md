@@ -21,6 +21,28 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Field feedback fixes (2026-12-19)** — mobile camera scanner overlay fixed
+  for phones (`playsinline`/`webkit-playsinline`/`x5-playsinline` +
+  `disablePictureInPicture`, no native controls, video `z-index:0`/no
+  `translateZ(0)` below isolated stacked top/middle/bottom controls, overlay
+  `100dvh`) so `/inventory/` no longer shows a bare full-screen camera with no
+  scan UI; `/inventory/` gained the **Discontinued / no longer available** flag
+  (`migrations/0011_discontinued.sql`, `discontinued INTEGER NOT NULL DEFAULT
+  0`; product-details checkbox, row badge, metadata permission gating, sync
+  export/change-feed/add + copy database support, undoable edits); desktop
+  `barcode-inventory` got matching discontinued controls and multi-select
+  **⌫ Delete**. Shell cache bumped to `spoiled-rotten-shell-v16`. Production
+  D1 backup `scratch/prod-backup/pre-0011.sql`; migration 0011 applied remote
+  (3,784 active products / 3,874 units / 0 flagged retained). Deployed Worker
+  **`dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e`**; live assets/health/security
+  headers verified (`webkit-playsinline`, `disablePictureInPicture`,
+  `z-index: 0`, `pfDiscontinued`, `discontinued-badge`, shell v16), unauth
+  `/api/inventory/state` 401. Local wrangler-dev API verified
+  flag edit/conflict/invalid/scan-preserve/undo/history/restore/sync-add/
+  export/copy; mobile 390×844 emulation verified camera controls above video
+  and a synthetic scan; desktop Xvfb GUI verified multi-select delete +
+  discontinued controls. Tests: **web 55/55**, **inventory 121/121**,
+  **spoilage 35/35**, `copos-bridge` 33 (2 skipped), `copos-sim` 42 (6 skipped).
 - **CoPOS area (`/co-pos/`, 2026-12-19):** dedicated area with portal
   (`public/co-pos/`), blue-screen web simulator (`/co-pos/sim/`) and bridge
   (`/co-pos/bridge/`), sharing the existing session cookie/roles and D1.
@@ -811,7 +833,7 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v15`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v16`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |

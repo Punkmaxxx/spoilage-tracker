@@ -226,7 +226,7 @@
     div.setAttribute("aria-label", "Scan barcode with camera");
     div.innerHTML = `
       <div class="camera-stage">
-        <video id="cameraVideo" class="camera-video" playsinline autoplay muted></video>
+        <video id="cameraVideo" class="camera-video" playsinline webkit-playsinline muted autoplay disablepictureinpicture></video>
         <div class="camera-topbar">
           <div class="camera-heading">
             <div id="cameraTitle" class="camera-title">Scan barcode</div>
@@ -455,8 +455,15 @@
     }
     stream = nextStream;
     if (!els || !els.video) return;
+    // Keep the feed inline on iPhone/iPad Safari and Android WebViews:
+    // playsinline/webkit-playsinline must be present before srcObject, and
+    // native controls / picture-in-picture must never take over the overlay.
     els.video.setAttribute("playsinline", "");
     els.video.setAttribute("webkit-playsinline", "");
+    els.video.setAttribute("x5-playsinline", "");
+    els.video.setAttribute("controlslist", "nodownload noplaybackrate noremoteplayback");
+    els.video.controls = false;
+    try { els.video.disablePictureInPicture = true; } catch (_) {}
     els.video.muted = true;
     els.video.srcObject = stream;
     els.video.addEventListener("loadedmetadata", () => {

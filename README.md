@@ -35,10 +35,10 @@ plain text + color-coded HTML.
 - **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
 - **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
 - **Cloud apps at `spoiled-rotten.date`** — `/spoilage/`, `/inventory/` and the `/co-pos/` area (blue-screen CoPOS simulator + inventory ↔ CoPOS bridge) share one login, D1 database and reference catalogue.
-- **Inventory product fields** — SRP, Cost, Vendor, Shelf stock and Back stock, with an edit-window recount warning when shelf + back does not equal quantity on hand.
+- **Inventory product fields** — SRP, Cost, Vendor, Shelf stock, Back stock and a **Discontinued / no longer available** flag (kept in the database for reference; web inventory shows it in product details and as a row badge), with an edit-window recount warning when shelf + back does not equal quantity on hand.
 - **Audit catalog highlights + Anomalies popup**, plus Audit inventory stock counts.
 - **Web/desktop parity** — two-way D1 sync, additive multi-user Sync Data, 30s auto-refresh, offline PWA caches/outboxes, and Live Mode.
-- **Mobile web apps** — camera barcode scanner, compact inventory cards, and a read-only scrollable Table mode with heading sorting.
+- **Mobile web apps** — camera barcode scanner (video forced inline with overlay controls stacked above it for iPhone/iPad Safari and Android WebViews), compact inventory cards, and a read-only scrollable Table mode with heading sorting.
 - **Audit-hardened cloud/desktop I/O** — password-bound session cookies, per-field optimistic concurrency (CAS) retries, formula-neutralized CSV exports, bounded quantities/logins, and role-checked queue drain.
 
 ## Detailed features

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 await import("../public/camera-scan.js");
 const CS = globalThis.CameraScanner;
@@ -113,4 +115,20 @@ test("camera overlay API exists and canUseCamera is false without mediaDevices",
   assert.equal(typeof CS.playBeep, "function");
   assert.equal(CS.isOpen(), false);
   assert.equal(CS.canUseCamera(), false);
+});
+
+test("camera video stays inline below overlay controls on mobile browsers", () => {
+  const base = fileURLToPath(new URL("../public/", import.meta.url));
+  const js = readFileSync(base + "camera-scan.js", "utf8");
+  const css = readFileSync(base + "camera-scan.css", "utf8");
+  assert.match(js, /<video[^>]*playsinline[^>]*webkit-playsinline[^>]*muted/);
+  assert.match(js, /disablePictureInPicture = true/);
+  // The video layer must not be promoted above the sibling controls.
+  const videoRule = css.match(/\.camera-video\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(videoRule, /z-index:\s*0\s*;/);
+  assert.doesNotMatch(videoRule, /translateZ\(/);
+  assert.match(css, /\.camera-stage\s*\{[^}]*isolation:\s*isolate/);
+  assert.match(css, /\.camera-overlay\s*\{[^}]*height:\s*100dvh/);
+  assert.match(css, /\.camera-topbar\s*\{[^}]*z-index:\s*3/);
+  assert.match(css, /\.camera-bottom\s*\{[^}]*z-index:\s*3/);
 });
