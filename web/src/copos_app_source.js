@@ -6,15 +6,17 @@ import {
 } from "../public/co-pos/lib/format.js";
 
 export async function loadAppCatalogItems(env) {
-  const dbs = await env.DB.prepare(
-    `SELECT slug, label, sort_order FROM inventory_databases WHERE deleted = 0 ORDER BY sort_order, label COLLATE NOCASE`
-  ).all();
-  const res = await env.DB.prepare(
-    `SELECT p.*, d.label AS source_db, d.sort_order AS db_sort_order
-       FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug
-      WHERE p.deleted = 0 AND d.deleted = 0
-      ORDER BY d.sort_order, d.slug, p.upc`
-  ).all();
+  const [dbs, res] = await Promise.all([
+    env.DB.prepare(
+      `SELECT slug, label, sort_order FROM inventory_databases WHERE deleted = 0 ORDER BY sort_order, label COLLATE NOCASE`
+    ).all(),
+    env.DB.prepare(
+      `SELECT p.*, d.label AS source_db, d.sort_order AS db_sort_order
+         FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug
+        WHERE p.deleted = 0 AND d.deleted = 0
+        ORDER BY d.sort_order, d.slug, p.upc`
+    ).all(),
+  ]);
   const rows = res.results || [];
   const dbLabel = new Map((dbs.results || []).map((d) => [d.slug, d.label]));
   const raw = rows.map((p) => {

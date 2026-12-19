@@ -27,6 +27,8 @@ const state = {
 };
 
 let auth;
+let clockStarted = false;
+let refreshStarted = false;
 
 function setStatus(msg, isError = false) {
   const el = $("statusLine");
@@ -480,7 +482,7 @@ function openItemEditor(item, readOnly = false) {
   const footer = readOnly
     ? `<button type="button" class="term-btn" id="itemCloseBtn">Close</button>`
     : `<button type="button" class="term-btn primary" id="itemSaveBtn">${creating ? "Add Item" : "Save Item"}</button>
-       ${creating ? "" : `<button type="button" class="term-btn danger" id="itemDeleteBtn">Delete</button>`}
+       ${!creating && canAdmin() ? `<button type="button" class="term-btn danger" id="itemDeleteBtn">Delete</button>` : ""}
        <button type="button" class="term-btn secondary" id="itemCancelBtn">Cancel</button>
        <span class="hint" id="itemEditorMsg"></span>`;
   openModal(creating ? "Add CoPOS Item" : `Item ${data.code}${readOnly ? " (read-only)" : ""}`, fieldsHtml, footer);
@@ -648,9 +650,10 @@ function openCategoryEditor(cat, readOnly = false) {
     <label>Food Item<select id="cf_food" ${dis}><option value="Y" ${String(d.food_item || "Y").toUpperCase() !== "N" ? "selected" : ""}>Y</option><option value="N" ${String(d.food_item || "").toUpperCase() === "N" ? "selected" : ""}>N</option></select></label>
     <label>Random Weight<select id="cf_rw" ${dis}><option value="N" ${String(d.random_weight || "N").toUpperCase() !== "Y" ? "selected" : ""}>N</option><option value="Y" ${String(d.random_weight || "").toUpperCase() === "Y" ? "selected" : ""}>Y</option></select></label>
     <label>Default Margin<input id="cf_margin" type="number" step="any" value="${esc(d.margin ?? "")}" ${dis}></label>
-  </div>`, readOnly ? `<button type="button" class="term-btn" id="cf_close">Close</button>`
+  </div>`, readOnly
+    ? `<button type="button" class="term-btn" id="cf_close">Close</button>`
     : `<button type="button" class="term-btn primary" id="cf_save">Save Category</button>
-       ${creating ? "" : `<button type="button" class="term-btn danger" id="cf_delete">Delete</button>`}
+       ${!creating && canAdmin() ? `<button type="button" class="term-btn danger" id="cf_delete">Delete</button>` : ""}
        <button type="button" class="term-btn secondary" id="cf_cancel">Cancel</button><span id="cf_msg" class="hint"></span>`);
   $("cf_close")?.addEventListener("click", closeModal);
   $("cf_cancel")?.addEventListener("click", closeModal);
@@ -706,7 +709,7 @@ async function renderLocations() {
   setChoices([
     { label: "Add", onClick: () => openLocationEditor(null), disabled: ro || !canWrite() },
     { label: "Edit", onClick: () => editSelectedLocation(), disabled: !state.locs.selected },
-    { label: "Delete", onClick: () => deleteSelectedLocation(), disabled: ro || !canWrite() || !state.locs.selected },
+    { label: "Delete", onClick: () => deleteSelectedLocation(), disabled: ro || !canAdmin() || !state.locs.selected },
     { label: "Back", onClick: () => go("database") },
     { label: "Main Menu", onClick: () => go("main") },
   ]);
@@ -763,7 +766,7 @@ function openLocationEditor(loc, readOnly = false) {
     <label>Linear Feet<input id="lf_feet" type="number" step="any" value="${esc(d.linear_feet ?? "")}" ${dis}></label>
   </div>`, readOnly ? `<button type="button" class="term-btn" id="lf_close">Close</button>`
     : `<button type="button" class="term-btn primary" id="lf_save">Save Location</button>
-       ${creating ? "" : `<button type="button" class="term-btn danger" id="lf_delete">Delete</button>`}
+       ${!creating && canAdmin() ? `<button type="button" class="term-btn danger" id="lf_delete">Delete</button>` : ""}
        <button type="button" class="term-btn secondary" id="lf_cancel">Cancel</button><span id="lf_msg" class="hint"></span>`);
   $("lf_close")?.addEventListener("click", closeModal);
   $("lf_cancel")?.addEventListener("click", closeModal);
@@ -875,7 +878,7 @@ async function renderRegister() {
   const reg = state.register;
   setChoices([
     { label: "Add Item", onClick: addRegisterLine, disabled: ro },
-    { label: "Complete Sale", onClick: completeSale, disabled: ro || !reg.lines.length, primary: true },
+    { label: reg.txn === "R" ? "Complete Return" : "Complete Sale", onClick: completeSale, disabled: ro || !reg.lines.length, primary: true },
     { label: "Clear Cart", onClick: () => { reg.lines = []; renderRegister(); }, disabled: !reg.lines.length },
     { label: "Back", onClick: () => go("main") },
     { label: "Main Menu", onClick: () => go("main") },
@@ -926,8 +929,15 @@ async function renderRegister() {
   };
   bindInput("regMember", "member");
   bindInput("regTender", "tender");
-  $("regSaleBtn").addEventListener("click", () => { reg.txn = "S"; renderRegister(); });
-  $("regReturnBtn").addEventListener("click", () => { reg.txn = "R"; renderRegister(); });
+  const switchTxn = (txn) => {
+    if (reg.txn === txn) return;
+    reg.txn = txn;
+    reg.lines = [];
+    renderRegister();
+    setStatus(`Switched to ${txn === "R" ? "Return" : "Sale"} — cart cleared.`);
+  };
+  $("regSaleBtn").addEventListener("click", () => switchTxn("S"));
+  $("regReturnBtn").addEventListener("click", () => switchTxn("R"));
   $("regAddBtn").addEventListener("click", addRegisterLine);
   $("regCompleteBtn2").addEventListener("click", completeSale);
   $("regCode")?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); addRegisterLine(); } });
@@ -945,15 +955,24 @@ async function addRegisterLine() {
   try {
     const data = await auth.api(`/api/copos/sim/items/${encodeURIComponent(code)}?source=copos`);
     const item = data.item;
-    if (String(item.active || "Y").toUpperCase() === "N") { setStatus(`Item ${item.code} is inactive.`, true); return; }
-    const [price, usedSale] = activeSalePrice(item);
-    if (price === null || price <= 0) { setStatus(`Item ${item.code} has no sellable price (set SRP in 8.1).`, true); return; }
+    const isReturn = reg.txn === "R";
+    if (!isReturn && String(item.active || "Y").toUpperCase() === "N") { setStatus(`Item ${item.code} is inactive.`, true); return; }
+    let price, usedSale = false, basePrice;
+    if (isReturn) {
+      price = parseNumber(item.unit_srp);
+      if (price === null || price <= 0) { setStatus(`Item ${item.code} has no return price (set SRP in 8.1).`, true); return; }
+      basePrice = price;
+    } else {
+      [price, usedSale] = activeSalePrice(item);
+      if (price === null || price <= 0) { setStatus(`Item ${item.code} has no sellable price (set SRP in 8.1).`, true); return; }
+      basePrice = parseNumber(item.unit_srp) ?? price;
+    }
     const existing = reg.lines.find((l) => l.code === item.code && l.price === price);
     if (existing) existing.qty = Math.round((existing.qty + qty) * 1e6) / 1e6;
     else {
       reg.lines.push({
         code: item.code, description: item.description || item.code, qty,
-        price, base_price: parseNumber(item.unit_srp) ?? price, used_sale: usedSale,
+        price, base_price: basePrice, used_sale: usedSale,
         discountable: String(item.discountable || "").toUpperCase() === "Y",
         taxable: String(item.taxable || "").toUpperCase().startsWith("Y"),
         unit_cost: parseNumber(item.unit_cost) || 0,
@@ -1105,21 +1124,26 @@ async function runReport() {
       return;
     }
     const colsByKind = {
-      recap: [["sale_date", "Date"], ["sales_count", "Sales"], ["returns_count", "Returns"], ["net_sale", "Net"], ["sales_tax", "Tax"], ["total_discount", "Discount"], ["total_sale", "Total"], ["cogs", "COGS"], ["gross_profit", "Profit"], ["items_count", "Items"]],
-      dept: [["department", "Dept"], ["qty", "Qty"], ["extension", "Sales"], ["sales_tax", "Tax"], ["cogs", "COGS"], ["gross_profit", "Profit"]],
-      top: [["item_code", "Code"], ["description", "Description"], ["qty", "Qty Sold"], ["extension", "Sales"]],
+      recap: [["sale_date", "Date"], ["sales_count", "Sales"], ["returns_count", "Returns"], ["net_sale", "Net Sales"], ["sales_tax", "Tax"], ["total_discount", "Discount"], ["total_sale", "Total"], ["cogs", "COGS"], ["gross_profit", "Profit"], ["return_total", "Returns Total"], ["return_net", "Returns Net"], ["items_count", "Items"]],
+      dept: [["department", "Dept"], ["qty", "Qty"], ["extension", "Net Sales"], ["sales_tax", "Tax"], ["cogs", "COGS"], ["gross_profit", "Profit"]],
+      top: [["item_code", "Code"], ["description", "Description"], ["qty", "Qty Sold"], ["extension", "Net Sales"]],
     };
     const cols = colsByKind[state.reportKind] || colsByKind.recap;
     let html = "";
     if (data.totals && state.reportKind === "recap" && data.rows?.length) {
       const t = data.totals;
-      html += `<div class="metrics">${[["Sales", t.sales_count], ["Returns", t.returns_count], ["Net", money(t.net_sale)], ["Tax", money(t.sales_tax)], ["Total", money(t.total_sale)], ["COGS", money(t.cogs)], ["Gross Profit", money(t.gross_profit)]]
-        .map(([k, v]) => `<div class="metric"><div class="k">${esc(k)}</div><div class="v">${esc(v ?? "—")}</div></div>`).join("")}</div>`;
+      const metrics = [
+        ["Sales", t.sales_count], ["Returns", t.returns_count], ["Net Sales", money(t.net_sale)],
+        ["Tax", money(t.sales_tax)], ["Sales Total", money(t.total_sale)], ["COGS", money(t.cogs)],
+        ["Gross Profit", money(t.gross_profit)], ["Returns Total", money(t.return_total)],
+        ["Net less Returns", money(t.net_sales_less_returns)], ["Profit less Returns", money(t.gross_profit_less_returns)],
+      ];
+      html += `<div class="metrics">${metrics.map(([k, v]) => `<div class="metric"><div class="k">${esc(k)}</div><div class="v">${esc(v ?? "—")}</div></div>`).join("")}</div>`;
     }
     const rows = data.rows || [];
     if (!rows.length) html += `<div class="screen-note">No data for ${esc(from)} .. ${esc(to)}. Ring a sale in 1 Register or check the date range.</div>`;
     else html += `<div class="table-wrap"><table class="data-table"><thead><tr>${cols.map(([, l]) => `<th class="nosort">${esc(l)}</th>`).join("")}</tr></thead><tbody>
-      ${rows.map((r) => `<tr>${cols.map(([k]) => `<td>${esc(["net_sale", "sales_tax", "total_discount", "total_sale", "cogs", "gross_profit", "extension"].includes(k) ? money(r[k]) : (r[k] ?? ""))}</td>`).join("")}</tr>`).join("")}
+      ${rows.map((r) => `<tr>${cols.map(([k]) => `<td>${esc(["net_sale", "sales_tax", "total_discount", "total_sale", "cogs", "gross_profit", "extension", "return_total", "return_net"].includes(k) ? money(r[k]) : (r[k] ?? ""))}</td>`).join("")}</tr>`).join("")}
     </tbody></table></div>`;
     out.innerHTML = html;
     setStatus(`Report generated: ${state.reportKind} ${from}..${to}.`);
@@ -1355,7 +1379,7 @@ async function renderImportExport() {
   $("expItems").addEventListener("click", () => downloadExport("items", "ITEMS001.TXT"));
   $("expCats").addEventListener("click", () => downloadExport("categories", "ITMCAT.TXT"));
   $("expPrice").addEventListener("click", () => downloadExport("pricing", "IPTMP001.TXT"));
-  $("expCounts").addEventListener("click", () => downloadExport("counts", "IN-counts.TXT"));
+  $("expCounts").addEventListener("click", () => downloadExport("counts", `IN${todayIso().slice(0, 7).replace("-", "")}.TXT`));
   $("importBtn").addEventListener("click", importSelectedFile);
 }
 async function importSelectedFile() {
@@ -1372,7 +1396,7 @@ async function importSelectedFile() {
     if (low.endsWith(".xlsx") || low.endsWith(".xlsm")) {
       const parsed = await parseCoposItemXlsx(await file.arrayBuffer());
       log(`XLSX parsed: ${parsed.rows.length} item row(s), ${parsed.meta.sheet}, extras: ${parsed.meta.extra_headers.join(", ") || "none"}`);
-      const chunkSize = 150;
+      const chunkSize = 300;
       for (let i = 0; i < parsed.rows.length; i += chunkSize) {
         const chunk = parsed.rows.slice(i, i + chunkSize);
         const res = await auth.api("/api/copos/sim/import/rows", { method: "POST", body: { mode: "snapshot", rows: chunk, auto_categories: true } });
@@ -1388,11 +1412,11 @@ async function importSelectedFile() {
       if (kind === "items") {
         const rows = parseItemTemplateRows(text);
         log(`ITEMS template parsed: ${rows.length} row(s)`);
-        for (let i = 0; i < rows.length; i += 150) {
-          const res = await auth.api("/api/copos/sim/import/rows", { method: "POST", body: { mode: "template", rows: rows.slice(i, i + 150), auto_categories: false } });
+        for (let i = 0; i < rows.length; i += 300) {
+          const res = await auth.api("/api/copos/sim/import/rows", { method: "POST", body: { mode: "template", rows: rows.slice(i, i + 300), auto_categories: false } });
           totals.parsed += res.parsed || 0; totals.added += res.added || 0; totals.updated += res.updated || 0;
           totals.skipped += res.skipped || 0; totals.errors.push(...(res.errors || []));
-          log(`  ${Math.min(i + 150, rows.length)}/${rows.length} — added ${totals.added}, updated ${totals.updated}, skipped ${totals.skipped}`);
+          log(`  ${Math.min(i + 300, rows.length)}/${rows.length} — added ${totals.added}, updated ${totals.updated}, skipped ${totals.skipped}`);
         }
       } else if (kind === "categories") {
         const rows = parseCategoryText(text);
@@ -1405,20 +1429,20 @@ async function importSelectedFile() {
           qty_case: r.qty_case, case_cost: r.case_cost, case_retail: r.case_retail,
         }));
         log(`Pricing rows parsed: ${rows.length}`);
-        for (let i = 0; i < rows.length; i += 150) {
-          const res = await auth.api("/api/copos/sim/import/rows", { method: "POST", body: { mode: "template", rows: rows.slice(i, i + 150), auto_categories: false } });
+        for (let i = 0; i < rows.length; i += 300) {
+          const res = await auth.api("/api/copos/sim/import/rows", { method: "POST", body: { mode: "template", rows: rows.slice(i, i + 300), auto_categories: false } });
           totals.parsed += res.parsed || 0; totals.updated += res.updated || 0; totals.skipped += res.skipped || 0;
-          log(`  ${Math.min(i + 150, rows.length)}/${rows.length} — updated ${totals.updated}`);
+          log(`  ${Math.min(i + 300, rows.length)}/${rows.length} — updated ${totals.updated}`);
         }
       } else if (kind === "counts") {
         const rows = parseCountsText(text);
         const m = /IN(\d{4})(\d{2})/i.exec(name);
         const month = m ? `${m[1]}-${m[2]}` : "";
         log(`Counts parsed: ${rows.length}, month: ${month || "(current)"}`);
-        for (let i = 0; i < rows.length; i += 200) {
-          const res = await auth.api("/api/copos/sim/import/counts", { method: "POST", body: { month, rows: rows.slice(i, i + 200) } });
+        for (let i = 0; i < rows.length; i += 300) {
+          const res = await auth.api("/api/copos/sim/import/counts", { method: "POST", body: { month, rows: rows.slice(i, i + 300) } });
           totals.parsed += res.parsed || 0; totals.updated += res.updated || 0; totals.not_found += res.not_found || 0;
-          log(`  ${Math.min(i + 200, rows.length)}/${rows.length} — updated ${totals.updated}, not found ${totals.not_found}`);
+          log(`  ${Math.min(i + 300, rows.length)}/${rows.length} — updated ${totals.updated}, not found ${totals.not_found}`);
         }
       } else {
         log(`Kind ${kind} is recognized but not importable in the web simulator yet. Use ITEMS template / pricing / categories / counts files, or upload the CoPOS 4.1 .xlsx export.`);
@@ -1475,6 +1499,8 @@ function renderHelp() {
 // Boot
 // ---------------------------------------------------------------------------
 function startClock() {
+  if (clockStarted) return;
+  clockStarted = true;
   const tick = () => {
     const el = $("clock");
     if (el) el.textContent = new Date().toLocaleString("en-US", { month: "2-digit", day: "2-digit", year: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -1501,6 +1527,8 @@ async function boot(session) {
   await loadState();
   startClock();
   renderScreen();
+  if (refreshStarted) return;
+  refreshStarted = true;
   setInterval(async () => {
     if (!auth.requireAuth() || state.modalOpen) return;
     const tag = document.activeElement?.tagName;

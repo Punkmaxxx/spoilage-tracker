@@ -186,7 +186,7 @@ and refreshed rows, and mobile card layout checkboxes/toolbar.
   browser UI dialogs for both apps; desktop dialogs under Xvfb; migration 0009
   applied to local + production D1 (backup before apply), 0 history rows and
   1,200 active products / 16 active expirations retained.
-  Tests: `npm test` **49/49**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
+  Tests: `npm test` **52/52**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
 
 **Code audit hardening (2026-12-19):** session cookies are now `v3` and bound
 to the user's current credential (named-user PBKDF2 hash+salt, or the legacy
@@ -208,6 +208,22 @@ Node 36/36, Python 32/32 and 111/111, and wrangler-dev HTTP tests (403/405,
 400 bad encoding, concurrent PATCH one-200/one-409, spoilage sync conflict,
 old-cookie invalidation after password change). **Existing production sessions
 are invalidated by the v3 cookie change — users sign in again once.**
+
+**CoPOS audit hardening (2026-12-19):** simulator returns now refund the
+regular SRP (including inactive items) instead of an active sale price, and
+report recap keeps sales totals separate from returns while dept/top reports
+net returns; switching Register Sale/Return clears the cart; item/category/
+location saves merge omitted fields, location delete and item delete require
+admin with revision-checked item removal, and app-source locations return
+empty read-only data. Bridge imports reuse the preview-selected duplicate for
+counts and merge deterministic auto category codes via shared
+`effectiveCategoryMapping` so category-only imports fill local categories.
+Bridge/server imports prefetch rows and batch 80 statements; state/catalog
+reads run in parallel; import chunks are 300 rows; date validation rejects
+impossible calendar dates. Verified with browser export/preview, register
+sale/return cart clearing and reports at 1280px (no bridge horizontal
+overflow), plus local D1 API checks for returns, reports, partial saves,
+deletes, category auto-mapping and duplicate counts.
 
 Lookup chain (`src/lookup.js`): Open Food Facts -> Open Beauty Facts -> Open
 Pet Food Facts -> Open Products Facts -> UPCitemdb trial -> Open Library
@@ -484,7 +500,7 @@ The static shells and their JS modules are served by Workers Assets; every `/api
 
 ### Web simulator (`/co-pos/sim/`)
 
-- **Screens:** `1 Register` (sale/return, sale-price windows, member discount, 7% default tax, cash/card, persistent sales headers/lines, receipt preview), `3 Reports` (recap/dept/top/valuation with date range), `4.1 Items`, `4.2 Categories`, `4.6 Locations`, `6.1.2 Periodic Counts`, `8.1 Price &amp; Sale Editor`, `8.2 Margin Calculator`, `9.1 Store Constants`, `9.8 Status/Valuation`, `10.6 Import/Export`, `11 Help`. Prompt (`Job =>:` / `Option =>:`) accepts option numbers; `Esc` closes dialogs or goes back one menu level.
+- **Screens:** `1 Register` (sale/return, sale-price windows, member discount, 7% default tax, cash/card, persistent sales headers/lines, receipt preview; switching Sale/Return clears the cart; returns refund regular SRP even for inactive items), `3 Reports` (recap/dept/top/valuation with date range; recap separates sales from returns, dept/top net returns), `4.1 Items`, `4.2 Categories`, `4.6 Locations`, `6.1.2 Periodic Counts`, `8.1 Price &amp; Sale Editor`, `8.2 Margin Calculator`, `9.1 Store Constants`, `9.8 Status/Valuation`, `10.6 Import/Export`, `11 Help`. Prompt (`Job =>:` / `Option =>:`) accepts option numbers; `Esc` closes dialogs or goes back one menu level.
 - **SOURCE bar:** `CoPOS database` (cloud D1 `copos_*` tables, writable by role) or `App database (READ-ONLY)` (live derived CoPOS view over the cloud Barcode Inventory catalog via `src/copos_app_source.js`: category/brand codes derived, dept 1, SRP/cost/QOH from `inventory_products`; deduped by canonical GTIN, no writes). Read-only accounts get disabled write controls and read-only editor dialogs.
 - **Tables:** Items is server-side paged (100 rows) with server-side search and clickable headings (▲/▼, numeric-aware, blanks last; sort/search apply to the whole database, not just the rendered page). Categories/Locations sort client-side the same way. Double-click or Edit opens the full CoPOS item editor; item/category/location deletes confirm first; deletes refuse items with sales history and categories/locations still in use.
 - **Imports (10.6):** export buttons download `ITEMS001.TXT`, `ITMCAT.TXT`, `IPTMP001.TXT` or `INYYYYMM.TXT` (CoPOS mode only). File upload auto-detects and parses in the browser: CoPOS 4.1 Item Database `.xlsx`/`.xlsm` (full snapshot, blanks applied, auto-created categories, dirty `Y1/Y2/Y3`, `UNFI`, blank QOH/shelf tags preserved), `ITEMS###.TXT` template (non-empty cells update only), `ITMCAT.TXT`, `IPTMP###.TXT` pricing, `INYYYYMM.TXT` counts. Large files/chunks are posted to `POST /api/copos/sim/import/{rows,categories,counts}` (≤400 rows per batch) and log progress. `.xls` is refused (save as .xlsx).
@@ -695,7 +711,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 49 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs`, `copos.test.mjs` (+ `tests/fixtures/copos-itemdb.xlsx` synthetic CoPOS 4.1 workbook) |
+| `tests/` | Node test suite (`npm test`, 52 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs`, `copos.test.mjs` (+ `tests/fixtures/copos-itemdb.xlsx` synthetic CoPOS 4.1 workbook) |
 | `migrations/0001_init.sql` ... `0010_copos.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history`/CoPOS simulator tables (`copos_items`, `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, `copos_meta`) |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
@@ -752,7 +768,7 @@ vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (49 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (52 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,

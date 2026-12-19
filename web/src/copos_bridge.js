@@ -3,7 +3,7 @@ import { json, apiError, readJson, nowIso, slugify, nextRev } from "./util.js";
 import { logActivity, actorLabel } from "./users.js";
 import { changedUpdateFields, mergeFieldMeta } from "./fields.js";
 import {
-  cleanText, canonicalCode, parseNumber,
+  cleanText, parseNumber, effectiveCategoryMapping,
 } from "../public/co-pos/lib/format.js";
 import {
   parseCoposItemsFromRows, buildImportPlan, resolveFieldSelection,
@@ -14,26 +14,28 @@ function canWrite(auth) { return Boolean(auth && auth.permissions && auth.permis
 function canAdmin(auth) { return Boolean(auth && auth.permissions && (auth.permissions.canManageDatabases || auth.permissions.canDeleteInventory)); }
 
 export async function loadBridgeCatalog(env) {
-  const dbsRes = await env.DB.prepare(
-    `SELECT d.slug, d.label, d.sort_order, d.created_at, d.updated_at,
-            COUNT(p.upc) AS count, COALESCE(SUM(p.quantity_on_hand), 0) AS units
-       FROM inventory_databases d
-       LEFT JOIN inventory_products p ON p.db_slug = d.slug AND p.deleted = 0
-      WHERE d.deleted = 0
-      GROUP BY d.slug ORDER BY d.sort_order, d.label COLLATE NOCASE`
-  ).all();
+  const [dbsRes, prodRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT d.slug, d.label, d.sort_order, d.created_at, d.updated_at,
+              COUNT(p.upc) AS count, COALESCE(SUM(p.quantity_on_hand), 0) AS units
+         FROM inventory_databases d
+         LEFT JOIN inventory_products p ON p.db_slug = d.slug AND p.deleted = 0
+        WHERE d.deleted = 0
+        GROUP BY d.slug ORDER BY d.sort_order, d.label COLLATE NOCASE`
+    ).all(),
+    env.DB.prepare(
+      `SELECT p.*, d.label AS source_db, d.sort_order AS db_sort_order
+         FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug
+        WHERE p.deleted = 0 AND d.deleted = 0
+        ORDER BY d.sort_order, d.slug, p.upc`
+    ).all(),
+  ]);
   const databases = (dbsRes.results || []).map((d) => ({
     slug: d.slug, label: d.label, sort_order: Number(d.sort_order || 0),
     count: Number(d.count || 0), units: Number(d.units || 0),
     created_at: d.created_at || "", updated_at: d.updated_at || "",
   }));
   const dbLabel = new Map(databases.map((d) => [d.slug, d.label]));
-  const prodRes = await env.DB.prepare(
-    `SELECT p.*, d.label AS source_db, d.sort_order AS db_sort_order
-       FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug
-      WHERE p.deleted = 0 AND d.deleted = 0
-      ORDER BY d.sort_order, d.slug, p.upc`
-  ).all();
   const products = (prodRes.results || []).map((p) => ({
     db_slug: p.db_slug, source_db: p.source_db || dbLabel.get(p.db_slug) || p.db_slug,
     upc: p.upc, title: p.title || "", brand: p.brand || "", vendor: p.vendor || "",
@@ -61,6 +63,34 @@ export async function handleBridgeCatalog(env) {
   return json(catalog);
 }
 
+const BRIDGE_DB_BATCH = 80;
+
+function productKey(dbSlug, upc) {
+  return `${dbSlug}\u0000${upc}`;
+}
+
+/** Fetch inventory rows for many (db_slug, upc) pairs grouped by database in chunks. */
+async function prefetchProducts(env, pairs) {
+  const groups = new Map();
+  for (const { dbSlug, upc } of pairs || []) {
+    if (!dbSlug || !upc) continue;
+    if (!groups.has(dbSlug)) groups.set(dbSlug, new Set());
+    groups.get(dbSlug).add(upc);
+  }
+  const rows = new Map();
+  for (const [dbSlug, upcSet] of groups) {
+    const list = [...upcSet];
+    for (let i = 0; i < list.length; i += 80) {
+      const chunk = list.slice(i, i + 80);
+      const res = await env.DB.prepare(
+        `SELECT * FROM inventory_products WHERE db_slug = ? AND upc IN (${chunk.map(() => "?").join(",")})`
+      ).bind(dbSlug, ...chunk).all();
+      for (const row of res.results || []) rows.set(productKey(row.db_slug, row.upc), row);
+    }
+  }
+  return rows;
+}
+
 function mapLogicFieldToCol(field) {
   if (field === "price") return { col: "srp", valueType: "price" };
   if (field === "qty_on_hand") return { col: "quantity_on_hand", valueType: "qty" };
@@ -76,15 +106,16 @@ export async function handleBridgeImportItems(request, env, auth) {
   let selectedFields;
   try { selectedFields = resolveFieldSelection(body.fields ?? null); }
   catch (err) { return apiError("bad_input", err.message, 400); }
-  const mapping = body.mapping && typeof body.mapping === "object" ? body.mapping : {};
+  const mappingIn = body.mapping && typeof body.mapping === "object" && !Array.isArray(body.mapping) ? body.mapping : {};
   const overwrite = body.overwrite === true;
   const overwriteQty = body.overwrite_qty === true;
   const applyNew = body.apply_new !== false;
-  const targetLabel = cleanText(body.target_label || mapping.target_label || "copos-import") || "copos-import";
+  const targetLabel = cleanText(body.target_label || mappingIn.target_label || "copos-import").slice(0, 60) || "copos-import";
   const targetSlug = slugify(targetLabel);
   const now = nowIso();
   const actor = actorLabel(auth);
   const catalog = await loadBridgeCatalog(env);
+  const mapping = effectiveCategoryMapping(catalog, mappingIn);
   const coposItems = parseCoposItemsFromRows(body.rows);
   if (!coposItems.length) return apiError("bad_input", "No usable CoPOS item rows found.", 400);
   const plan = buildImportPlan(coposItems, catalog, {
@@ -93,6 +124,12 @@ export async function handleBridgeImportItems(request, env, auth) {
   const qtyAllowed = plan.selected_fields === null || plan.selected_fields.includes("qty_on_hand");
   const targetDb = catalog.databases.find((d) => d.slug === targetSlug) || null;
   const hasNew = plan.entries.some((e) => e.status === "new" && e.fill && e.fill.upc);
+  const matchedEntries = plan.entries.filter((e) => e.status === "matched");
+  const newEntries = applyNew ? plan.entries.filter((e) => e.status === "new" && e.fill?.upc) : [];
+  const prefetched = await prefetchProducts(env, [
+    ...matchedEntries.map((e) => ({ dbSlug: e.local?.db_slug, upc: e.local?.upc })),
+    ...newEntries.map((e) => ({ dbSlug: targetSlug, upc: e.fill?.upc })),
+  ]);
   if (applyNew && hasNew && !targetDb && !canAdmin(auth)) {
     return apiError("forbidden", "Admin permission is required to create the target inventory database.", 403);
   }
@@ -138,10 +175,8 @@ export async function handleBridgeImportItems(request, env, auth) {
         continue;
       }
       const local = e.local;
-      const row = await env.DB.prepare(
-        "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
-      ).bind(local.db_slug, local.upc).first();
-      if (!row) {
+      const row = prefetched.get(productKey(local.db_slug, local.upc)) || null;
+      if (!row || Number(row.deleted || 0) !== 0) {
         skipped += 1;
         items.push({ upc: local.upc, db: local.db, status: "missing_local" });
         continue;
@@ -189,12 +224,9 @@ export async function handleBridgeImportItems(request, env, auth) {
       const p = e.fill || {};
       const upc = cleanText(p.upc);
       if (!upc) { skipped += 1; continue; }
-      const existing = await env.DB.prepare(
-        "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
-      ).bind(targetSlug, upc).first();
+      const existing = prefetched.get(productKey(targetSlug, upc)) || null;
       if (existing && Number(existing.deleted || 0) === 0) {
         const updates = {};
-        const sets = [];
         const old = existing;
         for (const field of ["title", "brand", "category", "size"]) {
           if (field in p && p[field] && !old[field]) updates[field] = p[field];
@@ -203,7 +235,6 @@ export async function handleBridgeImportItems(request, env, auth) {
           updates.srp = p.srp;
         }
         if (Object.keys(updates).length) {
-          for (const k of Object.keys(updates)) sets.push(`${k} = ?`);
           const write = {
             ...updates, updated_at: now, updated_by: actor, rev,
             field_updates: mergeFieldMeta(rowFieldUpdates(old), Object.keys(updates), actor, now, rev),
@@ -262,8 +293,8 @@ export async function handleBridgeImportItems(request, env, auth) {
     }
   }
   const allStatements = [...dbStatements, ...statements];
-  for (let i = 0; i < allStatements.length; i += 20) {
-    await env.DB.batch(allStatements.slice(i, i + 20));
+  for (let i = 0; i < allStatements.length; i += BRIDGE_DB_BATCH) {
+    await env.DB.batch(allStatements.slice(i, i + BRIDGE_DB_BATCH));
   }
   const targetSummary = {
     kind: "items", target_label: targetLabel, target_slug: targetSlug, created_db: createdDb,
@@ -294,14 +325,9 @@ export async function handleBridgeImportCounts(request, env, auth) {
   const actor = actorLabel(auth);
   const rev = await nextRev(env);
   const catalog = await loadBridgeCatalog(env);
-  const byKey = new Map();
-  for (const p of catalog.products) {
-    const key = canonicalCode(p.upc);
-    if (!key) continue;
-    if (!byKey.has(key)) byKey.set(key, []);
-    byKey.get(key).push(p);
-  }
   const stats = compareCounts(body.rows, catalog);
+  const matchedEntries = stats.entries.filter((e) => e.matched);
+  const prefetched = await prefetchProducts(env, matchedEntries.map((e) => ({ dbSlug: e.db_slug, upc: e.upc })));
   const statements = [];
   const items = [];
   let updated = 0, notFound = 0, skipped = 0;
@@ -311,19 +337,13 @@ export async function handleBridgeImportCounts(request, env, auth) {
       items.push({ code: e.code, status: "not_found", counted_qty: e.counted_qty });
       continue;
     }
-    const candidates = (byKey.get(e.canonical_key) || []).filter((p) => p.upc === e.upc || true)
-      .sort((a, b) => {
-        const sa = [a.quantity_on_hand > 0 ? 1 : 0, a.title ? 1 : 0];
-        const sb = [b.quantity_on_hand > 0 ? 1 : 0, b.title ? 1 : 0];
-        for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return sb[i] - sa[i];
-        return 0;
-      });
-    const primary = candidates[0] || null;
-    if (!primary) { notFound += 1; continue; }
-    const row = await env.DB.prepare(
-      "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
-    ).bind(primary.db_slug, primary.upc).first();
-    if (!row) { notFound += 1; continue; }
+    // Use the exact row compareCounts selected for the preview (best-stocked duplicate rule).
+    const row = prefetched.get(productKey(e.db_slug, e.upc)) || null;
+    if (!row || Number(row.deleted || 0) !== 0) {
+      notFound += 1;
+      items.push({ code: e.code, status: "not_found", counted_qty: e.counted_qty });
+      continue;
+    }
     const targetQty = Math.max(0, Math.round(Number(e.counted_qty) || 0));
     const oldBack = Math.max(0, Math.trunc(Number(row.back_stock || 0)));
     const back = Math.min(oldBack, targetQty);
@@ -334,7 +354,7 @@ export async function handleBridgeImportCounts(request, env, auth) {
     const changed = changedUpdateFields(row, updates);
     if (!changed.length) {
       skipped += 1;
-      items.push({ upc: primary.upc, db: primary.source_db, status: "unchanged", qty: targetQty });
+      items.push({ upc: e.upc, db: e.source_db, status: "unchanged", qty: targetQty });
       continue;
     }
     const write = {
@@ -344,18 +364,18 @@ export async function handleBridgeImportCounts(request, env, auth) {
     const sets = Object.keys(write).map((k) => `${k} = ?`).join(", ");
     statements.push(env.DB.prepare(
       `UPDATE inventory_products SET ${sets} WHERE db_slug = ? AND upc = ? AND deleted = 0`
-    ).bind(...Object.values(write), primary.db_slug, primary.upc));
+    ).bind(...Object.values(write), e.db_slug, e.upc));
     updated += 1;
-    items.push({ upc: primary.upc, db: primary.source_db, status: "updated", old_qty: e.current_qty, qty: targetQty });
+    items.push({ upc: e.upc, db: e.source_db, status: "updated", old_qty: e.current_qty, qty: targetQty });
   }
-  for (let i = 0; i < statements.length; i += 20) await env.DB.batch(statements.slice(i, i + 20));
+  for (let i = 0; i < statements.length; i += BRIDGE_DB_BATCH) await env.DB.batch(statements.slice(i, i + BRIDGE_DB_BATCH));
   await logActivity(env, auth, "copos-bridge-counts", {
     target: month || "counts", detail: `counts import: updated ${updated}, not found ${notFound}`,
   });
   return json({
     ok: true, kind: "counts", month, count_month: stats.counts,
     parsed: stats.entries.length, updated, not_found: notFound, skipped,
-    totals: stats.totals, items: items.slice(0, 200),
+    items: items.slice(0, 200),
   });
 }
 

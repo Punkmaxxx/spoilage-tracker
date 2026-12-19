@@ -235,3 +235,36 @@ test("makeZip writes store-only ZIPs readable by readZipEntries", async () => {
   assert.equal(dec.decode(entries.get("a.txt")), "hello CoPOS");
   assert.equal(dec.decode(entries.get("dir/b.txt")), "second");
 });
+
+test("effectiveCategoryMapping reuses deterministic auto codes for imports and honors overrides", () => {
+  const catalog = makeCatalog();
+  const effective = fmt.effectiveCategoryMapping(catalog, { categories: { SNACKS: { code: "SNACKS" } } });
+  assert.equal(effective.categories["BREAKFAST CEREAL"].code, "BREAKFAS");
+  assert.equal(effective.categories["SNACKS"].code, "SNACKS");
+  const planResult = plan.buildImportPlan([
+    { item_code: "012000161001", description: "Cheerios Original", category_code: "BREAKFAS", unit_srp: 6.49 },
+  ], { ...catalog, products: [{ ...catalog.products[0], category: "" }] }, {
+    fields: ["category", "price"], mapping: effective, overwrite: false,
+  });
+  const entry = planResult.entries[0];
+  assert.equal(entry.status, "matched");
+  assert.equal(entry.fill.category, "BREAKFAST CEREAL");
+});
+
+test("parseDateIso rejects impossible calendar dates and compact dates", () => {
+  assert.equal(fmt.parseDateIso("2026-02-31"), "");
+  assert.equal(fmt.parseDateIso("2026-04-31"), "");
+  assert.equal(fmt.parseDateIso("20260230"), "");
+  assert.equal(fmt.parseDateIso("2/29/2025"), "");
+  assert.equal(fmt.parseDateIso("2026-12-19"), "2026-12-19");
+  assert.equal(fmt.parseDateIso("2/28/2026"), "2026-02-28");
+});
+
+test("CoPOS item headers map signage text compactly", () => {
+  const parsed = fmt.parseTableText(
+    "CoPOS Item Template\nUPC/PLU\tDescription\tSignage Text\n012000161001\tCheerios\tSALE\n",
+    fmt.ITEM_COLUMNS
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].signage_text, "SALE");
+});

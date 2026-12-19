@@ -1,7 +1,7 @@
 // CoPOS Bridge web app (Export cloud inventory -> CoPOS files; import CoPOS -> inventory).
 import { initAuth, roleLabel } from "../auth.js";
 import {
-  DEFAULT_MAPPING, autoCategoryMap, buildCoposExport, detectTextKind,
+  DEFAULT_MAPPING, autoCategoryMap, effectiveCategoryMapping, buildCoposExport, detectTextKind,
   parseCategoryText, parsePricingText, parseCountsText, parseLocationText,
   cleanText, parseNumber,
 } from "../lib/format.js";
@@ -46,7 +46,9 @@ function loadSavedMapping() {
     const raw = localStorage.getItem(MAPPING_KEY);
     if (!raw) return { categories: {} };
     const parsed = JSON.parse(raw);
-    return { categories: parsed && typeof parsed.categories === "object" ? parsed.categories : {} };
+    const categories = parsed && parsed.categories && typeof parsed.categories === "object" && !Array.isArray(parsed.categories)
+      ? parsed.categories : {};
+    return { categories };
   } catch (_) { return { categories: {} }; }
 }
 function saveMapping() {
@@ -157,7 +159,7 @@ function generateExport() {
   const prefix = ($("prefixInput")?.value || "001").trim() || "001";
   const writePricing = Boolean($("writePricing")?.checked);
   try {
-    const built = buildCoposExport(state.catalog, { ...state.mapping, categories: state.mapping.categories || {} }, {
+    const built = buildCoposExport(state.catalog, effectiveCategoryMapping(state.catalog, state.mapping), {
       databases: [...state.selectedDbs], prefix, write_pricing: writePricing,
     });
     state.exportResult = built;
@@ -403,7 +405,7 @@ function previewPlan() {
     overwrite_qty: Boolean($("optOverwriteQty").checked),
     apply_new: !Boolean($("optNoNew").checked),
     target_label: chosenTargetLabel(),
-    mapping: state.mapping,
+    mapping: effectiveCategoryMapping(state.catalog, state.mapping),
   };
   try {
     const plan = buildImportPlan(state.importData.rows, state.catalog, options);
@@ -461,8 +463,8 @@ async function applyPlan() {
   let added = 0, updated = 0, skipped = 0, conflicts = 0, createdDb = false, errors = 0;
   try {
     logLine(`Applying import to target "${options.target_label}" in batches…`);
-    for (let i = 0; i < rows.length; i += 200) {
-      const chunk = rows.slice(i, i + 200);
+    for (let i = 0; i < rows.length; i += 300) {
+      const chunk = rows.slice(i, i + 300);
       const res = await auth.api("/api/copos/bridge/import", {
         method: "POST", body: {
           rows: chunk, fields: options.fields, overwrite: options.overwrite,
@@ -473,7 +475,7 @@ async function applyPlan() {
       added += res.added || 0; updated += res.updated || 0; skipped += res.skipped || 0;
       conflicts += res.conflicts || 0; errors += (res.items || []).filter((x) => x.status === "missing_local").length;
       createdDb = createdDb || Boolean(res.created_db);
-      logLine(`  ${Math.min(i + 200, rows.length)}/${rows.length} — added ${added}, updated ${updated}, skipped ${skipped}${res.created_db ? ", target database created" : ""}`);
+      logLine(`  ${Math.min(i + 300, rows.length)}/${rows.length} — added ${added}, updated ${updated}, skipped ${skipped}${res.created_db ? ", target database created" : ""}`);
     }
     logLine(`DONE — added ${added}, updated ${updated}, skipped ${skipped}, conflicts seen ${conflicts}, created target DB ${createdDb ? "yes" : "no"}.`);
     notice(`Import applied: added ${added}, updated ${updated}, skipped ${skipped}.`);
@@ -527,11 +529,11 @@ async function applyCounts() {
   try {
     const rows = state.importData.rows;
     logLine(`Applying counts for month ${state.importData.month || "(current)"} in batches…`);
-    for (let i = 0; i < rows.length; i += 200) {
-      const chunk = rows.slice(i, i + 200).map((r) => ({ code: r.code, quantity: r.quantity }));
+    for (let i = 0; i < rows.length; i += 300) {
+      const chunk = rows.slice(i, i + 300).map((r) => ({ code: r.code, quantity: r.quantity }));
       const res = await auth.api("/api/copos/bridge/import/counts", { method: "POST", body: { rows: chunk, month: state.importData.month || "" } });
       updated += res.updated || 0; notFound += res.not_found || 0; skipped += res.skipped || 0;
-      logLine(`  ${Math.min(i + 200, rows.length)}/${rows.length} — updated ${updated}, not found ${notFound}`);
+      logLine(`  ${Math.min(i + 300, rows.length)}/${rows.length} — updated ${updated}, not found ${notFound}`);
     }
     logLine(`DONE — updated ${updated}, not found ${notFound}, skipped ${skipped}.`);
     notice(`Counts applied: updated ${updated}, not found ${notFound}.`);
@@ -548,9 +550,12 @@ async function applyCounts() {
 // ---------------------------------------------------------------------------
 // Boot / events
 // ---------------------------------------------------------------------------
-async function boot(session) {
-  state.session = session;
-  state.mapping = loadSavedMapping();
+let eventsBound = false;
+let refreshStarted = false;
+
+function bindEventsOnce() {
+  if (eventsBound) return;
+  eventsBound = true;
   $("tabExport").addEventListener("click", () => setTab("export"));
   $("tabImport").addEventListener("click", () => setTab("import"));
   $("refreshCatalogBtn").addEventListener("click", async () => {
@@ -574,16 +579,26 @@ async function boot(session) {
   $("fieldsAllBtn").addEventListener("click", () => setFieldChecks("all"));
   $("fieldsPricesBtn").addEventListener("click", () => setFieldChecks(["price"]));
   for (const el of document.querySelectorAll("#fieldChecks input[data-field], #optOverwrite, #optOverwriteQty, #optNoNew, #newTargetInput")) {
-    el.addEventListener("change", () => {
-      if (el.id === "newTargetInput") clearPlan();
-      else clearPlan();
-    });
+    el.addEventListener("change", () => clearPlan());
   }
   $("previewPlanBtn").addEventListener("click", previewPlan);
   $("applyPlanBtn").addEventListener("click", applyPlan);
   $("previewCountsBtn").addEventListener("click", previewCounts);
   $("applyCountsBtn").addEventListener("click", applyCounts);
-  await loadCatalog();
+}
+
+async function boot(session) {
+  state.session = session;
+  state.mapping = loadSavedMapping();
+  bindEventsOnce();
+  try {
+    await loadCatalog();
+    notice("");
+  } catch (err) {
+    notice(err.message || "Could not load the inventory catalog.", true);
+  }
+  if (refreshStarted) return;
+  refreshStarted = true;
   setInterval(async () => {
     if (!auth.requireAuth() || state.busy || state.tab !== "export") return;
     const tag = document.activeElement?.tagName;

@@ -281,7 +281,7 @@ async function handleApi(request, env, url, ctx) {
       return coposSim.handleSimCategoryDelete(env, auth, code);
     }
     if (path === "/api/copos/sim/locations") {
-      if (method === "GET") return coposSim.handleSimLocations(env);
+      if (method === "GET") return coposSim.handleSimLocations(env, url);
       if (method === "POST") return coposSim.handleSimLocationSave(request, env, auth);
       return apiError("method_not_allowed", "Method not allowed.", 405);
     }

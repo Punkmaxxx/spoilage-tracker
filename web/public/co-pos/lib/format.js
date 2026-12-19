@@ -183,24 +183,33 @@ export function displayUpc(raw) {
   return s;
 }
 
+function validYmd(y, m, d) {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 export function parseDateIso(value) {
   const s = cleanText(value);
   if (!s) return "";
   const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
   if (iso) {
     const y = Number(iso[1]), mo = Number(iso[2]), d = Number(iso[3]);
-    return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 ? `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}` : "";
+    return validYmd(y, mo, d) ? `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}` : "";
   }
   const us = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})(?:[ T].*)?$/.exec(s);
   if (us) {
     const mo = Number(us[1]), d = Number(us[2]);
     let yr = Number(us[3]);
     if (us[3].length === 2) yr = yr < 80 ? 2000 + yr : 1900 + yr;
-    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) return `${String(yr).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    return "";
+    return validYmd(yr, mo, d) ? `${String(yr).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}` : "";
   }
   const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(s);
-  if (compact) return `${compact[1]}-${compact[2]}-${compact[3]}`;
+  if (compact) {
+    const y = Number(compact[1]), mo = Number(compact[2]), d = Number(compact[3]);
+    return validYmd(y, mo, d) ? `${compact[1]}-${compact[2]}-${compact[3]}` : "";
+  }
   return "";
 }
 
@@ -347,12 +356,11 @@ function headerColumnMap(cells, spec) {
     minimumageyn: "age_minimum", ageminimumyn: "age_minimum",
     activeyn: "active", dateadded: "date_added", datelastsold: "date_last_sold",
     saleslast6months: "sales_6mo", netsaleslast6completedmos: "sales_6mo",
-    alternateitemcode: "alt_code", signageText: "signage_text", signage_text: "signage_text",
+    alternateitemcode: "alt_code", signagetext: "signage_text",
     olditemcode: "old_code",
     itemint: "item_int", itemintcoposinternaluseonly: "item_int",
     allergenstring: "allergen_string", allergenstringcoposinternaluseonly: "allergen_string",
     categorycode: "code", categorydefaultmargin: "margin",
-    fooditem: "food_item", randomweight: "random_weight",
   };
   const used = new Set();
   const colKeys = [];
@@ -579,6 +587,15 @@ export function autoCategoryMap(categoryNames, options = {}) {
     };
   }
   return out;
+}
+
+/** Full local-category -> CoPOS mapping used by both export and import: deterministic auto entries merged with user overrides. */
+export function effectiveCategoryMapping(catalogInput, mappingInput = {}) {
+  const products = catalogInput?.products || [];
+  const names = [...new Set(products.map((p) => cleanText(p.category)).filter(Boolean))];
+  const overrides = mappingInput && mappingInput.categories && typeof mappingInput.categories === "object" && !Array.isArray(mappingInput.categories)
+    ? mappingInput.categories : {};
+  return { ...(mappingInput || {}), categories: { ...autoCategoryMap(names, mappingInput || {}), ...overrides } };
 }
 
 function priceOf(p) {
