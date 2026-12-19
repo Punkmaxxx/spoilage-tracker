@@ -549,7 +549,8 @@ secrets live only in Cloudflare Worker secrets. D1 was seeded from local
 2026-12-18 16:00 UTC it holds 6 databases / 1,130 active products (Cheese
 Kraut 111, Chips 320, Crackers cookies 269, Dips dinners deserts 100, Dairy
 328, Default 2); the reference view exposes 1,128 unique UPCs (2 UPCs appear
-in more than one database) and 4 users.
+in more than one database) and 5 users (all admin: legacy `admin`, `zack`,
+`boone`, `ira`, `novi`).
 
 ### Security headers
 

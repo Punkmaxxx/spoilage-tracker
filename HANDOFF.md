@@ -29,9 +29,10 @@
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
   - Named accounts (session cookie `Path=/`; legacy `APP_PASSWORD` admin
-    fallback plus D1 users: legacy `admin`, `zack` admin, `boone` staff,
-    `ira` admin — PBKDF2 hashes, forced first-login password change, case-
-    insensitive usernames, role permissions for admin/staff/readonly) and
+    fallback plus D1 users: legacy `admin`, `zack` admin, `boone` admin,
+    `ira` admin, `novi` admin — PBKDF2 hashes, forced first-login password
+    change, case-insensitive usernames, role permissions for
+    admin/staff/readonly) and
     shared D1 (`spoilage-tracker-db`).
   - D1 tables: `inventory_databases`, `inventory_products` (incl.
     `field_updates` per-field editor metadata), `inventory_categories`
@@ -49,7 +50,7 @@
     **1,130** active products (Cheese Kraut 111, Chips 320, Crackers cookies
     269, Dips dinners deserts 100, Dairy 328, Default 2); reference view
     exposes **1,128** unique UPCs; **1** active expiry entry (6 units, all 6
-    thrown away; 5 soft-deleted rows); 4 users.
+    thrown away; 5 soft-deleted rows); 5 users (5 admins, all active).
   - Latest deployed Worker version: `50e2d8dd-7bfa-41ea-b6d4-6faf687a38c6`
     (security headers; see dated blocks below for feature details).
 - **Inventory web app** (`/inventory/`):
