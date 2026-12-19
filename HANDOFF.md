@@ -30,7 +30,7 @@
   creates empty `copos_*` tables (no store data seeded). Routes `/api/copos/*`
   behind normal auth. Home landing card + Spoilage/Inventory nav links added;
   shell cache bumped to `spoiled-rotten-shell-v15` and now pre-caches
-  `/co-pos/` + `/co-pos/style.css`. `npm test` now **49/49** (adds
+  `/co-pos/` + `/co-pos/style.css`. `npm test` now **52/52** (adds
   `tests/copos.test.mjs` + synthetic `.xlsx` fixture). Browser-verified
   end-to-end with wrangler dev + disposable D1 (login, all simulator screens,
   register sale with sale price + tax, XLSX/TXT import, bridge export/ZIP,
@@ -68,6 +68,7 @@
   permission checks, and production deploy `8927721f-0daf-4654-b836-31b7fc74f584`
   with matching asset hashes, hardening headers, 405 drain GET, 400 malformed
   path, and live D1 state read.
+- **CoPOS web + desktop audit hardening (2026-12-19)** — web simulator returns now refund regular SRP on inactive items, report recap separates returns from sales totals, and dept/top reports net returns like the desktop simulator; changing Register Sale/Return clears the cart so prices can't mix modes; item/category/location partial saves preserve omitted fields and delete requires admin with revision-checked item deletion; bridge import uses the exact preview-selected duplicate for count apply and applies deterministic auto category codes during import via shared `effectiveCategoryMapping`; bridge import/export batches are prefetched and batched at 80 statements, simulator state reads run in parallel, and web Xlsx/TXT import chunks are 300 rows. Desktop `copos-bridge` apply now fills empty `srp` on modern-schema existing target rows and count preview applies the best-stocked duplicate. Tests: web **52/52**, `copos-bridge` **29 + 1 integration**, `copos-sim` **38**. Browser-verified bridge layout at 1280px (no horizontal overflow), export preview, simulator register sale/return cart clearing, and reports. Deployed Worker `024f6861-1d7e-451c-98f1-5fd9fa6d6af8`; live `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/` and updated `format.js`/sim/bridge `app.js` return 200 with audit markers present, CSP headers intact, and unauthenticated `/api/copos/*` returns 401.
 - **Per-user Undo changes… (2026-12-19)** — `edit_history` tables in desktop
   `spoilage.db` and D1 (`0009_edit_history.sql`: app/scope/username/actor/
   action/target/summary/before_json/after_json/changes_json/created_at,
