@@ -29,6 +29,18 @@ plain text + color-coded HTML.
 
 ## Features
 
+- **Desktop spoilage log** — scan-to-log expiration dates and incoming stock with delivery and inventory-check modes.
+- **Thrown-away tracking** — partial or full throws reduce stock/reports, show struck-through rows and remaining units.
+- **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
+- **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
+- **Cloud apps at `spoiled-rotten.date`** — `/spoilage/` and `/inventory/` share one login, D1 database and reference catalogue.
+- **Inventory product fields** — SRP, Cost, Vendor, Shelf stock and Back stock, with an edit-window recount warning when shelf + back does not equal quantity on hand.
+- **Audit catalog highlights + Anomalies popup**, plus Audit inventory stock counts.
+- **Web/desktop parity** — two-way D1 sync, additive multi-user Sync Data, 30s auto-refresh, offline PWA caches/outboxes, and Live Mode.
+- **Mobile web apps** — camera barcode scanner, compact inventory cards, and a read-only scrollable Table mode with heading sorting.
+
+## Detailed features
+
 - **Same scanner UX as barcode-inventory** — HID barcode bursts detected by
   keystroke timing anywhere in the window, or type/paste a UPC/EAN into the
   scan box and press Enter.

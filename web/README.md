@@ -13,6 +13,17 @@ Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
 database, and one reference catalogue: products added in `/inventory/` are
 immediately visible to `/spoilage/` through the `reference_products` view.
 
+## Features
+
+- **Shared multi-user cloud backend** — one Cloudflare Worker + D1 at `spoiled-rotten.date` with authenticated admin/staff/read-only roles.
+- **`/spoilage/`** — delivery and inventory-check modes, thrown-away tracking with strikethrough, status list, 7-day color report with red flags, recipient management and immediate email.
+- **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference.
+- **Product fields** — Vendor, SRP, Cost, Shelf stock and Back stock; edit-window recount warning when the stock split does not match quantity on hand.
+- **Audit catalog** — green highlights for newly added items, amber for unscanned catalog items, and an Anomalies popup; plus Audit inventory and bulk re-lookup/delete.
+- **Sync and offline support** — additive Sync Data, two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
+- **Mobile support** — mobile camera barcode scanner, compact cards and a read-only scrollable Table mode with heading sorting.
+- **Admin tooling** — users/roles, report recipients, activity log, trigger-protected daily email and lookup-queue drain.
+
 ## Cloud data model (D1 `spoilage-tracker-db`)
 
 | Table / view | Purpose |
@@ -655,4 +666,4 @@ Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
 copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`).
 Python desktop suites live in the sibling repos (`python3 -m unittest
 test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
-`barcode-inventory` `python3 -m unittest test_inventory` → 106 tests).
+`barcode-inventory` `python3 -m unittest test_inventory` → 110 tests).

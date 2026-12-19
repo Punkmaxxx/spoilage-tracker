@@ -424,7 +424,9 @@
   blocking the Tk thread; `_queue_refresh()` returns bool and supports quiet
   bulk use. `TestBulkRelookup` covers screen-order selection, all-rows
   queued, already-queued summary, empty-selection hint, and live queue FIFO →
-  `test_inventory` **106/106** (clean under `-W error::ResourceWarning`).
+  `test_inventory` **106/106** at the time (**110/110 now** after the
+  2026-12-19 product-field/migration/stock-warning tests; clean under
+  `-W error::ResourceWarning`).
   Web `/inventory/`: selection checkboxes in each Status cell, tri-state
   select-all-visible header checkbox, Ctrl/Cmd-click toggle, Shift-click range
   (20px touch checkboxes on mobile), toolbar admin-only **↻ Re-lookup
@@ -555,7 +557,9 @@
     populated from `COLUMNS`); stacked two-column table cards for
     `#entriesTable` (status/expires → product → brand/category → stock/
     location → source/logged → UPC; inventory status/qty → title → brand/size
-    → category select → UPC/last scanned; desktop cell color overrides and
+    → category select → UPC/last scanned — superseded 2026-12-19 by the compact
+    3-row cards showing Status/Product/Qty, Brand/Size, Category/SRP/Cost, plus
+    mobile Table mode; desktop cell color overrides and
     data-labels) instead of a 940px table; fixed bottom action bar
     (`toolbar-actions` solid backdrop, horizontally scrollable/snap,
     high-contrast enabled/disabled); bottom-sheet modals with single-column
@@ -563,7 +567,7 @@
     area insets; `viewport-fit=cover` +
     `mobile-web-app-capable`/`apple-mobile-web-app-*` meta; stats grammar
     (`1 unit`/`1 entry`). Desktop CSS unchanged.
-  - **Service worker v12:** `spoiled-rotten-shell-v13` network-first shell now
+  - **Service worker v13 (formerly v12):** `spoiled-rotten-shell-v13` network-first shell now
     pre-caches `/camera-scan.js`, `/camera-scan.css`,
     `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm` so the scanner
     and WASM decoder work offline. No Worker JS/routes or D1 migration
@@ -769,7 +773,17 @@ anomaly/mobile-table controls and shell cache v13.
 - Never commit real SMTP/API creds; `spoilage-mail.json`/`spoilage-sync.json`/
   `.dev.vars`/`seed.sql` are ignored. Verify credentials stayed out of diffs.
 
-## Next steps / ideas
+- **Documentation / feature lists (2026-12-19):** every README in the five
+  repos (`barcode-inventory`, `spoilage-tracker`, `spoilage-tracker/web`,
+  `spoilage-tracker-data`, `copos-bridge`, `copos-sim`, plus
+  `copos-bridge/samples`) now starts with a concise **Features** list;
+  READMEs and HANDOFFs were re-audited against the current code (product
+  fields, stock split warning, audit highlights/Anomalies, mobile cards/Table
+  mode, shell v13, migration 0008, Worker `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`,
+  tests 110/32/33 and CoPOS 29/33). `spoilage-tracker-data` gained
+  `HANDOFF.md` (it previously had no handoff document).
+
+## Next steps / ideas (current)
 
 - Stage one spoilage improvements completed 2026-12-18: Delivery check-in +
   Inventory check modes, admin D1 report recipient list + Send email button
