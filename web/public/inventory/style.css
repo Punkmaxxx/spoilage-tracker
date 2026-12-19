@@ -494,3 +494,12 @@ tbody tr.audit-missing-row.selected td { outline: 1px solid var(--accent); }
 body.is-mobile .audit-legend { padding: 6px 12px 0; }
 body.is-mobile .anomalies-table-wrap { max-height: 45vh; }
 body.is-mobile .anomaly-chip { font-size: 10px; padding: 1px 6px; }
+
+/* Undo recent edits modal */
+.undo-card { width: min(720px, 100%); }
+.undo-list { display: flex; flex-direction: column; gap: 8px; max-height: 340px; overflow-y: auto; margin: 10px 0 4px; }
+.undo-item { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; cursor: pointer; font: inherit; }
+.undo-item:hover { background: var(--separator); }
+.undo-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.18); background: #eef5ff; }
+.undo-item .undo-time { font-size: 12px; color: var(--secondary); }
+.undo-item .undo-summary { font-size: 14px; line-height: 1.35; }

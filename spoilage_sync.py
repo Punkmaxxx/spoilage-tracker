@@ -343,6 +343,8 @@ def cloud_sync_now(config: SyncConfig | None = None,
             base = _cloud_base_fields(row)
             if base is not None:
                 entry["base_fields"] = base
+            if row.get("cloud_restore_pending"):
+                entry["restore"] = True
             entries.append(entry)
         deleted = [{
             "client_key": str(d.get("client_key") or ""),

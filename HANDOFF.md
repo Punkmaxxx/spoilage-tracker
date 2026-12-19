@@ -45,11 +45,44 @@
   permission checks, and production deploy `8927721f-0daf-4654-b836-31b7fc74f584`
   with matching asset hashes, hardening headers, 405 drain GET, 400 malformed
   path, and live D1 state read.
-- `python3 -m unittest test_spoilage`: **32 offline tests**; desktop GUI
-  verified under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
+- **Per-user Undo changes… (2026-12-19)** — `edit_history` tables in desktop
+  `spoilage.db` and D1 (`0009_edit_history.sql`: app/scope/username/actor/
+  action/target/summary/before_json/after_json/changes_json/created_at,
+  indexed `(app, scope, username, id DESC)`, 20 kept/4 listed) store each
+  user's real edits. Desktop: `Button "Undo changes…"` on toolbar row 2 +
+  `UndoHistoryDialog` (Xvfb-verified fit 1092px, no overflow) supports add,
+  edit, throw-away, delete (restores snapshot) and inventory-check undo
+  (restores prior lot rows/ids); cloud-synced deletes get
+  `cloud_restore_pending=1` and the sync payload sends `restore:true`, which
+  Worker `handleSyncSpoilage` resurrects from the tombstone (rows pending
+  restore are protected from `remove_cloud_deleted` until acknowledged;
+  verified against local wrangler-dev round trip: sync create → synced delete
+  → undo → sync restore → D1 active + local pending cleared 0). `apply_cloud_entry`
+  clears pending and cloud sync/pull writes never record history. Web:
+  `/spoilage/` **Undo changes…** modal (same flow) with GET `/api/history?app=spoilage`
+  and POST `/api/spoilage/undo`; `/inventory/` gets GET `/api/history?app=inventory&scope=slug`,
+  POST `/api/inventory/undo` (plus POST `/api/inventory/products/:upc/restore`
+  for desktop sync). Undo supports actions on inventory scans/new-product adds/
+  edits/quantities/deletes; spoilage adds/edits/throw-away/deletes and
+  inventory-check lot restores; per-user filtering by authenticated username;
+  stale conflicts return 409 with a human explanation. Clear/delete DB clears
+  `edit_history` for that scope; undo itself removes the history row (older
+  entries surface so you can continue undoing). GUI dialogs + browser flows
+  verified locally (inventory + spoilage) and desktop dialogs under Xvfb; tests
+  now **41 Node** (new `tests/history.test.mjs`), **35 spoilage** and
+  **115 inventory**. Production D1 migration `0009_edit_history.sql` applied
+  (bookmark `0000005c-00000006-00005146-9bd99a45ef63e66cdec68a1cf46b1f9c`;
+  backup `.../scratch/prod-backup/pre-0009.sql`); production remains 1,200
+  active products / 16 active expirations / 0 history rows; Worker deployed
+  **`fabe08e1-4b75-473a-8a89-02bcd4a842af`** with shell cache `v14` and
+  matching asset hashes verified.
+- `python3 -m unittest test_spoilage`: **35 offline tests** (now including
+  undo history add/edit/throw/delete/inventory-check, conflicts, per-user
+  listing, restore sync payload/pending protection); desktop GUI verified
+  under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
   dialog/strikethrough, report, recipients, plus new table headings and audit
-  tags), plus browser flow checks, desktop↔D1 cloud sync integration, and
-  mobile compact cards / Table mode.
+  tags, and undo dialogs), plus browser flow checks, desktop↔D1 cloud sync
+  integration, and mobile compact cards / Table mode.
 - **Unified Cloudflare Worker + D1** (`web/`, deployed at
   `https://spoiled-rotten.date`):
   - `/` landing page; `/spoilage/` expiry log; `/inventory/` barcode scanner.
@@ -66,7 +99,8 @@
     through; remaining stock used in reports), `report_recipients` (admin
     email running list), `users`,
     `activity_log` (incl. `device` label), `sync_ops`, `meta`,
-    `inventory_lookup_queue`, and the
+    `inventory_lookup_queue`, `edit_history` (per-user inventory/spoilage undo
+    history) and the
     `reference_products` view (unique UPC, first-wins by database sort order)
     used by Spoilage Tracker.
   - Migration `0002_inventory.sql` added inventory tables, `rev`/`deleted`
@@ -79,10 +113,11 @@
     active). `inventory_products` now uses vendor/srp/cost/shelf_stock/
     back_stock (1,220 total units, shelf 1,220, back 0, SRP migrated on 162
     rows); old fields dropped by `0008_product_fields.sql`.
-  - Latest deployed Worker version: `8927721f-0daf-4654-b836-31b7fc74f584`
-    (code-audit hardening: v3 credential-bound sessions, route permission
-    guards, CAS concurrency retries, safe URL decoding, CSV-injection guards;
-    supersedes `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`).
+  - Latest deployed Worker version: `fabe08e1-4b75-473a-8a89-02bcd4a842af`
+    (per-user Undo changes: `edit_history` migration 0009, `/api/history`,
+    `/api/inventory/undo`, `/api/spoilage/undo`, product restore endpoint,
+    restore flag in spoilage sync, shell v14; supersedes
+    `8927721f-0daf-4654-b836-31b7fc74f584`).
 - **Inventory web app** (`/inventory/`):
   - Labeled databases: new/rename/copy/clear/delete (Default protected);
     scanner bursts + manual entry; scans save a placeholder row + quantity
@@ -813,7 +848,9 @@ anomaly/mobile-table controls and shell cache v13.
   fields, stock split warning, audit highlights/Anomalies, mobile cards/Table
   mode, shell v13, migration 0008, Worker `8927721f-0daf-4654-b836-31b7fc74f584`,
   tests 111/32/36 and CoPOS 29/38). `spoilage-tracker-data` gained
-  `HANDOFF.md` (it previously had no handoff document).
+  `HANDOFF.md` (it previously had no handoff document). Superseded by the
+  per-user Undo changes feature above: shell v14, migration 0009, Worker
+  `fabe08e1-4b75-473a-8a89-02bcd4a842af`, tests 115/35/41.
 
 ## Next steps / ideas (current)
 

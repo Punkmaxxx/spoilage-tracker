@@ -69,6 +69,7 @@
         <button id="editBtn" class="btn" type="button" disabled>Edit entry…</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
         <button id="throwBtn" class="btn" type="button" disabled>Thrown away…</button>
+        <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 4 spoilage edits and selectively undo one">Undo changes…</button>
         <button id="reportBtn" class="btn" type="button">Expiring report…</button>
         <button id="sendEmailBtn" class="btn" type="button">Send email</button>
         <button id="recipientsBtn" class="btn" type="button">Report recipients…</button>
@@ -274,6 +275,21 @@
       <div class="modal-buttons">
         <button id="recipientsCancelBtn" class="btn" type="button">Cancel</button>
         <button id="recipientsSaveBtn" class="btn primary" type="button">Save list</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Undo recent edits modal -->
+  <div id="undoModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="undoTitle">
+    <div class="modal-card card undo-card">
+      <h2 id="undoTitle">Undo recent changes</h2>
+      <p id="undoWho" class="hint"></p>
+      <div id="undoList" class="undo-list"></div>
+      <div id="undoEmpty" class="empty hidden"></div>
+      <div id="undoError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="undoCancelBtn" class="btn" type="button">Close</button>
+        <button id="undoApplyBtn" class="btn primary" type="button" disabled>Undo selected change</button>
       </div>
     </div>
   </div>

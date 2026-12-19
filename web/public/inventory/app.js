@@ -70,6 +70,10 @@
   let syncBusy = false;
   let pendingConflict = null;
   let activityTimer = null;
+  let undoEntries = [];
+  let undoSelectedId = null;
+  let undoBusy = false;
+  let undoActor = "";
   const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfVendor", "pfCategory",
     "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfAllergens",
     "pfDescription", "pfIngredients", "pfNutriments"];
@@ -155,6 +159,12 @@
     }
     if (el.inventoryAuditBtn) el.inventoryAuditBtn.disabled = !p.canAuditInventory;
     if (el.auditBtn) el.auditBtn.disabled = !p.canAuditCatalog;
+    if (el.undoBtn) {
+      el.undoBtn.disabled = !p.canWriteInventory;
+      el.undoBtn.title = p.canWriteInventory
+        ? "List your last 4 edits in this database and selectively undo one"
+        : "Your permission level cannot undo inventory changes";
+    }
     if (el.scanInput) {
       el.scanInput.placeholder = p.canWriteInventory
         ? "Scan barcode or type digits + Enter"
@@ -1074,14 +1084,132 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
       if (m) m.classList.add("hidden");
     }
+    undoBusy = false;
     state.modal = null;
     state.editing = null;
     document.body.classList.remove("modal-open");
     if (state.authed && state.queuedCurrent) scheduleQueuePoll(150);
     if (state.authed && el.scanInput) focusScanInput(20);
+  }
+
+  function formatUndoTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+  }
+
+  function updateUndoApplyState() {
+    if (!el.undoApplyBtn) return;
+    el.undoApplyBtn.disabled = undoBusy || !undoSelectedId;
+  }
+
+  function renderUndoEntries() {
+    if (!el.undoList) return;
+    el.undoList.textContent = "";
+    el.undoError.textContent = "";
+    if (!undoEntries.length) {
+      el.undoEmpty.textContent = `No recent edits by ${undoActor || "you"} in this database.`;
+      el.undoEmpty.classList.remove("hidden");
+    } else {
+      el.undoEmpty.classList.add("hidden");
+      for (const entry of undoEntries) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "undo-item" + (Number(entry.id) === Number(undoSelectedId) ? " selected" : "");
+        btn.dataset.id = String(entry.id);
+        btn.setAttribute("aria-pressed", Number(entry.id) === Number(undoSelectedId) ? "true" : "false");
+        const when = document.createElement("span");
+        when.className = "undo-time";
+        when.textContent = formatUndoTime(entry.created_at);
+        const summary = document.createElement("span");
+        summary.className = "undo-summary";
+        summary.textContent = entry.summary || entry.action || "Edit";
+        btn.append(when, summary);
+        btn.addEventListener("click", () => {
+          undoSelectedId = Number(entry.id);
+          renderUndoEntries();
+        });
+        el.undoList.appendChild(btn);
+      }
+    }
+    updateUndoApplyState();
+  }
+
+  async function loadUndoEntries() {
+    const slug = state.dbSlug;
+    if (!slug) return;
+    try {
+      const data = await api(`/api/history?app=inventory&scope=${encodeURIComponent(slug)}`);
+      if (state.modal !== "undo" || state.dbSlug !== slug) return;
+      undoEntries = Array.isArray(data.entries) ? data.entries : [];
+      undoSelectedId = null;
+      const user = data.user || {};
+      undoActor = user.actor || user.username || "you";
+      el.undoWho.textContent = `Showing the last ${data.limit || 4} edits by ${undoActor} for database "${slug}". Select one change to undo.`;
+      renderUndoEntries();
+    } catch (err) {
+      if (state.modal !== "undo") return;
+      el.undoWho.textContent = `Recent edits for database "${slug}"`;
+      el.undoError.textContent = (err && err.offline)
+        ? "Undo history needs a connection." : (err.message || "Could not load your recent edits.");
+    }
+  }
+
+  async function openUndoModal() {
+    if (!state.authed) return;
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteInventory) {
+      notice("Your permission level cannot undo inventory changes.", true);
+      return;
+    }
+    if (!state.dbSlug) {
+      notice("Select an inventory database first.", true);
+      return;
+    }
+    undoEntries = [];
+    undoSelectedId = null;
+    undoBusy = false;
+    undoActor = "";
+    state.modal = "undo";
+    el.undoWho.textContent = "Loading your recent edits…";
+    el.undoList.textContent = "";
+    el.undoEmpty.classList.add("hidden");
+    el.undoError.textContent = "";
+    updateUndoApplyState();
+    showModal(el.undoModal);
+    await loadUndoEntries();
+  }
+
+  async function applyUndoSelected() {
+    if (!undoSelectedId || undoBusy) return;
+    undoBusy = true;
+    updateUndoApplyState();
+    el.undoError.textContent = "";
+    const slug = state.dbSlug;
+    const historyId = undoSelectedId;
+    try {
+      const res = await api("/api/inventory/undo", {
+        method: "POST",
+        body: { db: slug, id: historyId, op_id: opId() },
+      });
+      undoBusy = false;
+      closeModal();
+      notice(`Undone${res && res.summary ? `: ${res.summary}` : " recent change"}.`);
+      scheduleActivityRefresh();
+      try { await loadState(slug); } catch (_) { /* undo already applied */ }
+    } catch (err) {
+      undoBusy = false;
+      const message = (err && err.offline)
+        ? "Undo needs a connection." : (err.message || "Could not undo that edit.");
+      if (err && err.status === 404) {
+        await loadUndoEntries();
+      }
+      el.undoError.textContent = message;
+      updateUndoApplyState();
+    }
   }
 
   function categorySelectValue(category) {
@@ -2691,6 +2819,9 @@
     el.inventoryAuditBtn.addEventListener("click", () => setInventoryAuditMode(!state.inventoryAuditMode));
     if (el.anomaliesBtn) el.anomaliesBtn.addEventListener("click", openAnomaliesModal);
     if (el.anomaliesCloseBtn) el.anomaliesCloseBtn.addEventListener("click", closeModal);
+    if (el.undoBtn) el.undoBtn.addEventListener("click", openUndoModal);
+    if (el.undoCancelBtn) el.undoCancelBtn.addEventListener("click", closeModal);
+    if (el.undoApplyBtn) el.undoApplyBtn.addEventListener("click", applyUndoSelected);
     if (el.anomaliesResetBtn) {
       el.anomaliesResetBtn.addEventListener("click", () => {
         resetAuditMarks(state.dbSlug);
@@ -2845,7 +2976,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal, el.anomaliesModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -2985,7 +3116,8 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "auditBtn", "inventoryAuditBtn", "anomaliesBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditBtn", "inventoryAuditBtn", "anomaliesBtn", "undoBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "undoModal", "undoWho", "undoList", "undoEmpty", "undoError", "undoCancelBtn", "undoApplyBtn",
       "auditLegend", "auditLegendCounts", "anomaliesModal", "anomaliesSummary", "anomaliesBody", "anomaliesTable", "anomaliesEmpty", "anomaliesResetBtn", "anomaliesCloseBtn",
       "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn", "mobileViewToggle", "mobileCardsBtn", "mobileTableBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",

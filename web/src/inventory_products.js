@@ -8,9 +8,10 @@ import { lookupProduct } from "./lookup.js";
 import { mapProduct, loadCategories } from "./inventory.js";
 import {
   changedUpdateFields, detectFieldConflicts, mergeFieldMeta, otherFieldNotices,
-  parseFieldMeta,
+  parseFieldMeta, fieldLabel, valuesEqual,
 } from "./fields.js";
 import { logActivity, actorLabel } from "./users.js";
+import { recordEdit, getHistoryRow, deleteHistoryRow } from "./history.js";
 
 const TEXT_FIELDS = [
   "title", "brand", "vendor", "description", "category", "gpc_category",
@@ -22,6 +23,111 @@ const STOCK_EDITABLE_FIELDS = new Set(["quantity_on_hand", "shelf_stock", "back_
 const EDITABLE_FIELDS = [
   ...TEXT_FIELDS, ...PRICE_FIELDS, ...QTY_FIELDS,
 ];
+const MAX_QTY = 100000000;
+
+function historyValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const s = String(value);
+  return s.length > 32 ? `${s.slice(0, 29)}…` : s;
+}
+
+function inventoryChangeMap(beforeRow, afterRow, fields = EDITABLE_FIELDS) {
+  const changes = {};
+  for (const field of fields) {
+    const before = beforeRow ? beforeRow[field] : null;
+    const after = afterRow ? afterRow[field] : null;
+    if (!valuesEqual(field, before ?? "", after ?? "")) {
+      changes[field] = { before, after };
+    }
+  }
+  return changes;
+}
+
+function inventorySummary(kind, beforeRow, afterRow, changes, upc) {
+  const title = (afterRow && afterRow.title) || (beforeRow && beforeRow.title) || upc;
+  const changed = Object.entries(changes || {});
+  const bits = changed.slice(0, 4).map(([field, c]) =>
+    `${fieldLabel(field)} ${historyValue(c.before)} → ${historyValue(c.after)}`);
+  if (!beforeRow) {
+    return `Added product ${title} (UPC ${upc})` +
+      (afterRow ? ` · qty ${afterRow.quantity_on_hand}` : "") +
+      (changed.length ? ` · ${bits.join(", ")}` : "");
+  }
+  if (!afterRow) {
+    return `Deleted product ${title} (UPC ${upc})` +
+      (beforeRow ? ` · qty ${beforeRow.quantity_on_hand}` : "");
+  }
+  return `${kind === "quantity" ? "Quantity" : (kind === "scan" ? "Scan" : "Edit")} · ${title} (UPC ${upc})` +
+    (bits.length ? ` — ${bits.join(", ")}` : "");
+}
+
+async function recordInventoryEdit(env, { dbSlug, auth, action, upc, before, after, changes, kind }) {
+  await recordEdit(env, {
+    app: "inventory",
+    scope: dbSlug,
+    auth,
+    action,
+    target: upc,
+    summary: inventorySummary(kind || action, before, after, changes, upc),
+    before,
+    after,
+    changes,
+  });
+}
+
+function normalizeRestoreProduct(payload, dbSlug, upc, existing) {
+  const src = payload && typeof payload === "object" ? payload : {};
+  const out = {};
+  const textFields = [...TEXT_FIELDS, "lookup_status", "lookup_sources",
+    "last_scanned_at", "created_at", "created_by", "updated_by"];
+  for (const field of textFields) {
+    if (field in src) out[field] = src[field] === null || src[field] === undefined ? "" : String(src[field]);
+  }
+  for (const field of PRICE_FIELDS) {
+    if (!(field in src)) continue;
+    const raw = src[field];
+    if (raw === null || raw === undefined || String(raw).trim() === "") out[field] = null;
+    else {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${field} must be a nonnegative number.`);
+      out[field] = n;
+    }
+  }
+  for (const field of QTY_FIELDS) {
+    if (!(field in src)) continue;
+    const raw = String(src[field] ?? "").trim();
+    if (!/^\d+$/.test(raw || "0")) throw new Error(`${field} must be a whole number.`);
+    const q = Number(raw || 0);
+    if (!Number.isSafeInteger(q) || q < 0 || q > MAX_QTY) throw new Error(`${field} is out of range.`);
+    out[field] = q;
+  }
+  if ("field_updates" in src) {
+    const fu = src.field_updates;
+    out.field_updates = typeof fu === "string" ? fu : JSON.stringify(fu && typeof fu === "object" ? fu : {});
+  } else if (existing && existing.field_updates !== undefined) {
+    out.field_updates = existing.field_updates;
+  }
+  out.lookup_status = out.lookup_status === "found" ? "found" : (out.lookup_status || "not_found");
+  // Fill defaults needed for a fresh row.
+  const defaults = {
+    ...Object.fromEntries(TEXT_FIELDS.map((f) => [f, ""])),
+    srp: null, cost: null,
+    shelf_stock: 0, back_stock: 0,
+    quantity_on_hand: 0,
+    lookup_status: "not_found", lookup_sources: "",
+    last_scanned_at: "", created_at: nowIso(), created_by: "",
+    updated_by: "", field_updates: "{}",
+  };
+  const merged = { ...defaults, ...(existing ? {} : {}), ...out };
+  if (existing) {
+    // Preserve existing values for fields absent from the restore snapshot.
+    for (const key of Object.keys(defaults)) {
+      if (!(key in src) && existing[key] !== undefined) merged[key] = existing[key];
+    }
+    if (!("field_updates" in src) && existing.field_updates !== undefined) merged.field_updates = existing.field_updates;
+  }
+  return merged;
+}
 
 function infoUpdateSets(info, source, now, rev, existingRow = null, actor = "Online lookup") {
   const sets = [];
@@ -115,6 +221,7 @@ export async function handleScan(request, env, auth = null) {
   const existing = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
+  const beforeActive = existing && Number(existing.deleted || 0) === 0 ? existing : null;
 
   // Optimistic concurrency: clients send the rev they last saw (0 for a UPC
   // they don't know yet). If another employee added/edited the row in the
@@ -206,6 +313,17 @@ export async function handleScan(request, env, auth = null) {
   ).bind(dbSlug, upc).first();
   if (finalRow && Number(finalRow.rev || 0) > rev) {
     await ensureSyncRev(env, finalRow.rev);
+  }
+  if (finalRow) {
+    const action = auditMode && !force ? "audit-scan" : (force ? "scan-forced" : "scan");
+    const changes = beforeActive
+      ? inventoryChangeMap(beforeActive, finalRow, QTY_FIELDS) : {};
+    if (!beforeActive || Object.keys(changes).length) {
+      await recordInventoryEdit(env, {
+        dbSlug, auth, action, upc, before: beforeActive, after: finalRow,
+        changes, kind: "scan",
+      });
+    }
   }
   const needLookup = !finalRow || finalRow.lookup_status !== "found";
   const lookup = { queued: false, attempted: false, found: false, source: "", had_error: false };
@@ -309,6 +427,8 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
   const actor = actorLabel(auth);
   let finalRow = null;
   let applied = false;
+  let appliedBefore = null;
+  let appliedChanged = [];
   // Optimistic compare-and-swap retry: if another request writes this row
   // between our read and UPDATE, re-read and re-evaluate conflicts so
   // same-field edits get a prompt and different-field edits merge cleanly.
@@ -383,6 +503,8 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
         "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
       ).bind(dbSlug, upc).first();
       applied = true;
+      appliedBefore = existing;
+      appliedChanged = changedFields;
       break;
     }
   }
@@ -404,6 +526,17 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
     ? "amend-quantity" : "edit-product";
   const notices = (!force && hasBaseRev)
     ? otherFieldNotices(existing.field_updates, baseRev, suppliedEditable) : [];
+  if (appliedChanged.length) {
+    const changes = {};
+    for (const field of appliedChanged) {
+      changes[field] = { before: appliedBefore ? appliedBefore[field] : null, after: updates[field] };
+    }
+    const historyAction = appliedChanged.every((f) => QTY_FIELDS.includes(f)) ? "quantity" : "edit";
+    await recordInventoryEdit(env, {
+      dbSlug, auth, action: historyAction, upc,
+      before: appliedBefore, after: finalRow, changes, kind: historyAction,
+    });
+  }
   const noticeText = notices.length
     ? ` · also changed elsewhere: ${notices.map((n) => `${n.label}${n.updated_by ? ` by ${n.updated_by}` : ""}`).join(", ")}`
     : "";
@@ -472,6 +605,10 @@ export async function handleDeleteProduct(request, env, upc, url, auth = null) {
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).run();
+  await recordInventoryEdit(env, {
+    dbSlug, auth, action: "delete", upc, before: existing, after: null,
+    changes: {}, kind: "delete",
+  });
   await logActivity(env, auth, "delete-product", {
     db_slug: dbSlug, target: upc, detail: `deleted product ${existing.title || upc}${force ? " (forced)" : ""}`,
   });
@@ -642,4 +779,252 @@ export async function drainLookupQueue(env, opts = {}) {
     console.error("drainLookupQueue:", err && err.stack ? err.stack : err);
   }
   return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Restore a soft-deleted product snapshot (desktop sync undo) + undo history
+// ---------------------------------------------------------------------------
+
+const RESTORE_COLS = [
+  ...TEXT_FIELDS, "srp", "cost", "shelf_stock", "back_stock",
+  "lookup_status", "lookup_sources", "quantity_on_hand", "last_scanned_at",
+  "created_at", "created_by", "updated_by", "field_updates",
+];
+
+async function restoreInventoryProductRow(env, { dbSlug, upc, snapshot, auth }) {
+  const existing = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  const parsed = normalizeRestoreProduct(snapshot, dbSlug, upc, existing);
+  const now = nowIso();
+  const rev = await nextRev(env);
+  const actor = actorLabel(auth);
+  if (existing) {
+    const sets = [];
+    const params = [];
+    for (const col of RESTORE_COLS) {
+      if (col in parsed) { sets.push(`${col} = ?`); params.push(parsed[col]); }
+    }
+    sets.push("deleted = 0", "rev = ?", "updated_at = ?", "updated_by = ?");
+    params.push(rev, now, actor);
+    await env.DB.prepare(
+      `UPDATE inventory_products SET ${sets.join(", ")} WHERE db_slug = ? AND upc = ?`
+    ).bind(...params, dbSlug, upc).run();
+  } else {
+    const cols = ["db_slug", "upc", ...RESTORE_COLS.filter((c) => c in parsed),
+      "rev", "deleted", "updated_at", "updated_by"];
+    const vals = [dbSlug, upc, ...RESTORE_COLS.filter((c) => c in parsed).map((c) => parsed[c]),
+      rev, 0, now, actor];
+    await env.DB.prepare(
+      `INSERT INTO inventory_products (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`
+    ).bind(...vals).run();
+  }
+  const row = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(dbSlug, upc).first();
+  if (row && row.lookup_status !== "found") {
+    try {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO inventory_lookup_queue
+           (db_slug, upc, state, queued_at) VALUES (?, ?, 'queued', ?)`
+      ).bind(dbSlug, upc, now).run();
+    } catch (_) { /* queue is optional here */ }
+  }
+  return row;
+}
+
+export async function handleRestoreProduct(request, env, upc, url, auth = null) {
+  if (!auth || !auth.permissions?.canDeleteInventory) {
+    return apiError("forbidden", "Admin permission is required to restore deleted products.", 403);
+  }
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return apiError("bad_request", "Invalid JSON body.", 400);
+  const dbSlug = String(url.searchParams.get("db") || body.db || "").trim();
+  if (!dbSlug) return apiError("bad_input", "Database slug is required.", 400);
+  if (!/^\d{4,24}$/.test(String(upc || ""))) return apiError("bad_upc", "UPC/EAN must be 4-24 digits.", 400);
+  const db = await env.DB.prepare(
+    "SELECT 1 FROM inventory_databases WHERE slug = ? AND deleted = 0"
+  ).bind(dbSlug).first();
+  if (!db) return apiError("not_found", "Database not found.", 404);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const snapshot = body.product && typeof body.product === "object" ? body.product : (body.snapshot || body);
+  let row;
+  try {
+    row = await restoreInventoryProductRow(env, { dbSlug, upc, snapshot, auth });
+  } catch (err) {
+    return apiError("bad_input", err.message || String(err), 400);
+  }
+  await logActivity(env, auth, "restore-product", {
+    db_slug: dbSlug, target: upc,
+    detail: `restored product ${(snapshot && snapshot.title) || upc}`,
+  });
+  const resp = { ok: true, product: mapProduct(row) };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+export async function handleUndoInventory(request, env, url, auth = null) {
+  if (!auth || !auth.permissions?.canWriteInventory) {
+    return apiError("forbidden", "Your permission level cannot undo inventory changes.", 403);
+  }
+  const body = await readJson(request);
+  if (!body || typeof body !== "object") return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const dbSlug = String(body.db || url.searchParams.get("db") || "").trim();
+  if (!dbSlug) return apiError("bad_input", "Database slug is required.", 400);
+  const db = await env.DB.prepare(
+    "SELECT 1 FROM inventory_databases WHERE slug = ? AND deleted = 0"
+  ).bind(dbSlug).first();
+  if (!db) return apiError("not_found", "Database not found.", 404);
+  const historyId = Number.parseInt(body.id, 10);
+  if (!Number.isFinite(historyId) || historyId <= 0) return apiError("bad_input", "Invalid history id.", 400);
+  const edit = await getHistoryRow(env, { app: "inventory", scope: dbSlug, auth, id: historyId });
+  if (!edit) {
+    return apiError("not_found", "That recent edit is no longer available to undo (it may already be undone).", 404);
+  }
+  if (edit.action === "delete" && !auth.permissions.canDeleteInventory) {
+    return apiError("forbidden", "Admin permission is required to restore a deleted product.", 403);
+  }
+  if (edit.action === "edit" && !auth.permissions.canEditProductMetadata) {
+    return apiError("forbidden", "Your permission level cannot undo product metadata edits.", 403);
+  }
+  const upc = String(edit.target || "").trim();
+  if (!/^\d{4,24}$/.test(upc)) return apiError("bad_input", "History entry has an invalid target.", 400);
+  const actor = actorLabel(auth);
+  const conflict = (message) => apiError("conflict", message, 409);
+  let resultRow = null;
+  let actionTaken = "";
+
+  if (!edit.before) {
+    // Undo creation/scan of a new product: remove it (soft delete).
+    const current = await getProductRow(env, dbSlug, upc);
+    if (!current) return conflict(`Cannot undo this addition: product ${upc} is no longer in ${dbSlug}. Undo the newer change first.`);
+    const after = edit.after || {};
+    const afterRev = Number(after.rev || 0);
+    const meta = parseFieldMeta(current.field_updates);
+    for (const [field, info] of Object.entries(meta)) {
+      if (!info || typeof info !== "object") continue;
+      const by = String(info.by || "");
+      if (by && !/^online lookup$/i.test(by) && Number(info.rev || 0) > afterRev) {
+        return conflict(`Cannot undo this addition: ${fieldLabel(field)} was edited later by ${by}. Undo that newer edit first.`);
+      }
+    }
+    for (const field of QTY_FIELDS) {
+      if (after[field] === undefined) continue;
+      if (!valuesEqual(field, current[field], after[field])) {
+        return conflict(`Cannot undo this addition: ${fieldLabel(field)} is now ${current[field]} (was ${after[field]} when added). Undo the newer change first.`);
+      }
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const fresh = attempt === 0 ? current : await getProductRow(env, dbSlug, upc);
+      if (!fresh) return conflict(`Cannot undo this addition: product ${upc} changed meanwhile.`);
+      const rev = await nextRev(env);
+      const now = nowIso();
+      const res = await env.DB.prepare(
+        "UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ? WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?"
+      ).bind(rev, now, actor, dbSlug, upc, Number(fresh.rev || 0)).run();
+      if (Number(res.meta?.changes || 0) > 0) {
+        await env.DB.prepare(
+          "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+        ).bind(dbSlug, upc).run();
+        resultRow = null;
+        actionTaken = "undo-add-product";
+        break;
+      }
+    }
+    if (!actionTaken) return conflict(`Cannot undo this addition: ${upc} changed on another device. Reload and try again.`);
+  } else if (!edit.after) {
+    // Undo a delete: restore the before snapshot.
+    const anyRow = await env.DB.prepare(
+      "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+    ).bind(dbSlug, upc).first();
+    if (anyRow && Number(anyRow.deleted || 0) === 0) {
+      return conflict(`Cannot undo this deletion: a product with UPC ${upc} already exists in ${dbSlug}. Undo the newer addition first.`);
+    }
+    try {
+      resultRow = await restoreInventoryProductRow(env, {
+        dbSlug, upc, snapshot: edit.before, auth,
+      });
+    } catch (err) {
+      return apiError("bad_input", err.message || String(err), 400);
+    }
+    actionTaken = "undo-delete-product";
+  } else {
+    const changes = edit.changes && typeof edit.changes === "object" ? edit.changes : {};
+    const fields = Object.keys(changes).filter((f) => EDITABLE_FIELDS.includes(f));
+    if (!fields.length) return apiError("bad_input", "This history entry has no reversible field changes.", 400);
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const current = await getProductRow(env, dbSlug, upc);
+      if (!current) {
+        return conflict(`Cannot undo this edit: product ${upc} is no longer in ${dbSlug}. Undo the newer deletion first.`);
+      }
+      const conflicts = [];
+      for (const field of fields) {
+        const c = changes[field] || {};
+        const after = Object.prototype.hasOwnProperty.call(c, "after") ? c.after : current[field];
+        if (!valuesEqual(field, current[field], after)) {
+          conflicts.push(`${fieldLabel(field)} is now ${historyValue(current[field])} (was ${historyValue(after)})`);
+        }
+      }
+      if (conflicts.length) {
+        return conflict(`Cannot undo this edit: ${conflicts.slice(0, 4).join("; ")} changed later. Undo the newer edit(s) first.`);
+      }
+      const updates = {};
+      for (const field of fields) {
+        const c = changes[field] || {};
+        const before = Object.prototype.hasOwnProperty.call(c, "before") ? c.before : null;
+        if (!valuesEqual(field, current[field], before ?? "")) {
+          updates[field] = before ?? (PRICE_FIELDS.includes(field) ? null : "");
+        }
+      }
+      if (!Object.keys(updates).length) {
+        resultRow = current;
+        actionTaken = edit.action === "quantity" ? "undo-quantity" : (edit.action === "scan" ? "undo-scan" : "undo-edit-product");
+        break;
+      }
+      const now = nowIso();
+      const rev = await nextRev(env);
+      const changedFields = changedUpdateFields(current, updates);
+      const write = {
+        ...updates,
+        updated_at: now,
+        updated_by: actor,
+        rev,
+        field_updates: mergeFieldMeta(current.field_updates, changedFields, actor, now, rev),
+      };
+      const sets = Object.keys(write).map((k) => `${k} = ?`).join(", ");
+      const res = await env.DB.prepare(
+        `UPDATE inventory_products SET ${sets} WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+      ).bind(...Object.values(write), dbSlug, upc, Number(current.rev || 0)).run();
+      if (Number(res.meta?.changes || 0) > 0) {
+        resultRow = await env.DB.prepare(
+          "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+        ).bind(dbSlug, upc).first();
+        actionTaken = edit.action === "quantity" ? "undo-quantity" : (edit.action === "scan" ? "undo-scan" : "undo-edit-product");
+        break;
+      }
+    }
+    if (!actionTaken) {
+      return conflict(`Cannot undo this edit: ${upc} changed on another device. Reload and try again.`);
+    }
+  }
+
+  await deleteHistoryRow(env, edit.id);
+  await logActivity(env, auth, actionTaken, {
+    db_slug: dbSlug, target: upc,
+    detail: `undid ${edit.action} #${edit.id}: ${edit.summary || edit.action}`,
+  });
+  const resp = {
+    ok: true, undone: true, history_id: edit.id, action: edit.action,
+    action_taken: actionTaken, db_slug: dbSlug, upc,
+    summary: edit.summary || "",
+    product: resultRow ? mapProduct(resultRow) : null,
+    deleted: resultRow ? false : true,
+  };
+  await rememberOp(env, opId, resp);
+  return json(resp);
 }

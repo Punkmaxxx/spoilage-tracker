@@ -50,6 +50,10 @@
   let noticeTimer = null;
   let pendingConflict = null;
   let activityTimer = null;
+  let undoEntries = [];
+  let undoSelectedId = null;
+  let undoBusy = false;
+  let undoActor = "";
 
   function $(id) { return document.getElementById(id); }
 
@@ -138,6 +142,12 @@
     if (el.sendEmailBtn) {
       el.sendEmailBtn.disabled = !p.canSendReportEmail;
       el.sendEmailBtn.title = p.canSendReportEmail ? "" : "Admin permission required to send the report email";
+    }
+    if (el.undoBtn) {
+      el.undoBtn.disabled = !p.canWriteSpoilage;
+      el.undoBtn.title = p.canWriteSpoilage
+        ? "List your last 4 spoilage edits and selectively undo one"
+        : "Your permission level cannot undo spoilage changes";
     }
     updateModeButtons();
   }
@@ -795,14 +805,127 @@
 
   function closeModal() {
     [el.entryModal, el.reportModal, el.passwordModal, el.checkModal,
-      el.recipientsModal, el.throwModal].forEach((modal) => {
+      el.recipientsModal, el.throwModal, el.undoModal].forEach((modal) => {
       if (modal) modal.classList.add("hidden");
     });
+    undoBusy = false;
     state.modal = null;
     state.editing = null;
     state.product = null;
     state.check = null;
     document.body.classList.remove("modal-open");
+  }
+
+  function formatUndoTime(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
+  }
+
+  function updateUndoApplyState() {
+    if (!el.undoApplyBtn) return;
+    el.undoApplyBtn.disabled = undoBusy || !undoSelectedId;
+  }
+
+  function renderUndoEntries() {
+    if (!el.undoList) return;
+    el.undoList.textContent = "";
+    el.undoError.textContent = "";
+    if (!undoEntries.length) {
+      el.undoEmpty.textContent = `No recent edits by ${undoActor || "you"} in spoilage.`;
+      el.undoEmpty.classList.remove("hidden");
+    } else {
+      el.undoEmpty.classList.add("hidden");
+      for (const entry of undoEntries) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "undo-item" + (Number(entry.id) === Number(undoSelectedId) ? " selected" : "");
+        btn.dataset.id = String(entry.id);
+        btn.setAttribute("aria-pressed", Number(entry.id) === Number(undoSelectedId) ? "true" : "false");
+        const when = document.createElement("span");
+        when.className = "undo-time";
+        when.textContent = formatUndoTime(entry.created_at);
+        const summary = document.createElement("span");
+        summary.className = "undo-summary";
+        summary.textContent = entry.summary || entry.action || "Edit";
+        btn.append(when, summary);
+        btn.addEventListener("click", () => {
+          undoSelectedId = Number(entry.id);
+          renderUndoEntries();
+        });
+        el.undoList.appendChild(btn);
+      }
+    }
+    updateUndoApplyState();
+  }
+
+  async function loadUndoEntries() {
+    try {
+      const data = await api("/api/history?app=spoilage");
+      if (state.modal !== "undo") return;
+      undoEntries = Array.isArray(data.entries) ? data.entries : [];
+      undoSelectedId = null;
+      const user = data.user || {};
+      undoActor = user.actor || user.username || "you";
+      el.undoWho.textContent = `Showing the last ${data.limit || 4} edits by ${undoActor}. Select one change to undo.`;
+      renderUndoEntries();
+    } catch (err) {
+      if (state.modal !== "undo") return;
+      el.undoWho.textContent = "Recent spoilage edits";
+      el.undoError.textContent = (err && err.offline)
+        ? "Undo history needs a connection." : (err.message || "Could not load your recent edits.");
+    }
+  }
+
+  async function openUndoModal() {
+    if (!state.authed) return;
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canWriteSpoilage) {
+      notice("Your permission level cannot undo spoilage changes.", true);
+      return;
+    }
+    undoEntries = [];
+    undoSelectedId = null;
+    undoBusy = false;
+    undoActor = "";
+    state.modal = "undo";
+    el.undoWho.textContent = "Loading your recent edits…";
+    el.undoList.textContent = "";
+    el.undoEmpty.classList.add("hidden");
+    el.undoError.textContent = "";
+    updateUndoApplyState();
+    showModal(el.undoModal);
+    await loadUndoEntries();
+  }
+
+  async function applyUndoSelected() {
+    if (!undoSelectedId || undoBusy) return;
+    undoBusy = true;
+    updateUndoApplyState();
+    el.undoError.textContent = "";
+    const historyId = undoSelectedId;
+    try {
+      const res = await api("/api/spoilage/undo", {
+        method: "POST",
+        body: { id: historyId, op_id: opId() },
+      });
+      undoBusy = false;
+      closeModal();
+      notice(`Undone${res && res.summary ? `: ${res.summary}` : " recent change"}.`);
+      scheduleActivityRefresh();
+      try {
+        await loadData({ quiet: true });
+      } catch (_) { /* undo already applied; next refresh will pick it up */ }
+    } catch (err) {
+      undoBusy = false;
+      const message = (err && err.offline)
+        ? "Undo needs a connection." : (err.message || "Could not undo that edit.");
+      if (err && err.status === 404) {
+        await loadUndoEntries();
+      }
+      el.undoError.textContent = message;
+      updateUndoApplyState();
+    }
   }
 
   function stockSummary(upc) {
@@ -1868,6 +1991,9 @@
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
     el.throwBtn.addEventListener("click", openThrowModal);
+    if (el.undoBtn) el.undoBtn.addEventListener("click", openUndoModal);
+    if (el.undoCancelBtn) el.undoCancelBtn.addEventListener("click", closeModal);
+    if (el.undoApplyBtn) el.undoApplyBtn.addEventListener("click", applyUndoSelected);
     el.throwCancelBtn.addEventListener("click", closeModal);
     el.throwSaveBtn.addEventListener("click", submitThrowaway);
     el.throwInput.addEventListener("keydown", (ev) => {
@@ -1911,7 +2037,7 @@
     el.reportCopyBtn.addEventListener("click", copyReport);
 
     for (const m of [el.entryModal, el.reportModal, el.passwordModal,
-      el.checkModal, el.recipientsModal, el.throwModal]) {
+      el.checkModal, el.recipientsModal, el.throwModal, el.undoModal]) {
       m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -1972,7 +2098,8 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "editBtn", "deleteBtn", "throwBtn", "reportBtn", "refreshBtn",
+      "editBtn", "deleteBtn", "throwBtn", "undoBtn", "reportBtn", "refreshBtn",
+      "undoModal", "undoWho", "undoList", "undoEmpty", "undoError", "undoCancelBtn", "undoApplyBtn",
       "sendEmailBtn", "recipientsBtn", "modeDeliveryBtn", "modeInventoryBtn", "scanModeHint",
       "redFlagBanner", "exportCsvBtn", "exportJsonBtn", "scanInput", "scanBtn",
       "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn",

@@ -30,6 +30,7 @@ plain text + color-coded HTML.
 ## Features
 
 - **Desktop spoilage log** — scan-to-log expiration dates and incoming stock with delivery and inventory-check modes.
+- **Undo changes…** — per-user query window listing the last 4 spoilage edits with selective undo (delivery adds, edits, thrown-away marks, deletes, inventory checks); older undos refuse when a newer edit changed the same fields, and restored entries sync back to D1.
 - **Thrown-away tracking** — partial or full throws reduce stock/reports, show struck-through rows and remaining units.
 - **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
 - **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
@@ -70,6 +71,18 @@ plain text + color-coded HTML.
   product/brand/UPC/category/source; **Reference database** dropdown filters by
   aisle. A header red-flag notice appears when a product has ≥12 units expiring
   in days 3-4.
+- **Undo changes… (per-user recent edits)** — the toolbar has an **Undo
+  changes…** button (web: `/spoilage/` toolbar) that opens a query window
+  listing the last 4 edits by the signed-in user (desktop: OS login unless
+  `SPOILAGE_UNDO_USER`/`INVENTORY_UNDO_USER` overrides it). Select a row to
+  undo an added delivery entry, quantity/date/location/throw edit, deleted
+  entry, or an inventory-check lot replacement. Undo refuses with a clear
+  message if a newer edit changed the same fields/lots (`Undo the newer
+  edit(s) first`), and is isolated per user and store/database. Desktop keeps
+  history in `edit_history` in `spoilage.db`; deletions queue an explicit
+  `restore` flag in the desktop↔D1 sync payload so an undone delete resurrects
+  the tombstoned D1 entry (rows awaiting restore are protected from the deleted
+  list until acknowledged).
 - **Mark thrown away** — select an entry and press **Thrown away…**; a popup
   asks **How many units were thrown away?** (prefilled with the full entry
   quantity when unmarked, or the current thrown amount when already marked;

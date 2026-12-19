@@ -208,6 +208,9 @@ export async function handleClearDatabase(request, env, slug, auth = null) {
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
   ).bind(slug).run();
+  await env.DB.prepare(
+    "DELETE FROM edit_history WHERE app = 'inventory' AND scope = ?"
+  ).bind(slug).run();
   const resp = { ok: true, cleared: Number(res.meta?.changes || 0) };
   await logActivity(env, auth, "clear-database", { db_slug: slug, target: db.label, detail: `cleared ${resp.cleared} product(s)` });
   await rememberOp(env, opId, resp);
@@ -232,6 +235,9 @@ export async function handleDeleteDatabase(request, env, slug, auth = null) {
   ).bind(rev, now, actorLabel(auth), slug).run();
   await env.DB.prepare(
     "DELETE FROM inventory_lookup_queue WHERE db_slug = ?"
+  ).bind(slug).run();
+  await env.DB.prepare(
+    "DELETE FROM edit_history WHERE app = 'inventory' AND scope = ?"
   ).bind(slug).run();
   const resp = { ok: true, deleted: slug };
   await logActivity(env, auth, "delete-database", { db_slug: slug, target: db.label, detail: `deleted database "${db.label}"` });

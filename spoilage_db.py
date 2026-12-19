@@ -19,6 +19,7 @@ large quantities expiring in 3-4 days.
 
 from __future__ import annotations
 
+import getpass
 import json
 import os
 import re
@@ -377,7 +378,46 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS edit_history (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    username     TEXT NOT NULL,
+    actor        TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL,
+    target       TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    before_json  TEXT NOT NULL DEFAULT '',
+    after_json   TEXT NOT NULL DEFAULT '',
+    changes_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spoil_edit_history_user
+    ON edit_history(username, id DESC);
 """
+
+
+def desktop_history_user() -> str:
+    """Stable local user key for per-user undo history (desktop has no login)."""
+    override = (os.environ.get("SPOILAGE_UNDO_USER")
+                or os.environ.get("INVENTORY_UNDO_USER") or "").strip()
+    if override:
+        return override.lower()[:100]
+    try:
+        name = getpass.getuser()
+    except Exception:
+        name = os.environ.get("USER") or os.environ.get("USERNAME") or "local"
+    return (str(name).strip() or "local").lower()[:100]
+
+
+def desktop_history_actor() -> str:
+    override = (os.environ.get("SPOILAGE_UNDO_USER")
+                or os.environ.get("INVENTORY_UNDO_USER") or "").strip()
+    if override:
+        return override[:80]
+    try:
+        name = getpass.getuser()
+    except Exception:
+        name = os.environ.get("USER") or os.environ.get("USERNAME") or "local"
+    return str(name).strip() or "local"
 
 EXPORT_FIELDS = ("upc", "title", "brand", "category", "size",
                  "location", "entry_mode", "thrown_away", "remaining_quantity",
@@ -425,6 +465,7 @@ class SpoilageStore:
             ("cloud_synced_at", "TEXT NOT NULL DEFAULT ''"),
             ("cloud_synced_local_at", "TEXT NOT NULL DEFAULT ''"),
             ("cloud_base_json", "TEXT NOT NULL DEFAULT ''"),
+            ("cloud_restore_pending", "INTEGER NOT NULL DEFAULT 0"),
         )
         for name, decl in additions:
             if name not in cols:
@@ -455,6 +496,328 @@ class SpoilageStore:
             n = self._ensure_client_keys_locked()
             self.conn.commit()
         return n
+
+    # -- per-user undo history -------------------------------------------
+    HISTORY_MAX_KEEP = 20
+    HISTORY_ENTRY_FIELDS = (
+        "upc", "expiration_date", "quantity", "location", "entry_mode",
+        "thrown_away", "source_db",
+    )
+
+    def history_username(self) -> str:
+        return str(getattr(self, "history_user", "") or desktop_history_user()).strip().lower()[:100]
+
+    def history_actor(self) -> str:
+        return str(getattr(self, "history_actor_name", "") or desktop_history_actor())[:80]
+
+    @staticmethod
+    def _entry_snapshot(row) -> dict | None:
+        if row is None:
+            return None
+        out = dict(row)
+        if "location" in out:
+            out["location"] = normalize_location(out.get("location"))
+        return out
+
+    @staticmethod
+    def _history_values_equal(field: str, a, b) -> bool:
+        if field in ("quantity", "thrown_away"):
+            try:
+                return int(a or 0) == int(b or 0)
+            except (TypeError, ValueError):
+                return False
+        if field == "location":
+            return normalize_location(a) == normalize_location(b)
+        return ("" if a is None else str(a)) == ("" if b is None else str(b))
+
+    @staticmethod
+    def _history_label(field: str) -> str:
+        return {
+            "expiration_date": "Expires", "quantity": "Units",
+            "location": "Location", "thrown_away": "Thrown away",
+            "entry_mode": "Mode", "source_db": "Source", "upc": "UPC",
+        }.get(field, field)
+
+    @staticmethod
+    def _history_value_text(value) -> str:
+        if value is None or value == "":
+            return "—"
+        text = str(value)
+        return text if len(text) <= 32 else text[:29] + "…"
+
+    def _spoilage_history_summary(self, kind: str, before: dict | None,
+                                  after: dict | None, changes: dict,
+                                  entry_id) -> str:
+        bits = []
+        for field, change in list((changes or {}).items())[:4]:
+            bits.append(f"{self._history_label(field)} "
+                        f"{self._history_value_text(change.get('before'))} → "
+                        f"{self._history_value_text(change.get('after'))}")
+        upc = (after or {}).get("upc") or (before or {}).get("upc") or ""
+        if before is None:
+            return (f"Added entry #{entry_id}: UPC {upc} · expires "
+                    f"{(after or {}).get('expiration_date', '')} · "
+                    f"{after.get('quantity', 0) if after else 0} unit(s) · "
+                    f"{(after or {}).get('location', '')}")
+        if after is None:
+            return (f"Deleted entry #{entry_id}: UPC {upc} · expires "
+                    f"{before.get('expiration_date', '')} · {before.get('quantity', 0)} unit(s)")
+        label = {"throw-away": "Thrown away", "edit": "Edit entry"}.get(kind, "Edit entry")
+        return (f"{label} #{entry_id}: UPC {upc}" +
+                (" — " + ", ".join(bits) if bits else ""))
+
+    def _record_history_locked(self, action: str, target, summary: str,
+                               before, after, changes: dict | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO edit_history (username, actor, action, target, summary, "
+            "before_json, after_json, changes_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.history_username(), self.history_actor(),
+                str(action)[:80], str(target)[:120], str(summary)[:400],
+                "" if before is None else json.dumps(before, sort_keys=True, default=str),
+                "" if after is None else json.dumps(after, sort_keys=True, default=str),
+                json.dumps(changes or {}, sort_keys=True, default=str),
+                now_iso(),
+            ),
+        )
+        self.conn.execute(
+            "DELETE FROM edit_history WHERE username = ? AND id NOT IN "
+            "(SELECT id FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?)",
+            (self.history_username(), self.history_username(), self.HISTORY_MAX_KEEP),
+        )
+        self.conn.commit()
+
+    def recent_edits(self, limit: int = 4, username: str | None = None) -> list[dict]:
+        username = (username or self.history_username()).strip().lower()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, action, target, summary, actor, created_at, changes_json "
+                "FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?",
+                (username, max(1, min(int(limit or 4), 20))),
+            ).fetchall()
+        out = []
+        for row in rows:
+            entry = dict(row)
+            try:
+                entry["changes"] = json.loads(entry.get("changes_json") or "{}")
+            except ValueError:
+                entry["changes"] = {}
+            out.append(entry)
+        return out
+
+    def _entry_changes(self, before: dict | None, after: dict | None,
+                       fields=None) -> dict:
+        fields = tuple(fields) if fields is not None else self.HISTORY_ENTRY_FIELDS
+        out = {}
+        for field in fields:
+            if field not in self.HISTORY_ENTRY_FIELDS:
+                continue
+            b = before.get(field) if before else None
+            a = after.get(field) if after else None
+            if not self._history_values_equal(field, b, a):
+                out[field] = {"before": b, "after": a}
+        return out
+
+    def _location_rows_locked(self, upc: str, location: str) -> list[sqlite3.Row]:
+        loc = normalize_location(location)
+        if loc == "backstock":
+            return self.conn.execute(
+                "SELECT * FROM expirations WHERE upc = ? AND "
+                "(location = ? OR location = '' OR location IS NULL)",
+                (upc, loc)).fetchall()
+        return self.conn.execute(
+            "SELECT * FROM expirations WHERE upc = ? AND location = ?",
+            (upc, loc)).fetchall()
+
+    def _row_signature(self, rows) -> str:
+        items = []
+        for row in rows or []:
+            d = dict(row) if not isinstance(row, dict) else row
+            items.append("|".join([
+                str(d.get("upc") or ""),
+                str(d.get("expiration_date") or ""),
+                str(int(d.get("quantity") or 0)),
+                normalize_location(d.get("location")),
+                ("inventory" if str(d.get("entry_mode") or "").lower() == "inventory"
+                 else "delivery"),
+                str(int(d.get("thrown_away") or 0)),
+                str(d.get("source_db") or ""),
+            ]))
+        return "||".join(sorted(items))
+
+    def _restore_entry_snapshot_locked(self, snapshot: dict,
+                                       mark_restore: bool | None = None) -> dict:
+        """Insert/replace a snapshot row; queue a cloud restore when needed."""
+        if not isinstance(snapshot, dict):
+            raise ValueError("Invalid entry snapshot.")
+        cols_avail = {r[1] for r in self.conn.execute(
+            "PRAGMA table_info(expirations)").fetchall()}
+        snap = dict(snapshot)
+        snap["location"] = normalize_location(snap.get("location"))
+        now = now_iso()
+        snap["updated_at"] = now
+        if mark_restore is None:
+            mark_restore = bool(int(snap.get("cloud_id") or 0))
+        snap["cloud_restore_pending"] = 1 if mark_restore else 0
+        cols = [c for c in snap.keys() if c in cols_avail]
+        if "upc" not in cols:
+            raise ValueError("Entry snapshot is missing upc.")
+        vals = [snap.get(c) for c in cols]
+        self.conn.execute(
+            f"INSERT OR REPLACE INTO expirations ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})", vals)
+        client_key = str(snap.get("client_key") or "").strip()
+        cloud_id = snap.get("cloud_id")
+        if client_key:
+            self.conn.execute(
+                "DELETE FROM sync_deleted WHERE client_key = ?", (client_key,))
+        if cloud_id:
+            self.conn.execute(
+                "DELETE FROM sync_deleted WHERE cloud_id = ?", (int(cloud_id),))
+        self._mark_dirty_locked()
+        self.conn.commit()
+        return self.get_entry(snap.get("id")) or {}
+
+    def undo_history_entry(self, history_id: int, username: str | None = None) -> tuple[bool, str]:
+        """Selectively undo one recent spoilage edit belonging to this user."""
+        username = (username or self.history_username()).strip().lower()
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM edit_history WHERE id = ? AND username = ?",
+                (int(history_id), username),
+            ).fetchone()
+            if row is None:
+                return False, "That edit is no longer available to undo (it may already be undone)."
+            entry = dict(row)
+
+            def parse(raw):
+                if not raw:
+                    return None
+                try:
+                    return json.loads(raw)
+                except ValueError:
+                    return None
+
+            before = parse(entry.get("before_json"))
+            after = parse(entry.get("after_json"))
+            try:
+                changes = json.loads(entry.get("changes_json") or "{}") or {}
+            except ValueError:
+                changes = {}
+            action = str(entry.get("action") or "")
+            target = str(entry.get("target") or "")
+
+            if action == "inventory-check":
+                before_map = before if isinstance(before, dict) else {}
+                after_map = after if isinstance(after, dict) else {}
+                upc = str(before_map.get("upc") or after_map.get("upc") or target)
+                location = normalize_location(before_map.get("location") or after_map.get("location"))
+                before_rows = before_map.get("rows") if isinstance(before_map.get("rows"), list) else []
+                after_rows = after_map.get("rows") if isinstance(after_map.get("rows"), list) else []
+                current_rows = self._location_rows_locked(upc, location)
+                if self._row_signature(current_rows) != self._row_signature(after_rows):
+                    return False, (f"Cannot undo this inventory check: stock for UPC {upc} "
+                                   f"({location}) changed afterwards. Undo the newer edit(s) first.")
+                now = now_iso()
+                for cur in current_rows:
+                    self._add_tombstone_locked(cur)
+                    self.conn.execute(
+                        "DELETE FROM expirations WHERE id = ?", (int(cur["id"]),))
+                for snap in before_rows:
+                    if isinstance(snap, dict):
+                        self._restore_entry_snapshot_locked(
+                            snap, mark_restore=bool(int(snap.get("cloud_id") or 0)))
+                self._mark_dirty_locked()
+                self.conn.commit()
+                msg = f"Undid: {entry.get('summary') or action}."
+            elif before is None:
+                entry_id = int((after or {}).get("id") or target)
+                current = self._entry_snapshot(self.get_entry(entry_id))
+                if current is None:
+                    return False, (f"Cannot undo this addition: entry #{entry_id} is no longer "
+                                   "in the store. Undo the newer change first.")
+                conflicts = []
+                for field in self.HISTORY_ENTRY_FIELDS:
+                    if field not in (after or {}):
+                        continue
+                    if not self._history_values_equal(field, current.get(field), (after or {}).get(field)):
+                        conflicts.append(
+                            f"{self._history_label(field)} is now {self._history_value_text(current.get(field))} "
+                            f"(was {self._history_value_text((after or {}).get(field))})")
+                if conflicts:
+                    return False, ("Cannot undo this addition: " + "; ".join(conflicts[:4]) +
+                                   " changed later. Undo the newer edit(s) first.")
+                if not self.delete_entry(entry_id, history=False):
+                    return False, f"Could not remove entry #{entry_id}."
+                msg = f"Undid: {entry.get('summary') or action}."
+            elif after is None:
+                entry_id = int(before.get("id") or target)
+                if self.get_entry(entry_id) is not None:
+                    return False, (f"Cannot undo this deletion: entry #{entry_id} already exists. "
+                                   "Undo the newer addition first.")
+                client_key = str(before.get("client_key") or "").strip()
+                if client_key:
+                    clash = self.conn.execute(
+                        "SELECT id FROM expirations WHERE client_key = ?",
+                        (client_key,)).fetchone()
+                    if clash is not None:
+                        return False, (f"Cannot undo this deletion: another entry already uses "
+                                       f"the deleted entry's sync key.")
+                try:
+                    self._restore_entry_snapshot_locked(
+                        before, mark_restore=bool(int(before.get("cloud_id") or 0)))
+                except ValueError as exc:
+                    return False, f"Cannot undo this deletion: {exc}"
+                msg = f"Undid: {entry.get('summary') or action}."
+            else:
+                entry_id = int((after or {}).get("id") or target)
+                current = self._entry_snapshot(self.get_entry(entry_id))
+                if current is None:
+                    return False, (f"Cannot undo this edit: entry #{entry_id} is no longer "
+                                   "in the store. Undo the newer deletion first.")
+                fields = [f for f in changes.keys()
+                          if f in ("expiration_date", "quantity", "location", "thrown_away")]
+                if not fields:
+                    return False, "This history entry has no reversible field changes."
+                conflicts = []
+                for field in fields:
+                    change = changes.get(field) or {}
+                    recorded_after = change.get("after")
+                    if not self._history_values_equal(field, current.get(field), recorded_after):
+                        conflicts.append(
+                            f"{self._history_label(field)} is now {self._history_value_text(current.get(field))} "
+                            f"(was {self._history_value_text(recorded_after)})")
+                if conflicts:
+                    return False, ("Cannot undo this edit: " + "; ".join(conflicts[:4]) +
+                                   " changed later. Undo the newer edit(s) first.")
+                restore = {}
+                for field in fields:
+                    change = changes.get(field) or {}
+                    before_value = change.get("before")
+                    if not self._history_values_equal(field, current.get(field), before_value):
+                        restore[field] = before_value
+                next_qty = int(restore.get("quantity", current.get("quantity") or 0))
+                next_thrown = int(restore.get("thrown_away", current.get("thrown_away") or 0))
+                if next_thrown > next_qty:
+                    return False, (f"Cannot undo this edit: restoring would set thrown-away units "
+                                   f"({next_thrown}) above the entry's units ({next_qty}).")
+                if restore:
+                    try:
+                        self.update_entry(
+                            entry_id,
+                            expiration_date=restore.get("expiration_date"),
+                            quantity=restore.get("quantity"),
+                            location=restore.get("location"),
+                            thrown_away=restore.get("thrown_away"),
+                            history=False,
+                        )
+                    except ValueError as exc:
+                        return False, f"Cannot undo this edit: {exc}"
+                msg = f"Undid: {entry.get('summary') or action}."
+            self.conn.execute("DELETE FROM edit_history WHERE id = ?", (int(history_id),))
+            self.conn.commit()
+        return True, msg
 
     def list_sync_deleted(self) -> list[dict]:
         with self._lock:
@@ -563,7 +926,7 @@ class SpoilageStore:
                            recorded_at = ?, updated_at = ?,
                            client_key = ?, cloud_id = ?, cloud_rev = ?,
                            cloud_synced_at = ?, cloud_synced_local_at = ?,
-                           cloud_base_json = ?
+                           cloud_base_json = ?, cloud_restore_pending = 0
                        WHERE id = ?""",
                     (fields["upc"], fields["expiration_date"], fields["quantity"],
                      fields["source_db"], fields["location"], fields["entry_mode"],
@@ -591,18 +954,24 @@ class SpoilageStore:
             return {"id": int(cur.lastrowid), "status": "inserted"}
 
     def remove_cloud_deleted(self, cloud_id=None, client_key=None) -> bool:
-        """Delete a local row that was tombstoned on the cloud side."""
+        """Delete a local row that was tombstoned on the cloud side.
+
+        Rows awaiting an explicit undo-restore are left in place so the next
+        sync can send `restore: true` instead of losing the undone entry.
+        """
         with self._lock:
             row = None
             if cloud_id:
                 row = self.conn.execute(
-                    "SELECT id FROM expirations WHERE cloud_id = ?",
+                    "SELECT id, cloud_restore_pending FROM expirations WHERE cloud_id = ?",
                     (int(cloud_id),)).fetchone()
             if row is None and client_key:
                 row = self.conn.execute(
-                    "SELECT id FROM expirations WHERE client_key = ?",
+                    "SELECT id, cloud_restore_pending FROM expirations WHERE client_key = ?",
                     (str(client_key),)).fetchone()
             if row is None:
+                return False
+            if int(row["cloud_restore_pending"] or 0):
                 return False
             self.conn.execute(
                 "DELETE FROM expirations WHERE id = ?", (int(row["id"]),))
@@ -623,7 +992,7 @@ class SpoilageStore:
     def add_entry(self, upc: str, expiration_date: str, quantity,
                   source_db: str = "", today: date | None = None,
                   location: str = DEFAULT_LOCATION,
-                  entry_mode: str = "delivery") -> dict:
+                  entry_mode: str = "delivery", history: bool = True) -> dict:
         """Record one delivery/incoming batch: expiration date + units.
 
         Delivery mode automatically adds this quantity to the product's
@@ -649,11 +1018,20 @@ class SpoilageStore:
             self._mark_dirty_locked()
             self.conn.commit()
             entry_id = cur.lastrowid
+            after = self._entry_snapshot(self.conn.execute(
+                "SELECT * FROM expirations WHERE id = ?", (entry_id,)).fetchone())
+            if history and after is not None:
+                self._record_history_locked(
+                    "add", entry_id,
+                    self._spoilage_history_summary("add", None, after, {}, entry_id),
+                    None, after, {},
+                )
         return self.get_entry(entry_id) or {}
 
     def update_entry(self, entry_id: int, expiration_date=None,
                      quantity=None, today: date | None = None,
-                     location=None, thrown_away=None) -> dict | None:
+                     location=None, thrown_away=None,
+                     history: bool = True) -> dict | None:
         """Change date, stock, location and/or thrown-away units of an entry.
 
         ``thrown_away`` is the absolute number of units thrown away (0 clears
@@ -666,6 +1044,7 @@ class SpoilageStore:
                 (int(entry_id),)).fetchone()
             if row is None:
                 return None
+            before = self._entry_snapshot(row)
             updates: dict = {}
             if expiration_date is not None:
                 updates["expiration_date"] = parse_date_input(
@@ -691,11 +1070,30 @@ class SpoilageStore:
                     [*updates.values(), int(entry_id)])
                 self._mark_dirty_locked()
                 self.conn.commit()
+                if history and before is not None:
+                    after = self._entry_snapshot(self.conn.execute(
+                        "SELECT * FROM expirations WHERE id = ?",
+                        (int(entry_id),)).fetchone())
+                    if after is not None:
+                        changes = self._entry_changes(
+                            before, after,
+                            [k for k in updates if k != "updated_at"])
+                        if changes:
+                            action = ("throw-away"
+                                      if set(changes.keys()) == {"thrown_away"}
+                                      else "edit")
+                            self._record_history_locked(
+                                action, entry_id,
+                                self._spoilage_history_summary(
+                                    action, before, after, changes, entry_id),
+                                before, after, changes,
+                            )
         return self.get_entry(entry_id)
 
     def replace_count_lots(self, upc: str, location: str,
                            lots: list[dict], source_db: str = "",
-                           today: date | None = None) -> list[dict]:
+                           today: date | None = None,
+                           history: bool = True) -> list[dict]:
         """Inventory check: replace counted lots for (upc, location).
 
         Existing entries for this product at this location are removed and
@@ -720,6 +1118,7 @@ class SpoilageStore:
                 if loc == "backstock" else
                 "SELECT * FROM expirations WHERE upc = ? AND location = ?",
                 (upc, loc)).fetchall()
+            before_rows = [self._entry_snapshot(r) for r in rows]
             for row in rows:
                 self._add_tombstone_locked(row)
             if loc == "backstock":
@@ -740,22 +1139,45 @@ class SpoilageStore:
                     (upc, exp, qty, (source_db or "").strip(), loc,
                      f"desk-{uuid.uuid4().hex}", now, now))
             self._mark_dirty_locked()
+            after_rows = [self._entry_snapshot(r) for r in self._location_rows_locked(upc, loc)]
             self.conn.commit()
+            if history:
+                before_units = sum(int(r.get("quantity") or 0) for r in before_rows if r)
+                after_units = sum(int(r.get("quantity") or 0) for r in after_rows if r)
+                self._record_history_locked(
+                    "inventory-check", upc,
+                    f"Inventory check ({loc}) · UPC {upc} — {before_units} → {after_units} "
+                    f"unit(s) across {len(before_rows)} → {len(after_rows)} lot(s)",
+                    {"upc": upc, "location": loc, "rows": before_rows},
+                    {"upc": upc, "location": loc, "rows": after_rows},
+                    {
+                        "location": {"before": loc, "after": loc},
+                        "units": {"before": before_units, "after": after_units},
+                        "count": {"before": len(before_rows), "after": len(after_rows)},
+                    },
+                )
         return [r for r in self.list_entries() if r["upc"] == upc]
 
-    def delete_entry(self, entry_id) -> bool:
+    def delete_entry(self, entry_id, history: bool = True) -> bool:
         with self._lock:
             row = self.conn.execute(
                 "SELECT * FROM expirations WHERE id = ?",
                 (int(entry_id),)).fetchone()
             if row is None:
                 return False
+            before = self._entry_snapshot(row)
             self._add_tombstone_locked(row)
             cur = self.conn.execute(
                 "DELETE FROM expirations WHERE id = ?", (int(entry_id),))
             if cur.rowcount > 0:
                 self._mark_dirty_locked()
             self.conn.commit()
+            if cur.rowcount > 0 and history and before is not None:
+                self._record_history_locked(
+                    "delete", entry_id,
+                    self._spoilage_history_summary("delete", before, None, {}, entry_id),
+                    before, None, {},
+                )
             return cur.rowcount > 0
 
     # -- reads ------------------------------------------------------------

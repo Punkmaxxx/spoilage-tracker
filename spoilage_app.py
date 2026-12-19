@@ -866,6 +866,135 @@ class ReportDialog(tk.Toplevel):
             pass
 
 
+class UndoHistoryDialog(tk.Toplevel):
+    """Query window listing the last four edits for this desktop user."""
+
+    def __init__(self, parent, store, on_undone=None):
+        super().__init__(parent)
+        self.store = store
+        self.on_undone = on_undone
+        self._by_iid: dict[str, int] = {}
+        self.title("Undo recent changes")
+        self.configure(bg=MAC["bg"])
+        self.transient(parent)
+        self.geometry("840x380")
+        self.minsize(640, 320)
+
+        fam = font_family("font")
+        wrap = tk.Frame(self, bg=MAC["bg"])
+        wrap.pack(fill="both", expand=True, padx=18, pady=16)
+
+        tk.Label(wrap, text="Undo a recent spoilage change",
+                 font=(fam, 17, "bold"), fg=MAC["text"],
+                 bg=MAC["bg"]).pack(anchor="w")
+        actor = store.history_actor()
+        tk.Label(
+            wrap,
+            text=f"Showing the last 4 edits by {actor} in this store. "
+                 "Select one change to undo.",
+            font=(fam, 11), fg=MAC["secondary"], bg=MAC["bg"],
+            justify="left", wraplength=760,
+        ).pack(anchor="w", pady=(3, 10))
+
+        table = tk.Frame(wrap, bg=MAC["bg"])
+        table.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            table, columns=("when", "change"), show="headings",
+            height=6, selectmode="browse",
+        )
+        self.tree.heading("when", text="When", anchor="w")
+        self.tree.heading("change", text="Change", anchor="w")
+        self.tree.column("when", width=160, minwidth=120, stretch=False, anchor="w")
+        self.tree.column("change", width=600, minwidth=260, stretch=True, anchor="w")
+        yscroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=yscroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        yscroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.status_var = tk.StringVar(value="")
+        self.status_label = tk.Label(
+            wrap, textvariable=self.status_var, font=(fam, 11),
+            fg=MAC["secondary"], bg=MAC["bg"], justify="left", wraplength=760,
+        )
+        self.status_label.pack(anchor="w", pady=(8, 8))
+
+        buttons = tk.Frame(wrap, bg=MAC["bg"])
+        buttons.pack(fill="x")
+        self.undo_btn = ExpiryDialog._mac_button(
+            buttons, "Undo selected change", self._undo_selected, primary=True)
+        self.undo_btn.configure(state="disabled")
+        self.undo_btn.pack(side="left")
+        ExpiryDialog._mac_button(buttons, "Close", self.destroy).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.refresh()
+        self._focus_job = self.after(30, self._focus_dialog)
+
+    def destroy(self) -> None:
+        try:
+            self.after_cancel(self._focus_job)
+        except Exception:
+            pass
+        super().destroy()
+
+    def _focus_dialog(self) -> None:
+        try:
+            self.focus_force()
+            self.tree.focus_set()
+        except tk.TclError:
+            pass
+
+    def refresh(self) -> None:
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._by_iid.clear()
+        entries = self.store.recent_edits(limit=4)
+        if not entries:
+            self.status_var.set(
+                f"No recent edits by {self.store.history_actor()} in this store."
+            )
+            self.status_label.configure(fg=MAC["secondary"])
+            self.undo_btn.configure(state="disabled")
+            return
+        for entry in entries:
+            iid = f"h{entry['id']}"
+            when = str(entry.get("created_at") or "").replace("T", " ")[:19]
+            summary = entry.get("summary") or entry.get("action") or ""
+            self.tree.insert("", "end", iid=iid, values=(when, summary))
+            self._by_iid[iid] = int(entry["id"])
+        self.status_var.set(
+            f"{len(entries)} recent edit(s). Select one and press Undo selected change."
+        )
+        self.status_label.configure(fg=MAC["secondary"])
+        self.undo_btn.configure(state="disabled")
+
+    def _on_select(self, _event=None) -> None:
+        selection = self.tree.selection()
+        self.undo_btn.configure(state="normal" if selection else "disabled")
+
+    def _undo_selected(self) -> None:
+        selection = self.tree.selection()
+        if not selection:
+            return
+        history_id = self._by_iid.get(selection[0])
+        if history_id is None:
+            return
+        self.undo_btn.configure(state="disabled")
+        ok, message = self.store.undo_history_entry(history_id)
+        self.status_var.set(message)
+        self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
+        if self.on_undone is not None:
+            try:
+                self.on_undone(ok, message)
+            except Exception:
+                pass
+        if ok:
+            self.refresh()
+            self.status_var.set(message)
+            self.status_label.configure(fg=MAC["green"])
+
+
 # ── Main application ─────────────────────────────────────────────────
 
 class SpoilageApp:
@@ -994,6 +1123,9 @@ class SpoilageApp:
         self._mac_button(toolbar2, "Thrown away…",
                          self._throw_away_selected).pack(side="left",
                                                           padx=(0, 4))
+        self.undo_btn = self._mac_button(toolbar2, "Undo changes…",
+                                         self._show_undo_history)
+        self.undo_btn.pack(side="left", padx=(0, 4))
 
         tk.Frame(root, bg=MAC["separator"], height=1).pack(
             fill="x", padx=24, pady=(2, 0))
@@ -1465,6 +1597,28 @@ class SpoilageApp:
             self.root.update_idletasks()
         except Exception:
             pass
+
+    def _show_undo_history(self) -> None:
+        self._modal_open = True
+        dlg = UndoHistoryDialog(self.root, self.store,
+                                on_undone=self._after_undo_history)
+        self._center_dialog(dlg)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.wait_window()
+        self._modal_open = False
+        self._buf, self._times = [], []
+        try:
+            self.scan_entry.focus_set()
+        except Exception:
+            pass
+
+    def _after_undo_history(self, ok: bool, message: str) -> None:
+        self._log(message)
+        if ok:
+            self.refresh_list()
 
     def _throw_away_selected(self):
         entry_id = self._selected_id()

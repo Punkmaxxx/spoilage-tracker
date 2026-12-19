@@ -10,6 +10,7 @@ import * as invprod from "./inventory_products.js";
 import * as sync from "./sync.js";
 import * as users from "./users.js";
 import * as daily from "./daily_email.js";
+import * as history from "./history.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -85,6 +86,20 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/users" && method === "GET") {
     if (!auth.permissions.canManageUsers) return forbid();
     return users.handleListUsers(env);
+  }
+  if (path === "/api/history") {
+    if (method !== "GET") return apiError("method_not_allowed", "Method not allowed.", 405);
+    return history.handleHistoryList(env, url, auth);
+  }
+  if (path === "/api/inventory/undo") {
+    if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (!auth.permissions.canWriteInventory) return forbid();
+    return invprod.handleUndoInventory(request, env, url, auth);
+  }
+  if (path === "/api/spoilage/undo") {
+    if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (!auth.permissions.canWriteSpoilage) return forbid();
+    return spoilage.handleUndoSpoilage(request, env, auth);
   }
 
   // --- spoilage -------------------------------------------------------------
@@ -189,6 +204,15 @@ async function handleApi(request, env, url, ctx) {
     if (!action && method === "PATCH") return inv.handleRenameDatabase(request, env, slug, auth);
     if (!action && method === "DELETE") return inv.handleDeleteDatabase(request, env, slug, auth);
     return apiError("method_not_allowed", "Method not allowed.", 405);
+  }
+  const restoreMatch = /^\/api\/inventory\/products\/([^/]+)\/restore$/.exec(path);
+  if (restoreMatch) {
+    let upc;
+    try { upc = decodeURIComponent(restoreMatch[1]); }
+    catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+    if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (!auth.permissions.canDeleteInventory) return forbid();
+    return invprod.handleRestoreProduct(request, env, upc, url, auth);
   }
   const prodMatch = /^\/api\/inventory\/products\/([^/]+)$/.exec(path);
   if (prodMatch) {

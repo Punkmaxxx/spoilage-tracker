@@ -1154,5 +1154,139 @@ class TestSync(TempDirCase):
                         uploader=fake_api, allow_gh_token=False)
 
 
+class TestUndoHistory(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.store = sd.SpoilageStore(self.tmp / "undo.db")
+        self.store.history_user = "alice"
+        self.store.history_actor_name = "Alice"
+        self.upc = "012000161155"
+
+    def tearDown(self):
+        self.store.close()
+        super().tearDown()
+
+    def test_selective_undo_add_edit_throw_delete_and_check(self):
+        e = self.store.add_entry(self.upc, "2027-02-15", 5, location="shelf")
+        eid = e["id"]
+        self.store.update_entry(eid, quantity=4)
+        self.store.update_entry(eid, thrown_away=1)
+        edits = self.store.recent_edits(4)
+        self.assertEqual([x["action"] for x in edits],
+                         ["throw-away", "edit", "add"])
+        # Undo throw and quantity edit selectively.
+        self.assertTrue(self.store.undo_history_entry(edits[0]["id"])[0])
+        self.assertEqual(self.store.get_entry(eid)["thrown_away"], 0)
+        edit = next(x for x in self.store.recent_edits(4) if x["action"] == "edit")
+        self.assertTrue(self.store.undo_history_entry(edit["id"])[0])
+        self.assertEqual(self.store.get_entry(eid)["quantity"], 5)
+        # Undo the add removes the entry.
+        add = next(x for x in self.store.recent_edits(4) if x["action"] == "add")
+        self.assertTrue(self.store.undo_history_entry(add["id"])[0])
+        self.assertIsNone(self.store.get_entry(eid))
+
+        # Delete undo restores snapshot and clears its tombstone.
+        e2 = self.store.add_entry("036000291452", "2027-03-01", 2,
+                                  location="backstock")
+        eid2 = e2["id"]
+        self.store.delete_entry(eid2)
+        delete = next(x for x in self.store.recent_edits(4)
+                      if x["action"] == "delete")
+        ok, msg = self.store.undo_history_entry(delete["id"])
+        self.assertTrue(ok, msg)
+        restored = self.store.get_entry(eid2)
+        self.assertEqual((restored["quantity"], restored["location"]),
+                         (2, "backstock"))
+        self.assertFalse(any(d["client_key"] == restored["client_key"]
+                             for d in self.store.list_sync_deleted()))
+
+        # Inventory check undo restores the prior lots with original ids.
+        self.store.add_entry(self.upc, "2027-04-01", 2, location="shelf")
+        self.store.add_entry(self.upc, "2027-04-10", 3, location="shelf")
+        before = sorted((r["id"], r["expiration_date"], r["quantity"])
+                        for r in self.store.list_entries()
+                        if r["upc"] == self.upc and r["location"] == "shelf")
+        self.store.replace_count_lots(
+            self.upc, "shelf", [{"expiration_date": "2027-05-01", "quantity": 7}])
+        check = next(x for x in self.store.recent_edits(4)
+                     if x["action"] == "inventory-check")
+        ok, msg = self.store.undo_history_entry(check["id"])
+        self.assertTrue(ok, msg)
+        after = sorted((r["id"], r["expiration_date"], r["quantity"])
+                       for r in self.store.list_entries()
+                       if r["upc"] == self.upc and r["location"] == "shelf")
+        self.assertEqual(after, before)
+
+    def test_undo_conflict_and_per_user_list(self):
+        e = self.store.add_entry(self.upc, "2027-02-15", 5, location="shelf")
+        eid = e["id"]
+        self.store.update_entry(eid, quantity=4)
+        self.store.update_entry(eid, quantity=3)
+        edits = self.store.recent_edits(4)
+        older, newer = [x for x in edits if x["action"] == "edit"][1], \
+                       [x for x in edits if x["action"] == "edit"][0]
+        ok, msg = self.store.undo_history_entry(older["id"])
+        self.assertFalse(ok)
+        self.assertIn("changed later", msg)
+        self.assertTrue(self.store.undo_history_entry(newer["id"])[0])
+        self.assertTrue(self.store.undo_history_entry(older["id"])[0])
+        self.assertEqual(self.store.get_entry(eid)["quantity"], 5)
+
+        self.store.history_user = "bob"
+        self.store.history_actor_name = "Bob"
+        self.assertEqual(self.store.recent_edits(4), [])
+        self.store.update_entry(eid, quantity=8)
+        bob_edit = self.store.recent_edits(4)[0]
+        self.store.history_user = "alice"
+        self.assertFalse(self.store.undo_history_entry(bob_edit["id"])[0])
+
+    def test_delete_undo_sends_restore_flag_and_clears_pending_on_sync(self):
+        e = self.store.add_entry(self.upc, "2027-02-15", 4, location="backstock")
+        eid = e["id"]
+        # Pretend the row was synced before deletion.
+        self.store.conn.execute(
+            "UPDATE expirations SET cloud_id = 42, cloud_rev = 3, cloud_base_json = '{}' WHERE id = ?",
+            (eid,))
+        self.store.conn.commit()
+        self.store.delete_entry(eid)
+        delete = self.store.recent_edits(4)[0]
+        self.assertEqual(delete["action"], "delete")
+        self.assertTrue(self.store.undo_history_entry(delete["id"])[0])
+        restored = self.store.get_entry(eid)
+        self.assertEqual(restored["cloud_restore_pending"], 1)
+        # Pending restore rows must not be removed by cloud tombstone list.
+        self.assertFalse(self.store.remove_cloud_deleted(
+            cloud_id=42, client_key=restored["client_key"]))
+        self.assertIsNotNone(self.store.get_entry(eid))
+
+        cfg = ss.SyncConfig(enabled=True, repo="o/r",
+                            web_url="https://example.test", web_token="tok",
+                            actor="Desktop", device="Front PC")
+        captured = {}
+        def poster(url, token, payload, actor, device):
+            captured["payload"] = payload
+            entries = [{
+                "id": 42, "client_key": restored["client_key"], "upc": self.upc,
+                "expiration_date": "2027-02-15", "quantity": 4,
+                "source_db": "", "location": "backstock",
+                "entry_mode": "delivery", "thrown_away": 0,
+                "remaining_quantity": 4, "recorded_at": restored["recorded_at"],
+                "updated_at": "2026-12-19T00:00:00Z", "rev": 5,
+                "title": "", "brand": "", "category": "", "size": "",
+                "field_updates": {},
+            }]
+            return {"ok": True, "server_time": "2026-12-19T00:00:00Z",
+                    "entries": entries, "deleted": [],
+                    "applied": {"created": 0, "updated": 1, "unchanged": 0,
+                                "deleted": 0, "conflicts": 0},
+                    "conflicts": [], "errors": []}
+        res = ss.cloud_sync_now(config=cfg, store=self.store, poster=poster)
+        sent = next(x for x in captured["payload"]["entries"]
+                    if x["client_key"] == restored["client_key"])
+        self.assertTrue(sent.get("restore"))
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(self.store.get_entry(eid)["cloud_restore_pending"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

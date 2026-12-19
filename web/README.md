@@ -5,8 +5,8 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 | URL | App |
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
-| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email; mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, SRP/Cost/Vendor fields + shelf/back stock split with recount warning, Audit catalog (green new / amber unscanned rows) & Audit inventory modes (own toolbar row), Anomalies popup, Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; compact mobile cards + read-only scrollable Table mode |
+| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email, **Undo changes…** per-user last-4 query modal, mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, SRP/Cost/Vendor fields + shelf/back stock split with recount warning, Audit catalog (green new / amber unscanned rows) & Audit inventory modes (own toolbar row), Anomalies popup, **Undo changes…** per-user last-4 query modal, Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; compact mobile cards + read-only scrollable Table mode |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -20,6 +20,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 - **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference.
 - **Product fields** — Vendor, SRP, Cost, Shelf stock and Back stock; edit-window recount warning when the stock split does not match quantity on hand.
 - **Audit catalog** — green highlights for newly added items, amber for unscanned catalog items, and an Anomalies popup; plus Audit inventory and bulk re-lookup/delete.
+- **Undo changes…** — both web apps show a query window listing the last 4 edits by the signed-in user; selectively undo a scan, quantity/field edit, add, delete, thrown-away mark, or inventory-check lot replacement. Stale same-field conflicts are refused (409) until newer edits are undone; entries are removed from history as they are undone.
 - **Sync and offline support** — additive Sync Data, two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
 - **Mobile support** — mobile camera barcode scanner, compact cards and a read-only scrollable Table mode with heading sorting.
 - **Admin tooling** — users/roles, report recipients, activity log, trigger-protected daily email and lookup-queue drain.
@@ -39,6 +40,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | `reference_products` (view) | unique UPC product, first database by `sort_order`; used by Spoilage Tracker |
 | `meta` | includes the monotonic `sync_rev` revision clock |
 | `sync_ops` | idempotent operation cache keyed by `op_id` (offline outbox replays) |
+| `edit_history` | per-user recent edit history for selective undo: `app` (`inventory`/`spoilage`), `scope` (inventory db slug; empty for spoilage), `username`, `actor`, `action`, `target`, `summary`, `before_json`, `after_json`, `changes_json`, `created_at`; indexed `(app, scope, username, id DESC)`; pruned to 20/user, last 4 listed |
 
 `products` from the first Worker version is kept but unused.
 
@@ -62,7 +64,9 @@ GET    /api/report?days=6        coming-week report + red_flags (default days=6 
 GET    /api/report/recipients    admin: stored running list + env fallback/effective
 PUT    /api/report/recipients    admin: replace recipient list {emails:[…] or text}
 POST   /api/report/send-email    admin: send coming-week report now via Brevo
-POST   /api/sync/spoilage        desktop↔D1 entry sync (push/pull/tombstones, per-field merge)
+GET    /api/history              ?app=spoilage → last 4 edits by signed-in user; ?app=inventory&scope=slug → last 4 for that DB
+POST   /api/spoilage/undo        {id} selectively undo one of your last-4 spoilage edits (409 when newer edits conflict; op_id idempotent)
+POST   /api/sync/spoilage        desktop↔D1 entry sync (push/pull/tombstones, per-field merge, restore:true resurrects an undone delete)
 ```
 
 **Inventory**
@@ -81,9 +85,34 @@ POST   /api/inventory/queue/drain       {limit?} process up to 3 queued lookups 
 POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
+POST   /api/inventory/products/:upc/restore?db=slug  admin/desktop sync: restore a soft-deleted product snapshot (idempotent op_id; used by Undo delete)
+POST   /api/inventory/undo              {db, id} selectively undo one of your last-4 inventory edits (409 when newer edits conflict)
 POST   /api/sync/inventory/add          additive-only Sync Data push (missing DBs/categories/products; never overwrites)
 GET    /api/sync/inventory/export       active catalog snapshot (databases + categories + products + rev) for Sync Data pull
 ```
+
+**Undo changes… (per-user last 4 edits, 2026-12-19):** both apps expose an
+**Undo changes…** button (`#undoBtn`) opening `#undoModal`, which fetches
+`GET /api/history?app=…` (scoped by current `db_slug` for inventory) and lists
+the signed-in user's last 4 edits (timestamp + readable summary; click a row,
+then **Undo selected change**). History is recorded best-effort in D1
+`edit_history` by `src/history.js` from real mutation handlers only:
+inventory scans/new adds, quantity/field edits, deletes; spoilage create
+(`add-checkin`), edit/throw-away, delete, and inventory-check lot replacement
+(sync/lookup writes are excluded). Undo handlers (`handleUndoInventory`,
+`handleUndoSpoilage`) verify the current row still matches the recorded
+after-values (per-field/stock/lot comparison), restore via normal validated
+writes with fresh `rev` + `field_updates` merge, soft-delete entries for undo
+of a new add, restore full snapshots for undo delete, and remove the history
+row on success; conflicts return `409 {"error":"conflict",...}` without
+changing anything. `POST /api/inventory/products/:upc/restore` resurrects a
+soft-deleted product for desktop undo, and `POST /api/sync/spoilage` honors
+`restore:true` for desktop spoilage restore rows (deleted tombstones are
+reactivated). Clear/delete inventory DB removes its `edit_history` rows;
+readonly accounts get 403; staff may undo their own scans/quantities and
+spoilage edits, while restoring deleted rows requires admin. Browser flows
+verified locally (login → Undo changes → select → undo → updated notice/data)
+and production asset hashes/route status verified.
 
 **Multi-select + bulk actions (inventory web app):** every product's Status
 cell has a selection checkbox (`input.row-select`), the Status header has a
@@ -150,8 +179,14 @@ and refreshed rows, and mobile card layout checkboxes/toolbar.
   headings/columns and audit tags; migration applied to local + production D1
   with production counts intact (1,200 active products, qty 1,220, shelf
   1,220, back 0, SRP migrated 162), Worker deployed `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`
-  (latest after audit fixes: `8927721f-0daf-4654-b836-31b7fc74f584`).
-  Tests: `npm test` 36/36, `test_inventory` 111/111, `test_spoilage` 32/32.
+  (latest after undo feature: `fabe08e1-4b75-473a-8a89-02bcd4a842af`; previous
+  audit deploy was `8927721f-0daf-4654-b836-31b7fc74f584`).
+  Undo feature re-verified: local API round-trips for inventory select/undo/
+  conflicts/permissions + spoilage add/edit/throw/delete/inventory-check undo;
+  browser UI dialogs for both apps; desktop dialogs under Xvfb; migration 0009
+  applied to local + production D1 (backup before apply), 0 history rows and
+  1,200 active products / 16 active expirations retained.
+  Tests: `npm test` **41/41**, `test_inventory` **115/115**, `test_spoilage` **35/35**.
 
 **Code audit hardening (2026-12-19):** session cookies are now `v3` and bound
 to the user's current credential (named-user PBKDF2 hash+salt, or the legacy
@@ -600,6 +635,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 
 | Path | Purpose |
 |---|---|
+| `src/history.js` | per-user edit history: record (best-effort, pruned 20/user), recent-4 listing, history row get/delete |
 | `src/index.js` | router + login/session |
 | `src/util.js` | responses, dates, revision clock, auth, op cache |
 | `src/spoilage.js` | expiry + reference catalog handlers (`queryReport` shared with daily email), desktop↔D1 sync (`handleSyncSpoilage`) |
@@ -611,13 +647,13 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/sync.js` | change feed + bulk inventory import + additive push/export for Sync Data |
 | `public/index.html`, `public/landing.css` | landing page |
 | `public/spoilage/`, `public/inventory/` | each app's HTML / CSS / JS (spoilage: mode toggle, stock summary, inventory-check modal, throw-away modal, recipients modal, colored/struck table/report/flags; inventory: Sync Data modal, audit row; offline cache/outbox) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v13`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v14`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
 | `public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` + third-party licenses |
-| `tests/` | Node test suite (`npm test`, 36 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs` |
-| `migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away |
+| `tests/` | Node test suite (`npm test`, 41 tests): `fields.test.mjs`, `lookup.test.mjs`, `outbox.test.mjs`, `report.test.mjs`, `camera.test.mjs`, `session.test.mjs`, `history.test.mjs` |
+| `migrations/0001_init.sql` ... `0009_edit_history.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away/undo `edit_history` |
 | `src/daily_email.js` | D1 7-day report text/HTML (color tables + red flags), Brevo send, admin recipients + send-now endpoints |
 | `scripts/setup_brevo_domain.py` | Brevo domain auth + Cloudflare DNS setup (needs local credential files) |
 | `scripts/push_inventory.py` | local databases -> cloud snapshot |
@@ -636,6 +672,7 @@ npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0005_fiel
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0006_stage_one_improvements.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0007_thrown_away.sql
 npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0008_product_fields.sql
+npx wrangler d1 execute spoilage-tracker-db --remote --file migrations/0009_edit_history.sql
 npx wrangler secret put CRON_SECRET
 npx wrangler secret put DAILY_EMAIL_TO
 npx wrangler secret put BREVO_API_KEY      # once the Brevo v3 API key exists
@@ -671,7 +708,7 @@ vendored ZXing-WASM decoder, `style-src 'self' 'unsafe-inline'`, same-origin
 
 ```bash
 cd web
-npm test        # Node built-in test runner: web/tests/*.test.mjs (36 tests)
+npm test        # Node built-in test runner: web/tests/*.test.mjs (41 tests)
 ```
 
 Covers `src/fields.js` per-field normalization/conflicts/meta/notices,
@@ -683,9 +720,13 @@ recipient helpers (`src/spoilage.js` red flags/7-day defaults/location
 normalization + `src/daily_email.js` 7-day text/HTML color tables, red-flag
 banner, recipient parsing/validation/report days, thrown-away remaining
 stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
-`report.test.mjs`), and the mobile camera scanner (`isMobileDevice` iPhone/
+`report.test.mjs`), the mobile camera scanner (`isMobileDevice` iPhone/
 Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
-copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`).
+copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`),
+and per-user undo history helpers (`history.test.mjs`: username scoping,
+record/prune, last-4 listing, app/scope validation, snapshot parsing).
 Python desktop suites live in the sibling repos (`python3 -m unittest
-test_spoilage` → 32 tests incl. cloud sync push/pull/conflict/tombstone/guard;
-`barcode-inventory` `python3 -m unittest test_inventory` → 111 tests).
+test_spoilage` → 35 tests incl. cloud sync push/pull/conflict/tombstone/guard
+and undo history + restore payload/pending; `barcode-inventory`
+`python3 -m unittest test_inventory` → 115 tests incl. undo history and
+cloud restore outbox).
