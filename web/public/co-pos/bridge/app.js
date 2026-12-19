@@ -85,7 +85,7 @@ function renderDbPicker() {
   box.innerHTML = state.catalog.databases.map((d) => `<label class="db-check">
     <input type="checkbox" data-db="${esc(d.slug)}" ${state.selectedDbs.has(d.slug) ? "checked" : ""}>
     <span>${esc(d.label)}</span>
-    <span class="count">${d.count} items · ${d.units} units</span>
+    <span class="count">${esc(d.count)} items · ${esc(d.units)} units</span>
   </label>`).join("");
   box.querySelectorAll("input[data-db]").forEach((cb) => cb.addEventListener("change", () => {
     if (cb.checked) state.selectedDbs.add(cb.dataset.db); else state.selectedDbs.delete(cb.dataset.db);
@@ -574,7 +574,9 @@ function bindEventsOnce() {
   $("writePricing").addEventListener("change", invalidateExport);
   $("importFile").addEventListener("change", (ev) => {
     const f = ev.target.files?.[0];
-    if (f) handleImportFile(f);
+    if (f) {
+      handleImportFile(f).finally(() => { ev.target.value = ""; });
+    }
   });
   $("fieldsAllBtn").addEventListener("click", () => setFieldChecks("all"));
   $("fieldsPricesBtn").addEventListener("click", () => setFieldChecks(["price"]));
@@ -601,10 +603,11 @@ async function boot(session) {
   refreshStarted = true;
   setInterval(async () => {
     if (!auth.requireAuth() || state.busy || state.tab !== "export") return;
+    if (document.visibilityState === "hidden") return;
     const tag = document.activeElement?.tagName;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
     try { await loadCatalog(true); } catch (_) { /* quiet */ }
-  }, 30000);
+  }, 60000);
 }
 
 auth = initAuth({

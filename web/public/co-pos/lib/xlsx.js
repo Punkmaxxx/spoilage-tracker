@@ -140,7 +140,8 @@ function cleanCell(value) {
 
 /** Parse a CoPOS 4.1 Item Database .xlsx workbook. Returns {meta, rows}. */
 export async function parseCoposItemXlsx(input) {
-  const entries = await readZipEntries(input);
+  const entries = await readZipEntries(input, (name) =>
+    name === "xl/sharedStrings.xml" || /^xl\/worksheets\/sheet\d+\.xml$/.test(name));
   const shared = [];
   const sst = entries.get("xl/sharedStrings.xml");
   if (sst) {
@@ -167,7 +168,8 @@ export async function parseCoposItemXlsx(input) {
     const preamble = [];
     for (let i = 0; i < decoded.length; i += 1) {
       const normCells = decoded[i].map((cell) => norm(cleanCell(cell)));
-      if (normCells.includes("upcplu") && normCells.includes("description")) {
+      const mappedKeys = normCells.map((n) => HEADER_MAP.get(n) || null);
+      if (mappedKeys.includes("code") && mappedKeys.includes("description")) {
         headerIdx = i; header = decoded[i].map(cleanCell); break;
       }
       const nonEmpty = decoded[i].map(cleanCell).filter(Boolean);

@@ -268,3 +268,35 @@ test("CoPOS item headers map signage text compactly", () => {
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].signage_text, "SALE");
 });
+
+test("buildCoposExport keeps truncated category codes unique and emits Uncategorized row", () => {
+  const catalog = makeCatalog();
+  catalog.products[0].category = "";
+  catalog.products[1].category = "Cat One";
+  catalog.products[2].category = "Cat Two";
+  catalog.products[3].category = "Cat Two";
+  catalog.products[4].category = "Cat Two";
+  const built = fmt.buildCoposExport(catalog, {
+    categories: {
+      "Cat One": { code: "ABCDEFGH1", description: "Category One" },
+      "Cat Two": { code: "ABCDEFGH2", description: "Category Two" },
+    },
+  }, { databases: ["a", "b"], write_pricing: false });
+  const catRows = fmt.parseTableText(built.files.categories.text, fmt.CATEGORY_COLUMNS);
+  const codes = catRows.map((r) => r.code);
+  assert.equal(new Set(codes).size, codes.length, "category codes must remain unique after truncation");
+  for (const code of codes) assert.ok(code.length > 0 && code.length <= 8);
+  const uncat = catRows.find((r) => r.description === "Uncategorized");
+  assert.ok(uncat, "an UNCAT row is emitted for uncategorized items");
+  const items = plan.parseCoposItemsText(built.files.items.text);
+  for (const item of items) assert.ok(codes.includes(item.category_code), `item ${item.item_code} references existing category ${item.category_code}`);
+  assert.equal(items.find((i) => i.item_code === "012000161001").category_code, uncat.code);
+});
+
+test("readZipEntries supports needed-entry filtering without inflating others", async () => {
+  const zip = makeZip([{ name: "xl/sharedStrings.xml", data: "<sst/>" }, { name: "junk.bin", data: "x".repeat(5000) }]);
+  const only = await readZipEntries(zip, (name) => name === "xl/sharedStrings.xml");
+  assert.deepEqual([...only.keys()], ["xl/sharedStrings.xml"]);
+  assert.equal(new TextDecoder().decode(only.get("xl/sharedStrings.xml")), "<sst/>");
+  assert.equal(only.has("junk.bin"), false);
+});

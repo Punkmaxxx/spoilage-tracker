@@ -29,6 +29,9 @@ const state = {
 let auth;
 let clockStarted = false;
 let refreshStarted = false;
+let itemsReqSeq = 0;
+let writeBusy = false;
+let ringBusy = false;
 
 function setStatus(msg, isError = false) {
   const el = $("statusLine");
@@ -90,8 +93,10 @@ async function loadState() {
   try {
     state.info = await auth.api("/api/copos/sim/state");
     renderSourceBar();
+    return true;
   } catch (err) {
     if (err.status !== 401) setStatus(err.message || "Could not load simulator state.", true);
+    return false;
   }
 }
 
@@ -257,9 +262,7 @@ function itemCellValue(r, col) {
   return "";
 }
 
-async function renderItems() {
-  setHeader("[4.1]", ">>> Item Database (with Query) <<<");
-  setPrompt(false);
+function setItemsChoices() {
   const ro = isReadOnly();
   setChoices([
     { label: "Add", onClick: () => openItemEditor(null), disabled: ro || !canWrite() },
@@ -268,6 +271,13 @@ async function renderItems() {
     { label: "Back", onClick: () => go("database") },
     { label: "Main Menu", onClick: () => go("main") },
   ]);
+}
+
+async function renderItems() {
+  setHeader("[4.1]", ">>> Item Database (with Query) <<<");
+  setPrompt(false);
+  const ro = isReadOnly();
+  setItemsChoices();
   const st = state.items;
   $("screen").innerHTML = `
     ${ro ? `<div class="screen-note">APP DATABASE (READ-ONLY) — showing cloud Barcode Inventory products as CoPOS items (derived category/brand codes, dept 1, SRP from srp). Editing is disabled; switch SOURCE to CoPOS database to edit.</div>` : ""}
@@ -326,14 +336,22 @@ function renderItemsHead() {
 
 async function loadItems() {
   const st = state.items;
+  const seq = ++itemsReqSeq;
   const params = new URLSearchParams({
     source: state.source, search: st.search, sort: st.sort, dir: st.dir,
     limit: String(st.limit), offset: String(st.offset),
   });
   try {
     const data = await auth.api(`/api/copos/sim/items?${params}`);
-    st.rows = data.items || [];
+    if (seq !== itemsReqSeq || state.current !== "items") return;
+    const fetched = data.items || [];
     st.total = Number(data.total || 0);
+    // Deleting the last row of the last page can leave offset past the end.
+    if (!fetched.length && st.offset > 0 && st.total > 0 && st.offset >= st.total) {
+      st.offset = Math.max(0, Math.floor((st.total - 1) / st.limit) * st.limit);
+      return loadItems();
+    }
+    st.rows = fetched;
     renderItemsBody();
     renderItemsHead();
     const countEl = $("itemsCount");
@@ -343,11 +361,13 @@ async function loadItems() {
       if (!st.total) rangeEl.textContent = "0–0 of 0";
       else rangeEl.textContent = `${st.offset + 1}–${Math.min(st.offset + st.rows.length, st.total)} of ${st.total}`;
     }
-    $("itemsPrev").disabled = st.offset <= 0;
-    $("itemsNext").disabled = st.offset + st.limit >= st.total;
+    const prev = $("itemsPrev"), next = $("itemsNext");
+    if (prev) prev.disabled = st.offset <= 0;
+    if (next) next.disabled = st.offset + st.limit >= st.total;
   } catch (err) {
-    if (err.status === 401) return;
-    $("itemsBody").innerHTML = `<tr><td colspan="11">${esc(err.message)}</td></tr>`;
+    if (err.status === 401 || seq !== itemsReqSeq) return;
+    const body = $("itemsBody");
+    if (body) body.innerHTML = `<tr><td colspan="11">${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -377,13 +397,7 @@ function renderItemsBody() {
     tr.addEventListener("click", () => {
       st.selected = tr.dataset.code;
       body.querySelectorAll("tr").forEach((x) => x.classList.toggle("selected", x === tr));
-      setChoices([
-        { label: "Add", onClick: () => openItemEditor(null), disabled: isReadOnly() || !canWrite() },
-        { label: "Edit", onClick: () => editSelectedItem(), disabled: !state.items.selected },
-        { label: "Delete", onClick: () => deleteSelectedItem(), disabled: isReadOnly() || !canAdmin() || !state.items.selected },
-        { label: "Back", onClick: () => go("database") },
-        { label: "Main Menu", onClick: () => go("main") },
-      ]);
+      setItemsChoices();
     });
     tr.addEventListener("dblclick", () => {
       const row = state.items.rows.find((r) => r.code === tr.dataset.code);
@@ -391,7 +405,10 @@ function renderItemsBody() {
     });
   });
   const selectedRow = st.rows.find((r) => r.code === st.selected);
-  if (!selectedRow) st.selected = null;
+  if (!selectedRow) {
+    st.selected = null;
+    if (state.current === "items") setItemsChoices();
+  }
 }
 
 async function editSelectedItem() {
@@ -489,6 +506,9 @@ function openItemEditor(item, readOnly = false) {
   $("itemCloseBtn")?.addEventListener("click", closeModal);
   $("itemCancelBtn")?.addEventListener("click", closeModal);
   $("itemSaveBtn")?.addEventListener("click", async () => {
+    if (writeBusy) return;
+    writeBusy = true;
+    const btn = $("itemSaveBtn"); if (btn) btn.disabled = true;
     const payload = {};
     for (const [key, , type] of EDITOR_FIELDS) {
       const el = $(`ef_${key}`);
@@ -510,10 +530,16 @@ function openItemEditor(item, readOnly = false) {
       const msg = $("itemEditorMsg");
       if (msg) msg.textContent = err.message || "Save failed.";
       setStatus(err.message || "Save failed.", true);
+    } finally {
+      writeBusy = false;
+      const b = $("itemSaveBtn"); if (b) b.disabled = false;
     }
   });
   $("itemDeleteBtn")?.addEventListener("click", async () => {
+    if (writeBusy) return;
     if (!window.confirm(`Delete item ${data.code}? This cannot be undone.`)) return;
+    writeBusy = true;
+    const btn = $("itemDeleteBtn"); if (btn) btn.disabled = true;
     try {
       await auth.api(`/api/copos/sim/items/${encodeURIComponent(data.code)}?source=copos`, { method: "DELETE" });
       closeModal(); state.items.selected = null;
@@ -523,6 +549,9 @@ function openItemEditor(item, readOnly = false) {
     } catch (err) {
       const msg = $("itemEditorMsg"); if (msg) msg.textContent = err.message;
       setStatus(err.message, true);
+    } finally {
+      writeBusy = false;
+      const b = $("itemDeleteBtn"); if (b) b.disabled = false;
     }
   });
 }
@@ -658,6 +687,9 @@ function openCategoryEditor(cat, readOnly = false) {
   $("cf_close")?.addEventListener("click", closeModal);
   $("cf_cancel")?.addEventListener("click", closeModal);
   $("cf_save")?.addEventListener("click", async () => {
+    if (writeBusy) return;
+    writeBusy = true;
+    const btn = $("cf_save"); if (btn) btn.disabled = true;
     try {
       $("cf_msg").textContent = "Saving…";
       const res = await auth.api("/api/copos/sim/categories", {
@@ -670,14 +702,19 @@ function openCategoryEditor(cat, readOnly = false) {
       setStatus(`Category ${res.category?.code || ""} ${res.created ? "added" : "saved"}.`);
       await loadState(); await renderCategories();
     } catch (err) { $("cf_msg").textContent = err.message; setStatus(err.message, true); }
+    finally { writeBusy = false; const b = $("cf_save"); if (b) b.disabled = false; }
   });
   $("cf_delete")?.addEventListener("click", async () => {
+    if (writeBusy) return;
     if (!window.confirm(`Delete category ${d.code}?`)) return;
+    writeBusy = true;
+    const btn = $("cf_delete"); if (btn) btn.disabled = true;
     try {
       await auth.api(`/api/copos/sim/categories/${encodeURIComponent(d.code)}`, { method: "DELETE" });
       closeModal(); state.cats.selected = null; setStatus(`Category ${d.code} deleted.`);
       await loadState(); await renderCategories();
     } catch (err) { $("cf_msg").textContent = err.message; setStatus(err.message, true); }
+    finally { writeBusy = false; const b = $("cf_delete"); if (b) b.disabled = false; }
   });
 }
 async function deleteSelectedCategory() {
@@ -771,6 +808,9 @@ function openLocationEditor(loc, readOnly = false) {
   $("lf_close")?.addEventListener("click", closeModal);
   $("lf_cancel")?.addEventListener("click", closeModal);
   $("lf_save")?.addEventListener("click", async () => {
+    if (writeBusy) return;
+    writeBusy = true;
+    const btn = $("lf_save"); if (btn) btn.disabled = true;
     try {
       const res = await auth.api("/api/copos/sim/locations", {
         method: "POST", body: { original_code: creating ? "" : d.location_code, data: {
@@ -781,14 +821,19 @@ function openLocationEditor(loc, readOnly = false) {
       setStatus(`Location ${res.location?.location_code || ""} saved.`);
       await loadState(); await renderLocations();
     } catch (err) { $("lf_msg").textContent = err.message; setStatus(err.message, true); }
+    finally { writeBusy = false; const b = $("lf_save"); if (b) b.disabled = false; }
   });
   $("lf_delete")?.addEventListener("click", async () => {
+    if (writeBusy) return;
     if (!window.confirm(`Delete location ${d.location_code}?`)) return;
+    writeBusy = true;
+    const btn = $("lf_delete"); if (btn) btn.disabled = true;
     try {
       await auth.api(`/api/copos/sim/locations/${encodeURIComponent(d.location_code)}`, { method: "DELETE" });
       closeModal(); state.locs.selected = null; setStatus(`Location ${d.location_code} deleted.`);
       await loadState(); await renderLocations();
     } catch (err) { $("lf_msg").textContent = err.message; setStatus(err.message, true); }
+    finally { writeBusy = false; const b = $("lf_delete"); if (b) b.disabled = false; }
   });
 }
 async function deleteSelectedLocation() {
@@ -952,6 +997,8 @@ async function addRegisterLine() {
   const qty = parseNumber($("regQty")?.value || 1) ?? 1;
   if (!code) { setStatus("Enter an item code.", true); return; }
   if (qty <= 0) { setStatus("Quantity must be positive.", true); return; }
+  if (ringBusy) return;
+  ringBusy = true;
   try {
     const data = await auth.api(`/api/copos/sim/items/${encodeURIComponent(code)}?source=copos`);
     const item = data.item;
@@ -985,12 +1032,16 @@ async function addRegisterLine() {
     $("regCode")?.focus();
   } catch (err) {
     setStatus(err.message || "Item lookup failed.", true);
+  } finally {
+    ringBusy = false;
   }
 }
 async function completeSale() {
   const reg = state.register;
   if (isReadOnly() || !canWrite()) { setStatus("Register requires CoPOS database mode with write permission.", true); return; }
   if (!reg.lines.length) { setStatus("Cart is empty.", true); return; }
+  if (writeBusy) return;
+  writeBusy = true;
   try {
     const res = await auth.api("/api/copos/sim/sale", {
       method: "POST", body: {
@@ -1005,6 +1056,8 @@ async function completeSale() {
     await renderRegister();
   } catch (err) {
     setStatus(err.message || "Sale failed.", true);
+  } finally {
+    writeBusy = false;
   }
 }
 
@@ -1213,6 +1266,8 @@ async function savePriceEditor() {
   if (isReadOnly() || !canWrite()) { setStatus("Price edits require CoPOS database mode with write permission.", true); return; }
   const item = state.currentPriceItem;
   if (!item) { setStatus("Load an item first.", true); return; }
+  if (writeBusy) return;
+  writeBusy = true;
   const updates = {
     unit_cost: $("pe_cost").value, margin: $("pe_margin").value, unit_srp: $("pe_srp").value,
     discountable: $("pe_disc").value, taxable: $("pe_taxable").value,
@@ -1222,12 +1277,15 @@ async function savePriceEditor() {
     sale_with_member_disc: $("pe_sale_with_member_disc").value,
   };
   try {
-    const res = await auth.api("/api/copos/sim/items", { method: "POST", body: { original_code: item.code, data: { ...item, ...updates } } });
+    // Send only the pricing fields being edited; partial server saves preserve
+    // fields changed concurrently by another user/station since Load Item.
+    const res = await auth.api("/api/copos/sim/items", { method: "POST", body: { original_code: item.code, data: updates } });
     state.currentPriceItem = res.item;
     await loadState();
     await renderPriceEditor();
     setStatus(`Pricing saved for ${res.item.code}.`);
   } catch (err) { setStatus(err.message, true); }
+  finally { writeBusy = false; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,18 +1334,19 @@ function calcMargin() {
 // ---------------------------------------------------------------------------
 async function renderConstants() {
   setHeader("[9.1]", ">>> Edit Store Constants <<<");
-  const ro = !canAdmin();
+  const loaded = await loadState();
+  const meta = loaded ? (state.info?.meta || {}) : {};
+  const ro = !canAdmin() || !loaded;
   setChoices([{ label: "Save Constants", onClick: saveConstants, disabled: ro }, { label: "Back", onClick: () => go("system") }, { label: "Main Menu", onClick: () => go("main") }]);
-  await loadState();
-  const meta = state.info?.meta || {};
   $("screen").innerHTML = `
-    ${ro ? `<div class="screen-note">Admin permission is required to change store constants.</div>` : ""}
+    ${!loaded ? `<div class="screen-note">Could not load store constants — reload before editing to avoid overwriting values with defaults.</div>` : ""}
+    ${canAdmin() && !loaded ? "" : ro ? `<div class="screen-note">Admin permission is required to change store constants.</div>` : ""}
     <div class="panel" style="margin-top:0;max-width:720px">
       <h3>Store constants</h3>
       <div class="form-grid">
-        <label class="span2">Store Name<input id="const_name" value="${esc(meta.store_name || "")}" ${ro ? "disabled" : ""}></label>
-        <label>Sales Tax Rate %<input id="const_tax" type="number" step="any" value="${esc(meta.tax_rate ?? "7.0")}" ${ro ? "disabled" : ""}></label>
-        <label>Member Discount %<input id="const_member" type="number" step="any" value="${esc(meta.member_discount_rate ?? "10.0")}" ${ro ? "disabled" : ""}></label>
+        <label class="span2">Store Name<input id="const_name" value="${esc(loaded ? (meta.store_name || "") : "")}" ${ro ? "disabled" : ""}></label>
+        <label>Sales Tax Rate %<input id="const_tax" type="number" step="any" value="${esc(loaded ? (meta.tax_rate ?? "7.0") : "")}" ${ro ? "disabled" : ""}></label>
+        <label>Member Discount %<input id="const_member" type="number" step="any" value="${esc(loaded ? (meta.member_discount_rate ?? "10.0") : "")}" ${ro ? "disabled" : ""}></label>
       </div>
       <div class="btn-row"><button type="button" id="constSaveBtn" class="term-btn primary" ${ro ? "disabled" : ""}>Save Constants</button><span id="constMsg" class="hint"></span></div>
     </div>`;
@@ -1295,6 +1354,9 @@ async function renderConstants() {
 }
 async function saveConstants() {
   if (!canAdmin()) { setStatus("Admin permission required.", true); return; }
+  if (!state.info || !state.info.meta) { setStatus("Store constants are not loaded; reload first.", true); return; }
+  if (writeBusy) return;
+  writeBusy = true;
   try {
     await auth.api("/api/copos/sim/meta", { method: "POST", body: {
       store_name: $("const_name").value, tax_rate: $("const_tax").value, member_discount_rate: $("const_member").value,
@@ -1303,6 +1365,7 @@ async function saveConstants() {
     await loadState();
     await renderConstants();
   } catch (err) { const m = $("constMsg"); if (m) m.textContent = err.message; setStatus(err.message, true); }
+  finally { writeBusy = false; }
 }
 async function renderStatus() {
   setHeader("[9.8]", ">>> Database Status / Valuation <<<");
@@ -1457,6 +1520,7 @@ async function importSelectedFile() {
   } catch (err) {
     log(`ERROR: ${err.message || err}`);
     setStatus(err.message || "Import failed.", true);
+    if ($("importFile")) $("importFile").value = "";
   }
 }
 
@@ -1533,8 +1597,11 @@ async function boot(session) {
     if (!auth.requireAuth() || state.modalOpen) return;
     const tag = document.activeElement?.tagName;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
-    if (state.current === "items") { await loadState(); await loadItems(); }
-    else if (state.current === "main" || state.current === "database") await loadState();
+    if (state.current === "items") {
+      const beforeRev = state.info?.rev;
+      await loadState();
+      if (state.info?.rev !== beforeRev) await loadItems();
+    } else if (state.current === "main" || state.current === "database") await loadState();
   }, 30000);
 }
 

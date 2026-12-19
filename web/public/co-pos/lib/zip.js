@@ -28,20 +28,33 @@ export async function inflateRaw(bytes) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-/** Read all entries from a ZIP/XLSX byte buffer into Map<name, Uint8Array>. */
-export async function readZipEntries(input) {
+/**
+ * Read entries from a ZIP/XLSX byte buffer into Map<name, Uint8Array>.
+ * Optional wanted(name) filter decompresses only required entries (xlsx reader
+ * uses this so unrelated large/bomb entries are never inflated). EOCD is
+ * found by scanning backward from EOF, as ZIP readers must.
+ */
+export async function readZipEntries(input, wanted = null) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.length < 22) throw new Error("Not a ZIP/XLSX workbook (file too small).");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const MAX_ENTRY_BYTES = 96 * 1024 * 1024;
+  const MAX_TOTAL_BYTES = 160 * 1024 * 1024;
   let eocd = -1;
-  for (let i = Math.max(0, bytes.length - 65557); i <= bytes.length - 22; i += 1) {
-    if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i -= 1) {
+    if (view.getUint32(i, true) !== 0x06054b50) continue;
+    const commentLen = view.getUint16(i + 20, true);
+    if (i + 22 + commentLen === bytes.length) { eocd = i; break; }
+    if (eocd < 0) eocd = i;
   }
   if (eocd < 0) throw new Error("Not a ZIP/XLSX workbook (end-of-directory not found).");
   const count = view.getUint16(eocd + 10, true);
   let offset = view.getUint32(eocd + 16, true);
+  if (offset + 4 > bytes.length) throw new Error("Corrupt ZIP central directory.");
   const entries = new Map();
+  let totalBytes = 0;
   for (let n = 0; n < count; n += 1) {
-    if (view.getUint32(offset, true) !== 0x02014b50) throw new Error("Corrupt ZIP central directory.");
+    if (offset + 46 > bytes.length || view.getUint32(offset, true) !== 0x02014b50) throw new Error("Corrupt ZIP central directory.");
     const flags = view.getUint16(offset + 8, true);
     const method = view.getUint16(offset + 10, true);
     const compressedSize = view.getUint32(offset + 20, true);
@@ -51,18 +64,27 @@ export async function readZipEntries(input) {
     const commentLen = view.getUint16(offset + 32, true);
     const localOffset = view.getUint32(offset + 42, true);
     const name = decodeName(bytes.subarray(offset + 46, offset + 46 + nameLen), Boolean(flags & 0x0800));
+    offset += 46 + nameLen + extraLen + commentLen;
+    if (wanted && !wanted(name)) continue;
+    if (uncompressedSize > MAX_ENTRY_BYTES || totalBytes + uncompressedSize > MAX_TOTAL_BYTES) {
+      throw new Error("XLSX workbook is too large or appears to be a zip bomb.");
+    }
+    if (localOffset + 30 > bytes.length) throw new Error("Corrupt ZIP local header.");
+    const dataStart = localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true);
+    if (dataStart + compressedSize > bytes.length) throw new Error("Corrupt ZIP entry bounds.");
     let data = new Uint8Array();
     if (method === 0) {
-      data = bytes.slice(localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true),
-        localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true) + compressedSize);
+      data = bytes.slice(dataStart, dataStart + compressedSize);
     } else if (method === 8) {
-      const dataStart = localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true);
       data = await inflateRaw(bytes.slice(dataStart, dataStart + compressedSize));
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for ${name}.`);
     }
+    if (data.length > MAX_ENTRY_BYTES || totalBytes + data.length > MAX_TOTAL_BYTES) {
+      throw new Error("XLSX workbook is too large or appears to be a zip bomb.");
+    }
+    totalBytes += data.length;
     entries.set(name, data);
-    offset += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
 }

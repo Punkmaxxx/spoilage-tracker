@@ -651,10 +651,13 @@ export function dedupeCatalog(rows) {
     let bestScore = null;
     group.forEach((r, idx) => {
       const score = [r.qty > 0 ? 1 : 0, r.price !== null ? 1 : 0, r.title ? 1 : 0, -idx];
-      if (!bestScore || score.some((v, i) => v !== bestScore[i] && (i === 0 || score.slice(0, i).every((x, j) => x === bestScore[j]))) && score.join(",") > bestScore.join(",")) {
-        bestScore = score;
-        best = r;
+      let better = !bestScore;
+      if (bestScore) {
+        for (let j = 0; j < score.length; j += 1) {
+          if (score[j] !== bestScore[j]) { better = score[j] > bestScore[j]; break; }
+        }
       }
+      if (better) { bestScore = score; best = r; }
     });
     kept.push(best);
     for (const r of group) if (r !== best) duplicates.push({ ...r, chosen: best });
@@ -681,27 +684,54 @@ export function buildCoposExport(catalogInput, mappingInput = {}, options = {}) 
   const warnings = [];
   const usedCategories = [...new Set(kept.map((r) => r.category).filter(Boolean))].sort((a, b) => a.localeCompare(b));
   const catRows = [];
+  const categoryCodeByName = new Map();
+  const usedCategoryCodes = new Map();
+  const allocCategoryCode = (rawCode, name) => {
+    let base = cleanText(rawCode).toUpperCase().slice(0, 8) || "CAT";
+    let code = base;
+    let n = 2;
+    while (usedCategoryCodes.has(code) && usedCategoryCodes.get(code) !== name) {
+      const suffix = String(n++);
+      code = base.slice(0, Math.max(0, 8 - suffix.length)) + suffix;
+    }
+    usedCategoryCodes.set(code, name);
+    return code;
+  };
   for (const name of usedCategories) {
     const entry = categoryMap[name] || autoMap[name] || {};
-    let code = cleanText(entry.code || categoryCodeFor(name)).toUpperCase();
+    const rawCode = cleanText(entry.code || categoryCodeFor(name)).toUpperCase();
     let desc = cleanText(entry.description || categoryDescription(name));
     if (desc.length > 30) {
-      warnings.push({ level: "warn", code, message: `category description truncated to 30 chars: '${name}'` });
+      warnings.push({ level: "warn", code: rawCode, message: `category description truncated to 30 chars: '${name}'` });
       desc = desc.slice(0, 30).trim();
     }
-    if (code.length > 8) {
-      warnings.push({ level: "warn", code, message: `category code '${code}' longer than 8 chars; CoPOS allows 8` });
+    if (rawCode.length > 8) {
+      warnings.push({ level: "warn", code: rawCode, message: `category code '${rawCode}' longer than 8 chars; CoPOS allows 8` });
     }
+    const code = allocCategoryCode(rawCode || categoryCodeFor(name), name);
+    categoryCodeByName.set(name, code);
     catRows.push({
-      code: code.slice(0, 8), description: desc, food_item: yn(entry.food ?? defaults.default_food, "Y"),
+      code, description: desc, food_item: yn(entry.food ?? defaults.default_food, "Y"),
       random_weight: yn(entry.random_weight ?? "N", "N"),
       margin: entry.margin ?? defaults.default_margin,
     });
   }
+  if (kept.some((r) => !r.category)) {
+    const uncatOwner = usedCategoryCodes.get("UNCAT");
+    if (uncatOwner && cleanText(uncatOwner).toLowerCase() === "uncategorized") {
+      categoryCodeByName.set("", "UNCAT");
+    } else {
+      const code = allocCategoryCode("UNCAT", "");
+      categoryCodeByName.set("", code);
+      catRows.push({
+        code, description: "Uncategorized", food_item: yn(defaults.default_food, "Y"),
+        random_weight: "N", margin: defaults.default_margin,
+      });
+    }
+  }
   const itemRows = [];
   const pricingRows = [];
   const seenUpc = new Set();
-  const categoryByCode = new Map(catRows.map((c) => [c.code, c]));
   for (const r of kept) {
     const upc = displayUpc(r.upc);
     if (!upc) continue;
@@ -717,8 +747,8 @@ export function buildCoposExport(catalogInput, mappingInput = {}, options = {}) 
     if (desc.length > 40) warnings.push({ level: "info", code: upc, message: "description longer than 40 chars; not truncated" });
     const catName = r.category || "";
     const entry = catName ? (categoryMap[catName] || {}) : {};
-    if (!catName) warnings.push({ level: "warn", code: upc, message: "no category; using Uncategorized defaults" });
-    const catCode = cleanText(entry.code || "UNCAT").slice(0, 8);
+    if (!catName) warnings.push({ level: "warn", code: upc, message: "no category; using Uncategorized category" });
+    const catCode = categoryCodeByName.get(catName) || cleanText(entry.code || "UNCAT").slice(0, 8);
     const row = Object.fromEntries(ITEM_KEYS.map((k) => [k, ""]));
     const dept = String(entry.department ?? defaults.default_department ?? "1");
     const rw = yn(entry.random_weight ?? "N", "N");
@@ -769,9 +799,6 @@ export function buildCoposExport(catalogInput, mappingInput = {}, options = {}) 
         unit_srp: unitSrp !== null ? unitSrp.toFixed(2) : "",
         qty_case: "", case_cost: "", case_retail: "",
       });
-    }
-    if (categoryByCode.size && catName && !categoryByCode.has(catCode)) {
-      // category row exists for each used category name; code duplicates possible
     }
   }
   for (const d of duplicates) {
