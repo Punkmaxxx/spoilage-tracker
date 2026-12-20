@@ -21,6 +21,7 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **CoPOS vendor/cost field imports (2026-12-20)** — desktop `copos-bridge` and web `/co-pos/bridge/` now expose **Vendor (Vendor Code)** and **Cost (Unit Cost)** as independently selectable import fields with 8 field checkboxes and `Vendors only` / `Costs only` / `Prices only` / `All fields` presets. Matched rows fill empty fields or report conflicts; overwrite amends only selected fields; new rows contain only selected fields; `--no-new` / **Create new items** off / **Do not create new items** restricts imports to existing entries. Desktop applies to modern `vendor`/`cost` columns (legacy schema capability-gated); web updates existing rows via field metadata and inserts/revives target rows with vendor/cost. Tests: web **57/57**, `copos-bridge` **35 + 1 integration**, `copos-sim` **42**. Deployed Worker `3b384025-dce2-45b6-90c5-e33518e2fb25` (supersedes `c8922f61-c1fc-4129-a0d1-e90e0ca4c65e`); verified live assets/markers and local D1 vendor-only/cost-only amend flows (price untouched).
 - **Move to: category UI (2026-12-20)** — renamed the selected-products
   category action from **Bulk category…** to **Move to:** on desktop
   `barcode-inventory` and web `/inventory/` (web button `#bulkCatBtn` shows

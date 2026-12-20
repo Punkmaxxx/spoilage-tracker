@@ -300,3 +300,41 @@ test("readZipEntries supports needed-entry filtering without inflating others", 
   assert.equal(new TextDecoder().decode(only.get("xl/sharedStrings.xml")), "<sst/>");
   assert.equal(only.has("junk.bin"), false);
 });
+
+test("vendor and cost fields resolve by key and CoPOS heading", () => {
+  assert.deepEqual(plan.resolveFieldSelection("Vendor Code"), ["vendor"]);
+  assert.deepEqual(plan.resolveFieldSelection(["Vendor"]), ["vendor"]);
+  assert.deepEqual(plan.resolveFieldSelection("Unit Cost"), ["cost"]);
+  assert.deepEqual(plan.resolveFieldSelection("cost,vendor"), ["cost", "vendor"]);
+  assert.equal(plan.fieldSelectionLabel(["vendor"]), "Vendor (Vendor Code)");
+  assert.equal(plan.fieldSelectionLabel(["cost"]), "Cost (Unit Cost)");
+});
+
+test("vendor-only and cost-only plans isolate matching conflicts and new-item fills", () => {
+  const catalog = makeCatalog();
+  catalog.products[0].vendor = "UNFI";
+  catalog.products[0].cost = 3.25;
+  const coposItems = plan.parseCoposItemsFromRows([
+    { code: "012000161001", description: "Cheerios", vendor_code: "ACME", unit_cost: "4.10", unit_srp: "6.49" },
+    { code: "031200001234", description: "New Snack", vendor_code: "ACME", unit_cost: "2.50", unit_srp: "2.19" },
+  ]);
+  const vendorOnly = plan.buildImportPlan(coposItems, catalog, { fields: ["Vendor Code"], target_label: "A" });
+  assert.deepEqual(vendorOnly.selected_fields, ["vendor"]);
+  const vMatched = vendorOnly.entries.find((e) => e.status === "matched");
+  assert.deepEqual(vMatched.conflicts, [{ field: "vendor", ours: "UNFI", copos: "ACME" }]);
+  assert.deepEqual(vMatched.fill, {});
+  const vNew = vendorOnly.entries.find((e) => e.status === "new");
+  assert.equal(vNew.fill.vendor, "ACME");
+  assert.equal(vNew.fill.cost, undefined);
+  assert.equal(vNew.fill.srp, undefined);
+
+  const costOnly = plan.buildImportPlan(coposItems, catalog, { fields: ["Unit Cost"], target_label: "A" });
+  assert.deepEqual(costOnly.selected_fields, ["cost"]);
+  const cMatched = costOnly.entries.find((e) => e.status === "matched");
+  assert.deepEqual(cMatched.conflicts, [{ field: "cost", ours: 3.25, copos: 4.1 }]);
+  assert.deepEqual(cMatched.fill, {});
+  const cNew = costOnly.entries.find((e) => e.status === "new");
+  assert.equal(cNew.fill.cost, 2.5);
+  assert.equal(cNew.fill.vendor, undefined);
+  assert.equal(cNew.fill.srp, undefined);
+});

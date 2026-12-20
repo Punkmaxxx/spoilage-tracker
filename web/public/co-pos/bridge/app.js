@@ -579,6 +579,8 @@ function bindEventsOnce() {
     }
   });
   $("fieldsAllBtn").addEventListener("click", () => setFieldChecks("all"));
+  $("fieldsVendorsBtn").addEventListener("click", () => setFieldChecks(["vendor"]));
+  $("fieldsCostsBtn").addEventListener("click", () => setFieldChecks(["cost"]));
   $("fieldsPricesBtn").addEventListener("click", () => setFieldChecks(["price"]));
   for (const el of document.querySelectorAll("#fieldChecks input[data-field], #optOverwrite, #optOverwriteQty, #optNoNew, #newTargetInput")) {
     el.addEventListener("change", () => clearPlan());

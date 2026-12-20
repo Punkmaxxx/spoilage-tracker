@@ -93,8 +93,9 @@ async function prefetchProducts(env, pairs) {
 
 function mapLogicFieldToCol(field) {
   if (field === "price") return { col: "srp", valueType: "price" };
+  if (field === "cost") return { col: "cost", valueType: "cost" };
   if (field === "qty_on_hand") return { col: "quantity_on_hand", valueType: "qty" };
-  if (["title", "brand", "category", "size"].includes(field)) return { col: field, valueType: "text" };
+  if (["title", "brand", "vendor", "category", "size"].includes(field)) return { col: field, valueType: "text" };
   return null;
 }
 
@@ -188,6 +189,9 @@ export async function handleBridgeImportItems(request, env, auth) {
         if (m.valueType === "price") {
           const n = parseNumber(val);
           if (n !== null) updates.srp = n;
+        } else if (m.valueType === "cost") {
+          const n = parseNumber(val);
+          if (n !== null) updates.cost = n;
         } else if (m.valueType === "qty") {
           const qty = Math.max(0, Math.trunc(Number(val) || 0));
           const oldBack = Math.max(0, Math.trunc(Number(row.back_stock || 0)));
@@ -228,11 +232,15 @@ export async function handleBridgeImportItems(request, env, auth) {
       if (existing && Number(existing.deleted || 0) === 0) {
         const updates = {};
         const old = existing;
-        for (const field of ["title", "brand", "category", "size"]) {
-          if (field in p && p[field] && !old[field]) updates[field] = p[field];
+        for (const field of ["title", "brand", "vendor", "category", "size"]) {
+          if (field in p && p[field] && !old[field]) updates[field] = cleanText(p[field]);
         }
         if ("srp" in p && p.srp !== null && (old.srp === null || old.srp === undefined || Number(old.srp) === 0)) {
           updates.srp = p.srp;
+        }
+        if ("cost" in p && p.cost !== null && p.cost !== undefined &&
+            (old.cost === null || old.cost === undefined || Number(old.cost) === 0)) {
+          updates.cost = p.cost;
         }
         if (Object.keys(updates).length) {
           const write = {
@@ -255,9 +263,11 @@ export async function handleBridgeImportItems(request, env, auth) {
       const values = {
         title: "title" in p ? p.title : "",
         brand: "brand" in p ? p.brand : "",
+        vendor: "vendor" in p && p.vendor ? cleanText(p.vendor) : "",
         category: "category" in p ? p.category : "",
         size: "size" in p ? p.size : "",
         srp: "srp" in p && p.srp !== null ? p.srp : null,
+        cost: "cost" in p && p.cost !== null && p.cost !== undefined ? p.cost : null,
         quantity_on_hand: qtyRaw,
         shelf_stock: qtyRaw,
         back_stock: 0,
@@ -282,8 +292,8 @@ export async function handleBridgeImportItems(request, env, auth) {
              rev, deleted, created_by, updated_by, field_updates
            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
         ).bind(
-          targetSlug, upc, values.title, values.brand, "", "", values.category, "", values.size, "",
-          values.srp, null, values.shelf_stock, values.back_stock, "", "", "",
+          targetSlug, upc, values.title, values.brand, values.vendor, "", values.category, "", values.size, "",
+          values.srp, values.cost, values.shelf_stock, values.back_stock, "", "", "",
           values.lookup_status, values.lookup_sources, values.quantity_on_hand, "",
           now, now, rev, 0, actor, actor, "{}"
         ));

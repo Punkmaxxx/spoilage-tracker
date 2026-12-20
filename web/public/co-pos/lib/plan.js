@@ -20,6 +20,11 @@ export const FIELD_SPECS = {
     headings: ["Brand Code", "Brand", "Brand Name"],
     aliases: ["brand", "brand code", "brand name"], columns: ["brand"],
   },
+  vendor: {
+    label: "Vendor (Vendor Code)", gui_label: "Vendor",
+    headings: ["Vendor Code", "Vendor", "Vendor Name"],
+    aliases: ["vendor", "vendor code", "vendor name", "supplier"], columns: ["vendor"],
+  },
   category: {
     label: "Category (Item Category Code)", gui_label: "Category",
     headings: ["Item Category Code", "Category", "CoPOS Category", "Vendor's Category"],
@@ -35,6 +40,11 @@ export const FIELD_SPECS = {
     headings: ["Unit SRP", "SRP", "MSRP", "Retail Price", "Unit Price", "Price"],
     aliases: ["price", "prices", "srp", "unit srp", "msrp", "retail", "retail price", "unit price"],
     columns: ["srp"],
+  },
+  cost: {
+    label: "Cost (Unit Cost)", gui_label: "Cost",
+    headings: ["Unit Cost", "Cost"], aliases: ["cost", "costs", "unit cost", "item cost"],
+    columns: ["cost"],
   },
   qty_on_hand: {
     label: "Quantity on hand (QOH)", gui_label: "Qty",
@@ -226,6 +236,10 @@ function planMatched(it, local, revCats, selectedFields, matchMethod, categories
   const coposBrand = cleanText(it.brand_code);
   const coposPrice = comparablePrice(it.unit_srp);
   const localPrice = comparablePrice(local.price);
+  const coposVendor = cleanText(it.vendor_code);
+  const localVendor = cleanText(local.vendor);
+  const coposCost = comparablePrice(it.unit_cost);
+  const localCost = comparablePrice(local.cost);
   const localTitle = cleanText(local.title);
   const coposTitle = cleanText(it.description);
   const coposSize = cleanSize(it.pack_size);
@@ -234,15 +248,18 @@ function planMatched(it, local, revCats, selectedFields, matchMethod, categories
   const localSize = cleanSize(local.size);
   const candidates = {};
   if (selected.has("title")) candidates.title = [localTitle, coposTitle];
-  if (selected.has("category")) candidates.category = [localCategory, catMapped ? catLocalValue : ""];
+  if (selected.has("vendor")) candidates.vendor = [localVendor, coposVendor];
+  if (selected.has("category")) candidates.category = [localCategory, catLocalValue];
   if (selected.has("size")) candidates.size = [localSize, coposSize];
   if (selected.has("price")) candidates.price = [localPrice, coposPrice];
+  if (selected.has("cost")) candidates.cost = [localCost, coposCost];
   const fill = {};
   const conflicts = [];
   if (selected.has("brand") && !localBrand && coposBrand) fill.brand = coposBrand;
   for (const [field, [ours, theirs]] of Object.entries(candidates)) {
-    const theirsNorm = field === "price" ? comparablePrice(theirs) : cleanText(theirs);
-    const oursNorm = field === "price" ? comparablePrice(ours) : ours;
+    const numeric = field === "price" || field === "cost";
+    const theirsNorm = numeric ? comparablePrice(theirs) : cleanText(theirs);
+    const oursNorm = numeric ? comparablePrice(ours) : ours;
     if ([null, "", 0, 0.0].includes(theirsNorm)) continue;
     if ([null, "", 0, 0.0].includes(oursNorm)) fill[field] = theirsNorm;
     else if (oursNorm !== theirsNorm) conflicts.push({ field, ours: oursNorm, copos: theirsNorm });
@@ -250,7 +267,8 @@ function planMatched(it, local, revCats, selectedFields, matchMethod, categories
   const localInfo = {
     upc: local.upc, db: local.source_db || local.db || "", db_slug: local.db_slug || local.source_slug || "",
     slug: local.source_slug || local.db_slug || "", title: localTitle, brand: localBrand,
-    category: localCategory, size: localSize, price: localPrice, qty: local.qty || 0,
+    vendor: localVendor, category: localCategory, size: localSize,
+    price: localPrice, cost: localCost, qty: local.qty || 0,
     rev: local.rev || 0,
   };
   return {
@@ -258,9 +276,10 @@ function planMatched(it, local, revCats, selectedFields, matchMethod, categories
     local: localInfo, fill, conflicts, copos_category_mapped: catMapped,
     copos: {
       item_code: it.item_code, canonical_key: it.canonical_key, description: it.description,
-      category_code: it.category_code, brand_code: it.brand_code, pack_size: it.pack_size,
-      unit_srp: it.unit_srp, qty_on_hand: it.qty_on_hand, active: it.active,
-      item_internal: it.item_internal, alt_code: it.alt_code,
+      category_code: it.category_code, brand_code: it.brand_code,
+      vendor_code: it.vendor_code, pack_size: it.pack_size,
+      unit_srp: it.unit_srp, unit_cost: it.unit_cost, qty_on_hand: it.qty_on_hand,
+      active: it.active, item_internal: it.item_internal, alt_code: it.alt_code,
     },
   };
 }
@@ -275,9 +294,11 @@ function planNew(it, revCats, mapping, selectedFields, categoriesByCode) {
   const product = { upc };
   if (selected.has("title")) product.title = title;
   if (selected.has("brand")) product.brand = cleanText(it.brand_code);
+  if (selected.has("vendor")) product.vendor = cleanText(it.vendor_code);
   if (selected.has("category")) product.category = catLocalValue;
   if (selected.has("size")) product.size = cleanSize(it.pack_size);
   if (selected.has("price")) product.srp = price;
+  if (selected.has("cost")) product.cost = comparablePrice(it.unit_cost);
   if (selected.has("qty_on_hand")) product.quantity_on_hand = qty > 0 ? Math.trunc(qty) : 0;
   product.lookup_status = selected.has("title") && title ? "found" : "not_found";
   product.lookup_sources = "copos";
@@ -286,9 +307,10 @@ function planNew(it, revCats, mapping, selectedFields, categoriesByCode) {
     local: null, fill: product, conflicts: [], copos_category_mapped: catMapped,
     copos: {
       item_code: it.item_code, canonical_key: it.canonical_key, description: it.description,
-      category_code: it.category_code, brand_code: it.brand_code, pack_size: it.pack_size,
-      unit_srp: it.unit_srp, qty_on_hand: it.qty_on_hand, active: it.active,
-      item_internal: it.item_internal, alt_code: it.alt_code,
+      category_code: it.category_code, brand_code: it.brand_code,
+      vendor_code: it.vendor_code, pack_size: it.pack_size,
+      unit_srp: it.unit_srp, unit_cost: it.unit_cost, qty_on_hand: it.qty_on_hand,
+      active: it.active, item_internal: it.item_internal, alt_code: it.alt_code,
     },
   };
 }

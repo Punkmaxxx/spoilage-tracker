@@ -115,14 +115,18 @@
         <div class="field-checks" id="fieldChecks">
           <label class="check-label"><input type="checkbox" data-field="title" checked> Title</label>
           <label class="check-label"><input type="checkbox" data-field="brand" checked> Brand</label>
+          <label class="check-label"><input type="checkbox" data-field="vendor" checked> Vendor</label>
           <label class="check-label"><input type="checkbox" data-field="category" checked> Category</label>
           <label class="check-label"><input type="checkbox" data-field="size" checked> Size</label>
           <label class="check-label"><input type="checkbox" data-field="price" checked> Price (SRP)</label>
+          <label class="check-label"><input type="checkbox" data-field="cost" checked> Cost (Unit Cost)</label>
           <label class="check-label"><input type="checkbox" data-field="qty_on_hand" checked> Qty (QOH)</label>
           <button id="fieldsAllBtn" class="btn small" type="button">All fields</button>
+          <button id="fieldsVendorsBtn" class="btn small" type="button">Vendors only</button>
+          <button id="fieldsCostsBtn" class="btn small" type="button">Costs only</button>
           <button id="fieldsPricesBtn" class="btn small" type="button">Prices only</button>
         </div>
-        <p class="hint">Field/heading-only import: untick fields you do not want touched. Matching still uses UPC/alt codes. Brand and Category fill only when the local field is empty (or overwrite is enabled); Price fills empty SRP and conflicts otherwise.</p>
+        <p class="hint">Field/heading-only import: untick fields you do not want touched. Matching still uses UPC/alt codes. Vendor Code → Vendor, Unit Cost → Cost, and Price fill empty fields and conflict when different — tick "Overwrite differing fields" to amend existing entries. To amend existing products only, also tick "Do not create new items".</p>
         <div class="options-row">
           <label class="check-label"><input id="optOverwrite" type="checkbox"> Overwrite differing fields</label>
           <label class="check-label"><input id="optOverwriteQty" type="checkbox"> Overwrite quantities (requires Qty selected)</label>
