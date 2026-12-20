@@ -29,19 +29,19 @@ function canWrite(auth) { return Boolean(auth && auth.permissions && auth.permis
 function canAdmin(auth) { return Boolean(auth && auth.permissions && (auth.permissions.canManageDatabases || auth.permissions.canDeleteInventory)); }
 
 export async function nextCoposRev(env) {
-  const row = await env.DB.prepare(
+  const row = await env.COPOS_DB.prepare(
     "UPDATE copos_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'rev' RETURNING value"
   ).first();
   if (row) return Number(row.value || 1);
-  await env.DB.prepare(
+  await env.COPOS_DB.prepare(
     "INSERT INTO copos_meta (key, value) VALUES ('rev', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
   ).run();
-  const row2 = await env.DB.prepare("SELECT value FROM copos_meta WHERE key='rev'").first();
+  const row2 = await env.COPOS_DB.prepare("SELECT value FROM copos_meta WHERE key='rev'").first();
   return Number(row2?.value || 1);
 }
 
 async function getCoposMeta(env) {
-  const res = await env.DB.prepare("SELECT key, value FROM copos_meta").all();
+  const res = await env.COPOS_DB.prepare("SELECT key, value FROM copos_meta").all();
   return Object.fromEntries((res.results || []).map((r) => [r.key, r.value]));
 }
 
@@ -116,11 +116,11 @@ async function findCoposRow(env, rawCode) {
   const candidates = codeCandidates(rawCode);
   if (!candidates.length) return null;
   for (const code of candidates) {
-    const row = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
+    const row = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
     if (row) return row;
   }
   // Case-insensitive raw code fallback
-  return env.DB.prepare("SELECT * FROM copos_items WHERE code = ? COLLATE NOCASE").bind(candidates[0]).first();
+  return env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ? COLLATE NOCASE").bind(candidates[0]).first();
 }
 
 /** Resolve many raw item codes in one/few batched queries instead of per-line lookups. */
@@ -137,7 +137,7 @@ async function findCoposRows(env, rawCodes) {
   const list = [...allCodes];
   for (let i = 0; i < list.length; i += 80) {
     const chunk = list.slice(i, i + 80);
-    const rs = await env.DB.prepare(
+    const rs = await env.COPOS_DB.prepare(
       `SELECT * FROM copos_items WHERE code IN (${chunk.map(() => "?").join(",")})`
     ).bind(...chunk).all();
     for (const r of rs.results || []) byCode.set(r.code, r);
@@ -153,7 +153,7 @@ async function findCoposRows(env, rawCodes) {
     else unresolved.push(raw);
   }
   for (const raw of unresolved) {
-    const row = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ? COLLATE NOCASE").bind(raw).first();
+    const row = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ? COLLATE NOCASE").bind(raw).first();
     if (row) resolved.set(raw, row);
   }
   return resolved;
@@ -208,16 +208,16 @@ const SORT_SQL = {
 export async function handleSimState(env) {
   const [meta, counts, cats, locs, sales, appRow] = await Promise.all([
     getCoposMeta(env),
-    env.DB.prepare(
+    env.COPOS_DB.prepare(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN active <> 'N' THEN 1 ELSE 0 END) AS active,
               SUM(CASE WHEN qty_on_hand IS NOT NULL THEN 1 ELSE 0 END) AS tracked,
               SUM(CASE WHEN qty_on_hand < 0 THEN 1 ELSE 0 END) AS negative
          FROM copos_items`
     ).first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM copos_categories").first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM copos_locations").first(),
-    env.DB.prepare("SELECT COUNT(*) AS n FROM copos_sales_headers").first(),
+    env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_categories").first(),
+    env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_locations").first(),
+    env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_sales_headers").first(),
     env.DB.prepare(
       `SELECT COUNT(*) AS n, COUNT(DISTINCT CASE WHEN TRIM(COALESCE(p.category,'')) <> '' THEN p.category END) AS cats,
               COUNT(DISTINCT p.db_slug) AS dbs
@@ -268,8 +268,8 @@ export async function handleSimItems(env, url) {
   const expr = SORT_SQL[sort] || SORT_SQL.code;
   const dirSql = desc ? "DESC" : "ASC";
   const orderSql = ` ORDER BY (CASE WHEN ${expr} IS NULL OR ${expr} = '' THEN 1 ELSE 0 END) ASC, ${expr} ${dirSql}, code COLLATE NOCASE ASC`;
-  const totalRow = await env.DB.prepare(`SELECT COUNT(*) AS n FROM copos_items${whereSql}`).bind(...params).first();
-  const res = await env.DB.prepare(
+  const totalRow = await env.COPOS_DB.prepare(`SELECT COUNT(*) AS n FROM copos_items${whereSql}`).bind(...params).first();
+  const res = await env.COPOS_DB.prepare(
     `SELECT * FROM copos_items${whereSql}${orderSql} LIMIT ? OFFSET ?`
   ).bind(...params, limit, offset).all();
   return json({
@@ -317,25 +317,25 @@ export async function handleSimItemSave(request, env, auth) {
   rec.code = code;
   const now = nowIso();
   if (existing && code !== existing.code) {
-    const dup = await env.DB.prepare("SELECT code FROM copos_items WHERE code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT code FROM copos_items WHERE code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Item code ${code} already exists.`, 409);
   }
   if (!existing) {
-    const dup = await env.DB.prepare("SELECT code FROM copos_items WHERE code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT code FROM copos_items WHERE code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Item code ${code} already exists.`, 409);
   }
   if (existing && code !== existing.code) {
     const rev = await nextCoposRev(env);
     const fields = { ...rec };
     const sets = Object.keys(fields).map((k) => `${k} = ?`);
-    await env.DB.batch([
-      env.DB.prepare(`UPDATE copos_items SET ${sets.join(", ")}, updated_at = ?, rev = ? WHERE code = ?`)
+    await env.COPOS_DB.batch([
+      env.COPOS_DB.prepare(`UPDATE copos_items SET ${sets.join(", ")}, updated_at = ?, rev = ? WHERE code = ?`)
         .bind(...Object.values(fields), now, rev, existing.code),
-      env.DB.prepare("UPDATE copos_sales_lines SET item_code = ? WHERE item_code = ?").bind(code, existing.code),
-      env.DB.prepare("UPDATE copos_counts SET code = ? WHERE code = ?").bind(code, existing.code),
+      env.COPOS_DB.prepare("UPDATE copos_sales_lines SET item_code = ? WHERE item_code = ?").bind(code, existing.code),
+      env.COPOS_DB.prepare("UPDATE copos_counts SET code = ? WHERE code = ?").bind(code, existing.code),
     ]);
     await logActivity(env, auth, "copos-edit-item", { target: code, detail: `renamed and saved item ${existing.code} -> ${code}` });
-    const item = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
+    const item = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
     return json({ ok: true, created: false, item });
   }
   if (existing) {
@@ -343,16 +343,16 @@ export async function handleSimItemSave(request, env, auth) {
     delete fields.created_at;
     const keys = Object.keys(fields);
     if (!keys.length) {
-      const item = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(existing.code).first();
+      const item = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(existing.code).first();
       return json({ ok: true, created: false, item });
     }
     const sets = keys.map((k) => `${k} = ?`);
     const rev = await nextCoposRev(env);
-    await env.DB.prepare(
+    await env.COPOS_DB.prepare(
       `UPDATE copos_items SET ${sets.join(", ")}, updated_at = ?, rev = ? WHERE code = ?`
     ).bind(...Object.values(fields), now, rev, existing.code).run();
     await logActivity(env, auth, "copos-edit-item", { target: existing.code, detail: `saved item ${existing.code}` });
-    const item = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(existing.code).first();
+    const item = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(existing.code).first();
     return json({ ok: true, created: false, item });
   }
   // New item: defaults then supplied fields
@@ -371,18 +371,18 @@ export async function handleSimItemSave(request, env, auth) {
   if (!vals.department) vals.department = "1";
   if (!vals.date_added) vals.date_added = todayInTZ(env.STORE_TZ || "America/New_York");
   if (vals.item_int === undefined || vals.item_int === null) {
-    const m = await env.DB.prepare("SELECT COALESCE(MAX(item_int), 0) AS m FROM copos_items").first();
+    const m = await env.COPOS_DB.prepare("SELECT COALESCE(MAX(item_int), 0) AS m FROM copos_items").first();
     vals.item_int = Number(m?.m || 0) + 1;
   }
   vals.created_at = now;
   vals.updated_at = now;
   const cols = ["code", ...Object.keys(vals), "rev"];
   const params = [code, ...Object.values(vals), rev];
-  await env.DB.prepare(
+  await env.COPOS_DB.prepare(
     `INSERT INTO copos_items(${cols.join(", ")}) VALUES(${cols.map(() => "?").join(", ")})`
   ).bind(...params).run();
   await logActivity(env, auth, "copos-add-item", { target: code, detail: `added item ${code} — ${vals.description}` });
-  const item = await env.DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
+  const item = await env.COPOS_DB.prepare("SELECT * FROM copos_items WHERE code = ?").bind(code).first();
   return json({ ok: true, created: true, item }, 201);
 }
 
@@ -391,13 +391,13 @@ export async function handleSimItemDelete(env, auth, code) {
   const rawCode = cleanText(code).replace(/^'/, "");
   const row = await findCoposRow(env, rawCode);
   if (!row) return apiError("not_found", `Item ${rawCode} not found.`, 404);
-  const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM copos_sales_lines WHERE item_code = ?").bind(row.code).first();
+  const used = await env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_sales_lines WHERE item_code = ?").bind(row.code).first();
   if (Number(used?.n || 0) > 0) {
     return apiError("conflict", `Item ${row.code} has sales history — inactivate it or keep it instead of deleting.`, 409);
   }
-  const result = await env.DB.batch([
-    env.DB.prepare("DELETE FROM copos_items WHERE code = ? AND rev = ?").bind(row.code, Number(row.rev || 0)),
-    env.DB.prepare(
+  const result = await env.COPOS_DB.batch([
+    env.COPOS_DB.prepare("DELETE FROM copos_items WHERE code = ? AND rev = ?").bind(row.code, Number(row.rev || 0)),
+    env.COPOS_DB.prepare(
       "DELETE FROM copos_counts WHERE code = ? AND NOT EXISTS (SELECT 1 FROM copos_items WHERE code = ?)"
     ).bind(row.code, row.code),
   ]);
@@ -415,7 +415,7 @@ export async function handleSimCategories(env, url) {
     const app = await loadAppCatalogItems(env);
     return json({ source, read_only: true, categories: app.categories });
   }
-  const res = await env.DB.prepare("SELECT * FROM copos_categories ORDER BY code COLLATE NOCASE").all();
+  const res = await env.COPOS_DB.prepare("SELECT * FROM copos_categories ORDER BY code COLLATE NOCASE").all();
   return json({ source, read_only: false, categories: res.results || [] });
 }
 
@@ -425,7 +425,7 @@ export async function handleSimCategorySave(request, env, auth) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return apiError("bad_request", "Invalid JSON body.", 400);
   const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : body;
   const original = cleanText(body.original_code ?? "").replace(/^'/, "") || cleanText(data.original_code ?? "").replace(/^'/, "");
-  const existing = original ? await env.DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(original).first() : null;
+  const existing = original ? await env.COPOS_DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(original).first() : null;
   if (original && !existing) return apiError("not_found", `Category ${original} not found.`, 404);
   const has = (k) => Object.prototype.hasOwnProperty.call(data, k);
   const code = cleanText(has("code") ? data.code : (existing ? existing.code : original)).replace(/^'/, "").slice(0, 8);
@@ -438,56 +438,56 @@ export async function handleSimCategorySave(request, env, auth) {
     ? null : parseNumber(marginRaw);
   const now = nowIso();
   if (!existing) {
-    const dup = await env.DB.prepare("SELECT code FROM copos_categories WHERE code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT code FROM copos_categories WHERE code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Category code ${code} already exists.`, 409);
     const rev = await nextCoposRev(env);
     const meta = await getCoposMeta(env);
     let nextInt = Number(meta.next_category_int || 1) || 1;
-    const maxRow = await env.DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
+    const maxRow = await env.COPOS_DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
     nextInt = Math.max(nextInt, Number(maxRow?.m || 0) + 1);
-    await env.DB.batch([
-      env.DB.prepare(
+    await env.COPOS_DB.batch([
+      env.COPOS_DB.prepare(
         `INSERT INTO copos_categories(code, description, food_item, random_weight, margin, category_int, updated_at, rev)
          VALUES(?,?,?,?,?,?,?,?)`
       ).bind(code, desc, food, rw, margin, nextInt, now, rev),
-      env.DB.prepare("UPDATE copos_meta SET value = ? WHERE key = 'next_category_int'").bind(String(nextInt + 1)),
+      env.COPOS_DB.prepare("UPDATE copos_meta SET value = ? WHERE key = 'next_category_int'").bind(String(nextInt + 1)),
     ]);
     await logActivity(env, auth, "copos-add-category", { target: code, detail: `added category ${code}` });
-    const row = await env.DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(code).first();
+    const row = await env.COPOS_DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(code).first();
     return json({ ok: true, created: true, category: row }, 201);
   }
   if (code !== existing.code) {
-    const dup = await env.DB.prepare("SELECT code FROM copos_categories WHERE code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT code FROM copos_categories WHERE code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Category code ${code} already exists.`, 409);
   }
   const rev = await nextCoposRev(env);
   if (code !== existing.code) {
-    await env.DB.batch([
-      env.DB.prepare(
+    await env.COPOS_DB.batch([
+      env.COPOS_DB.prepare(
         `UPDATE copos_categories SET code=?, description=?, food_item=?, random_weight=?, margin=?, updated_at=?, rev=? WHERE code=?`
       ).bind(code, desc, food, rw, margin, now, rev, existing.code),
-      env.DB.prepare("UPDATE copos_items SET category_code = ? WHERE category_code = ?").bind(code, existing.code),
+      env.COPOS_DB.prepare("UPDATE copos_items SET category_code = ? WHERE category_code = ?").bind(code, existing.code),
     ]);
   } else {
-    await env.DB.prepare(
+    await env.COPOS_DB.prepare(
       `UPDATE copos_categories SET description=?, food_item=?, random_weight=?, margin=?, updated_at=?, rev=? WHERE code=?`
     ).bind(desc, food, rw, margin, now, rev, code).run();
   }
   await logActivity(env, auth, "copos-edit-category", { target: code, detail: `saved category ${code}` });
-  const row = await env.DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(code).first();
+  const row = await env.COPOS_DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(code).first();
   return json({ ok: true, created: false, category: row });
 }
 
 export async function handleSimCategoryDelete(env, auth, code) {
   if (!canAdmin(auth)) return apiError("forbidden", "Admin permission is required to delete categories.", 403);
   const key = cleanText(code);
-  const row = await env.DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(key).first();
+  const row = await env.COPOS_DB.prepare("SELECT * FROM copos_categories WHERE code = ?").bind(key).first();
   if (!row) return apiError("not_found", `Category ${key} not found.`, 404);
-  const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM copos_items WHERE category_code = ?").bind(key).first();
+  const used = await env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_items WHERE category_code = ?").bind(key).first();
   if (Number(used?.n || 0) > 0) {
     return apiError("conflict", `Category ${key} is still used by ${Number(used.n)} item(s) — change those items first.`, 409);
   }
-  const result = await env.DB.prepare("DELETE FROM copos_categories WHERE code = ?").bind(key).run();
+  const result = await env.COPOS_DB.prepare("DELETE FROM copos_categories WHERE code = ?").bind(key).run();
   if (Number(result?.meta?.changes || 0) < 1) return apiError("not_found", `Category ${key} not found.`, 404);
   const rev = await nextCoposRev(env);
   await logActivity(env, auth, "copos-delete-category", { target: key, detail: `deleted category ${key}` });
@@ -498,7 +498,7 @@ export async function handleSimLocations(env, url) {
   if (url?.searchParams?.get("source") === "app") {
     return json({ source: "app", read_only: true, locations: [] });
   }
-  const res = await env.DB.prepare("SELECT * FROM copos_locations ORDER BY location_code COLLATE NOCASE").all();
+  const res = await env.COPOS_DB.prepare("SELECT * FROM copos_locations ORDER BY location_code COLLATE NOCASE").all();
   return json({ source: "copos", read_only: false, locations: res.results || [] });
 }
 
@@ -508,7 +508,7 @@ export async function handleSimLocationSave(request, env, auth) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return apiError("bad_request", "Invalid JSON body.", 400);
   const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : body;
   const original = cleanText(body.original_code ?? "").replace(/^'/, "") || cleanText(data.original_code ?? "").replace(/^'/, "");
-  const existing = original ? await env.DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(original).first() : null;
+  const existing = original ? await env.COPOS_DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(original).first() : null;
   if (original && !existing) return apiError("not_found", `Location ${original} not found.`, 404);
   const has = (k) => Object.prototype.hasOwnProperty.call(data, k);
   const rawCode = has("location_code") ? data.location_code : (has("code") ? data.code : (existing ? existing.location_code : original));
@@ -520,48 +520,48 @@ export async function handleSimLocationSave(request, env, auth) {
     ? null : parseNumber(feetRaw);
   const now = nowIso();
   if (!existing) {
-    const dup = await env.DB.prepare("SELECT location_code FROM copos_locations WHERE location_code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT location_code FROM copos_locations WHERE location_code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Location ${code} already exists.`, 409);
     const rev = await nextCoposRev(env);
-    await env.DB.prepare(
+    await env.COPOS_DB.prepare(
       "INSERT INTO copos_locations(location_code, description, linear_feet, updated_at, rev) VALUES(?,?,?,?,?)"
     ).bind(code, desc, feet, now, rev).run();
     await logActivity(env, auth, "copos-add-location", { target: code, detail: `added location ${code}` });
-    const row = await env.DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(code).first();
+    const row = await env.COPOS_DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(code).first();
     return json({ ok: true, created: true, location: row }, 201);
   }
   if (code !== existing.location_code) {
-    const dup = await env.DB.prepare("SELECT location_code FROM copos_locations WHERE location_code = ?").bind(code).first();
+    const dup = await env.COPOS_DB.prepare("SELECT location_code FROM copos_locations WHERE location_code = ?").bind(code).first();
     if (dup) return apiError("duplicate", `Location ${code} already exists.`, 409);
   }
   const rev = await nextCoposRev(env);
   if (code !== existing.location_code) {
-    await env.DB.batch([
-      env.DB.prepare(
+    await env.COPOS_DB.batch([
+      env.COPOS_DB.prepare(
         "UPDATE copos_locations SET location_code=?, description=?, linear_feet=?, updated_at=?, rev=? WHERE location_code=?"
       ).bind(code, desc, feet, now, rev, existing.location_code),
-      env.DB.prepare("UPDATE copos_items SET location = ? WHERE location = ?").bind(code, existing.location_code),
+      env.COPOS_DB.prepare("UPDATE copos_items SET location = ? WHERE location = ?").bind(code, existing.location_code),
     ]);
   } else {
-    await env.DB.prepare(
+    await env.COPOS_DB.prepare(
       "UPDATE copos_locations SET description=?, linear_feet=?, updated_at=?, rev=? WHERE location_code=?"
     ).bind(desc, feet, now, rev, code).run();
   }
   await logActivity(env, auth, "copos-edit-location", { target: code, detail: `saved location ${code}` });
-  const row = await env.DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(code).first();
+  const row = await env.COPOS_DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(code).first();
   return json({ ok: true, created: false, location: row });
 }
 
 export async function handleSimLocationDelete(env, auth, code) {
   if (!canAdmin(auth)) return apiError("forbidden", "Admin permission is required to delete locations.", 403);
   const key = cleanText(code);
-  const row = await env.DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(key).first();
+  const row = await env.COPOS_DB.prepare("SELECT * FROM copos_locations WHERE location_code = ?").bind(key).first();
   if (!row) return apiError("not_found", `Location ${key} not found.`, 404);
-  const used = await env.DB.prepare("SELECT COUNT(*) AS n FROM copos_items WHERE location = ?").bind(key).first();
+  const used = await env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_items WHERE location = ?").bind(key).first();
   if (Number(used?.n || 0) > 0) {
     return apiError("conflict", `Location ${key} is used by ${Number(used.n)} item(s) — clear those items first.`, 409);
   }
-  const result = await env.DB.prepare("DELETE FROM copos_locations WHERE location_code = ?").bind(key).run();
+  const result = await env.COPOS_DB.prepare("DELETE FROM copos_locations WHERE location_code = ?").bind(key).run();
   if (Number(result?.meta?.changes || 0) < 1) return apiError("not_found", `Location ${key} not found.`, 404);
   const rev = await nextCoposRev(env);
   await logActivity(env, auth, "copos-delete-location", { target: key, detail: `deleted location ${key}` });
@@ -587,8 +587,8 @@ export async function handleSimMetaSave(request, env, auth) {
   }
   if (!Object.keys(updates).length) return apiError("bad_input", "Nothing to update.", 400);
   const stmts = Object.entries(updates).map(([key, val]) =>
-    env.DB.prepare("INSERT INTO copos_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, val));
-  await env.DB.batch(stmts);
+    env.COPOS_DB.prepare("INSERT INTO copos_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(key, val));
+  await env.COPOS_DB.batch(stmts);
   await logActivity(env, auth, "copos-settings", { target: "meta", detail: `updated ${Object.keys(updates).join(", ")}` });
   return json({ ok: true, meta: await getCoposMeta(env) });
 }
@@ -609,10 +609,10 @@ export async function handleSimCount(request, env, auth) {
     : todayInTZ(env.STORE_TZ || "America/New_York").slice(0, 7);
   const now = nowIso();
   const rev = await nextCoposRev(env);
-  await env.DB.batch([
-    env.DB.prepare("UPDATE copos_items SET qty_on_hand = ?, updated_at = ?, rev = ? WHERE code = ?")
+  await env.COPOS_DB.batch([
+    env.COPOS_DB.prepare("UPDATE copos_items SET qty_on_hand = ?, updated_at = ?, rev = ? WHERE code = ?")
       .bind(qty, now, rev, row.code),
-    env.DB.prepare(
+    env.COPOS_DB.prepare(
       `INSERT INTO copos_counts(count_month, code, qty, description, imported_at)
        VALUES(?,?,?,?,?) ON CONFLICT(count_month, code) DO UPDATE SET qty = excluded.qty,
          description = excluded.description, imported_at = excluded.imported_at`
@@ -628,8 +628,8 @@ export async function handleSimCountsList(env, url) {
     ? "SELECT * FROM copos_counts WHERE count_month = ? ORDER BY imported_at DESC, code LIMIT 500"
     : "SELECT * FROM copos_counts ORDER BY imported_at DESC, code LIMIT 500";
   const res = month
-    ? await env.DB.prepare(sql).bind(month).all()
-    : await env.DB.prepare(sql).all();
+    ? await env.COPOS_DB.prepare(sql).bind(month).all()
+    : await env.COPOS_DB.prepare(sql).all();
   return json({ month, counts: res.results || [] });
 }
 
@@ -698,7 +698,7 @@ export async function handleSimSale(request, env, auth) {
   }
   let txnNo = 0;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const maxRow = await env.DB.prepare(
+    const maxRow = await env.COPOS_DB.prepare(
       "SELECT COALESCE(MAX(txn_no), 0) AS m FROM copos_sales_headers WHERE txn_type = ? AND sale_date = ?"
     ).bind(txnType, saleDate).first();
     txnNo = Number(maxRow?.m || 0) + 1;
@@ -722,7 +722,7 @@ export async function handleSimSale(request, env, auth) {
     const netSale = round2(totalSale - totalTax);
     const grossProfit = round2(netSale - totalCogs);
     const itemsCount = Math.round(units);
-    const headerStmt = env.DB.prepare(
+    const headerStmt = env.COPOS_DB.prepare(
       `INSERT INTO copos_sales_headers(txn_type, sale_date, txn_no, register_no, cashier, member_no,
          member_internal, gross_sale, total_discount, total_sale, sales_tax, net_sale, items_count,
          cogs, gross_profit, void_flag, tender, sale_time, return_method, seconds_to_ring, created_at)
@@ -732,7 +732,7 @@ export async function handleSimSale(request, env, auth) {
       grossSale, totalDiscount, totalSale, round2(totalTax), netSale, itemsCount, round2(totalCogs),
       grossProfit, "", tender, now.slice(11, 19), txnType === "R" ? 1 : null, 0, now
     );
-    const lineStmts = computed.map((c) => env.DB.prepare(
+    const lineStmts = computed.map((c) => env.COPOS_DB.prepare(
       `INSERT INTO copos_sales_lines(txn_type, sale_date, txn_no, line_no, register_no, item_code,
          item_int, qty, price_used, base_price, extension, sales_tax, cogs, gross_profit, discount,
          sale_indicator, department, category_code, food_item, random_weight, units_of_sale)
@@ -744,7 +744,7 @@ export async function handleSimSale(request, env, auth) {
       c.item.food_item || "Y", c.item.random_weight || "N", c.item.item_units || "EA"
     ));
     try {
-      await env.DB.batch([headerStmt, ...lineStmts]);
+      await env.COPOS_DB.batch([headerStmt, ...lineStmts]);
     } catch (err) {
       const msg = String(err?.message || err || "");
       const retryable = /UNIQUE constraint failed|copos_sales_headers|SQLITE_BUSY|database is locked/i.test(msg);
@@ -806,7 +806,7 @@ export async function handleSimReport(env, url) {
         rows: [],
       });
     }
-    const row = await env.DB.prepare(
+    const row = await env.COPOS_DB.prepare(
       `SELECT COUNT(*) AS items,
               SUM(CASE WHEN active = 'N' THEN 1 ELSE 0 END) AS inactive,
               SUM(CASE WHEN qty_on_hand IS NOT NULL THEN 1 ELSE 0 END) AS tracked,
@@ -816,7 +816,7 @@ export async function handleSimReport(env, url) {
               SUM(CASE WHEN qty_on_hand IS NOT NULL THEN COALESCE(qty_on_hand,0) * COALESCE(unit_srp,0) ELSE 0 END) AS retail_value
          FROM copos_items`
     ).first();
-    const cats = await env.DB.prepare("SELECT COUNT(*) AS n FROM copos_categories").first();
+    const cats = await env.COPOS_DB.prepare("SELECT COUNT(*) AS n FROM copos_categories").first();
     const items = Number(row?.items || 0);
     return json({
       kind, source, from, to,
@@ -831,7 +831,7 @@ export async function handleSimReport(env, url) {
     });
   }
   if (kind === "recap") {
-    const res = await env.DB.prepare(
+    const res = await env.COPOS_DB.prepare(
       `SELECT sale_date,
               SUM(CASE WHEN txn_type = 'S' THEN 1 ELSE 0 END) AS sales_count,
               SUM(CASE WHEN txn_type = 'R' THEN 1 ELSE 0 END) AS returns_count,
@@ -873,7 +873,7 @@ export async function handleSimReport(env, url) {
     return json({ kind, source, from, to, rows, totals });
   }
   if (kind === "dept") {
-    const res = await env.DB.prepare(
+    const res = await env.COPOS_DB.prepare(
       `SELECT COALESCE(l.department,'') AS department,
               SUM(CASE WHEN l.txn_type='S' THEN l.qty ELSE -l.qty END) AS qty,
               SUM(CASE WHEN l.txn_type='S' THEN l.extension - l.discount ELSE -(l.extension - l.discount) END) AS extension,
@@ -893,7 +893,7 @@ export async function handleSimReport(env, url) {
     return json({ kind, source, from, to, rows });
   }
   if (kind === "top") {
-    const res = await env.DB.prepare(
+    const res = await env.COPOS_DB.prepare(
       `SELECT l.item_code, COALESCE(i.description,'') AS description,
               SUM(CASE WHEN l.txn_type='S' THEN l.qty ELSE -l.qty END) AS qty,
               SUM(CASE WHEN l.txn_type='S' THEN l.extension - l.discount ELSE -(l.extension - l.discount) END) AS extension
@@ -966,9 +966,9 @@ export async function handleSimExport(request, env, url, auth) {
     itemsRows = app.items;
     categoryRows = app.categories;
   } else {
-    const res = await env.DB.prepare("SELECT * FROM copos_items ORDER BY code COLLATE NOCASE").all();
+    const res = await env.COPOS_DB.prepare("SELECT * FROM copos_items ORDER BY code COLLATE NOCASE").all();
     itemsRows = res.results || [];
-    const cr = await env.DB.prepare("SELECT * FROM copos_categories ORDER BY code COLLATE NOCASE").all();
+    const cr = await env.COPOS_DB.prepare("SELECT * FROM copos_categories ORDER BY code COLLATE NOCASE").all();
     categoryRows = cr.results || [];
   }
   let text = "";
@@ -1060,15 +1060,15 @@ export async function handleSimImportRows(request, env, auth) {
   const existing = new Set();
   for (let i = 0; i < codes.length; i += 80) {
     const chunk = codes.slice(i, i + 80);
-    const rs = await env.DB.prepare(
+    const rs = await env.COPOS_DB.prepare(
       `SELECT code FROM copos_items WHERE code IN (${chunk.map(() => "?").join(",")})`
     ).bind(...chunk).all();
     for (const r of rs.results || []) existing.add(r.code);
   }
-  const catRes = await env.DB.prepare("SELECT code FROM copos_categories").all();
+  const catRes = await env.COPOS_DB.prepare("SELECT code FROM copos_categories").all();
   const existingCats = new Set((catRes.results || []).map((r) => r.code));
-  const maxIntRow = await env.DB.prepare("SELECT COALESCE(MAX(item_int), 0) AS m FROM copos_items").first();
-  const maxCatRow = await env.DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
+  const maxIntRow = await env.COPOS_DB.prepare("SELECT COALESCE(MAX(item_int), 0) AS m FROM copos_items").first();
+  const maxCatRow = await env.COPOS_DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
   let nextInt = Number(maxIntRow?.m || 0) + 1;
   let nextCatInt = Math.max(Number(meta.next_category_int || 1) || 1, Number(maxCatRow?.m || 0) + 1);
   const statements = [];
@@ -1098,7 +1098,7 @@ export async function handleSimImportRows(request, env, auth) {
       if (!keys.length) { skipped += 1; continue; }
       const sets = keys.map((k) => `${k} = ?`).join(", ");
       statements.push(
-        env.DB.prepare(`UPDATE copos_items SET ${sets}, updated_at = ?, rev = ? WHERE code = ?`)
+        env.COPOS_DB.prepare(`UPDATE copos_items SET ${sets}, updated_at = ?, rev = ? WHERE code = ?`)
           .bind(...Object.values(fields), now, rev, code)
       );
       updated += 1;
@@ -1125,7 +1125,7 @@ export async function handleSimImportRows(request, env, auth) {
       const cols = ["code", ...SIM_ITEM_COLS, "created_at", "updated_at", "rev"];
       const params = [code, ...SIM_ITEM_COLS.map((k) => vals[k] ?? (NUM_FIELDS.has(k) ? null : "")), now, now, rev];
       statements.push(
-        env.DB.prepare(`INSERT INTO copos_items(${cols.join(", ")}) VALUES(${cols.map(() => "?").join(", ")})`)
+        env.COPOS_DB.prepare(`INSERT INTO copos_items(${cols.join(", ")}) VALUES(${cols.map(() => "?").join(", ")})`)
           .bind(...params)
       );
       existing.add(code);
@@ -1134,7 +1134,7 @@ export async function handleSimImportRows(request, env, auth) {
     const cat = cleanText(rec.category_code ?? "");
     if (autoCats && cat && !existingCats.has(cat)) {
       existingCats.add(cat);
-      statements.push(env.DB.prepare(
+      statements.push(env.COPOS_DB.prepare(
         `INSERT OR IGNORE INTO copos_categories(code, description, food_item, random_weight, margin, category_int, updated_at, rev)
          VALUES(?,?,?,?,?,?,?,?)`
       ).bind(cat, "", "Y", "N", null, nextCatInt, now, rev));
@@ -1142,11 +1142,11 @@ export async function handleSimImportRows(request, env, auth) {
       categoriesAdded += 1;
     }
   }
-  statements.push(env.DB.prepare(
+  statements.push(env.COPOS_DB.prepare(
     "INSERT INTO copos_meta(key, value) VALUES('next_category_int', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
   ).bind(String(nextCatInt)));
   for (let i = 0; i < statements.length; i += SIM_DB_BATCH) {
-    await env.DB.batch(statements.slice(i, i + SIM_DB_BATCH));
+    await env.COPOS_DB.batch(statements.slice(i, i + SIM_DB_BATCH));
   }
   await logActivity(env, auth, "copos-import-items", {
     target: "copos_items",
@@ -1165,9 +1165,9 @@ export async function handleSimImportCategories(request, env, auth) {
   if (body.rows.length > 500) return apiError("bad_input", "Too many categories in one batch.", 400);
   const now = nowIso();
   const rev = await nextCoposRev(env);
-  const maxRow = await env.DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
+  const maxRow = await env.COPOS_DB.prepare("SELECT COALESCE(MAX(category_int), 0) AS m FROM copos_categories").first();
   let nextInt = Number(maxRow?.m || 0) + 1;
-  const existing = new Set(((await env.DB.prepare("SELECT code FROM copos_categories").all()).results || []).map((r) => r.code));
+  const existing = new Set(((await env.COPOS_DB.prepare("SELECT code FROM copos_categories").all()).results || []).map((r) => r.code));
   const stmts = [];
   let added = 0, updated = 0, skipped = 0;
   for (const raw of body.rows) {
@@ -1178,22 +1178,22 @@ export async function handleSimImportCategories(request, env, auth) {
     const rw = yn(raw.random_weight ?? "N", "N");
     const margin = parseNumber(raw.margin);
     if (existing.has(code)) {
-      stmts.push(env.DB.prepare(
+      stmts.push(env.COPOS_DB.prepare(
         "UPDATE copos_categories SET description=?, food_item=?, random_weight=?, margin=?, updated_at=?, rev=? WHERE code=?"
       ).bind(desc, food, rw, margin, now, rev, code));
       updated += 1;
     } else {
-      stmts.push(env.DB.prepare(
+      stmts.push(env.COPOS_DB.prepare(
         `INSERT INTO copos_categories(code, description, food_item, random_weight, margin, category_int, updated_at, rev)
          VALUES(?,?,?,?,?,?,?,?)`
       ).bind(code, desc, food, rw, margin, nextInt, now, rev));
       existing.add(code); nextInt += 1; added += 1;
     }
   }
-  stmts.push(env.DB.prepare(
+  stmts.push(env.COPOS_DB.prepare(
     "INSERT INTO copos_meta(key, value) VALUES('next_category_int', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
   ).bind(String(nextInt)));
-  for (let i = 0; i < stmts.length; i += SIM_DB_BATCH) await env.DB.batch(stmts.slice(i, i + SIM_DB_BATCH));
+  for (let i = 0; i < stmts.length; i += SIM_DB_BATCH) await env.COPOS_DB.batch(stmts.slice(i, i + SIM_DB_BATCH));
   await logActivity(env, auth, "copos-import-categories", { target: "copos_categories", detail: `imported ${added + updated} categories (${added} new)` });
   return json({ ok: true, parsed: body.rows.length, added, updated, skipped, rev });
 }
@@ -1224,14 +1224,14 @@ export async function handleSimImportCounts(request, env, auth) {
   const rev = updated > 0 ? await nextCoposRev(env) : null;
   const dbStmts = [];
   for (const { row, qty } of stmts) {
-    dbStmts.push(env.DB.prepare("UPDATE copos_items SET qty_on_hand=?, updated_at=?, rev=? WHERE code=?")
+    dbStmts.push(env.COPOS_DB.prepare("UPDATE copos_items SET qty_on_hand=?, updated_at=?, rev=? WHERE code=?")
       .bind(qty, now, rev, row.code));
-    dbStmts.push(env.DB.prepare(
+    dbStmts.push(env.COPOS_DB.prepare(
       `INSERT INTO copos_counts(count_month, code, qty, description, imported_at) VALUES(?,?,?,?,?)
        ON CONFLICT(count_month, code) DO UPDATE SET qty=excluded.qty, description=excluded.description, imported_at=excluded.imported_at`
     ).bind(month, row.code, qty, row.description || "", now));
   }
-  for (let i = 0; i < dbStmts.length; i += SIM_DB_BATCH) await env.DB.batch(dbStmts.slice(i, i + SIM_DB_BATCH));
+  for (let i = 0; i < dbStmts.length; i += SIM_DB_BATCH) await env.COPOS_DB.batch(dbStmts.slice(i, i + SIM_DB_BATCH));
   await logActivity(env, auth, "copos-import-counts", { target: month, detail: `counts import: updated ${updated}, not found ${notFound}` });
   return json({ ok: true, month, parsed: body.rows.length, updated, not_found: notFound, skipped, rev });
 }

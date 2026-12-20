@@ -26,3 +26,9 @@ DAILY_EMAIL_SUBJECT_PREFIX = "Spoilage report"
 binding = "DB"
 database_name = "spoilage-tracker-db"
 database_id = "5d68aa82-4898-4602-b3bc-75173038399a"
+
+# Dedicated CoPOS simulator/bridge database — completely separate from inventory/spoilage.
+[[d1_databases]]
+binding = "COPOS_DB"
+database_name = "copos-tracker-db"
+database_id = "52a96d31-d9df-4a65-be2d-f93a523d2019"

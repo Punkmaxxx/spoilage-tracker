@@ -102,16 +102,26 @@
     <section id="importPanel" class="tab-panel hidden">
       <div class="card panel-card">
         <div class="panel-title"><h2>1. Choose a CoPOS file</h2></div>
-        <p class="hint">Auto-detects CoPOS 4.1 Item Database <strong>.xlsx</strong> (browser parses it locally), <code>ITEMS###.TXT</code> template, <code>IPTMP###.TXT</code> pricing, <code>ITMCAT.TXT</code> categories, and <code>INYYYYMM.TXT</code> counts. Nothing is written until you preview and apply.</p>
+        <p class="hint">Auto-detects CoPOS 4.1 Item Database <strong>.xlsx</strong> (browser parses it locally), <code>ITEMS###.TXT</code> template, <code>IPTMP###.TXT</code> pricing, <code>ITMCAT.TXT</code> categories (staged as category reference for item imports), <code>INYYYYMM.TXT</code> counts, and <code>SA######.TXT</code>/movement/<code>txMMDDYY.TXT</code> TLOG files for summaries. Nothing is written until you preview and apply.</p>
         <div class="file-row">
           <input id="importFile" type="file" accept=".TXT,.txt,.TSV,.tsv,.xlsx,.xlsm">
           <span id="fileInfo" class="hint">No file selected.</span>
         </div>
         <div id="importFileSummary" class="summary-grid"></div>
       </div>
+      <div class="card panel-card" id="importScopeCard">
+        <div class="panel-title"><h2>2. Databases to update</h2></div>
+        <p class="hint">Only checked inventory databases are matched and updated by item or count imports. This is the same selection used by Export → CoPOS; new items go to the target database chosen below. Uncheck databases you do not want touched.</p>
+        <div id="importDbPicker" class="db-picker"></div>
+        <div class="options-row">
+          <button id="importDbAllBtn" class="btn small" type="button">Select all databases</button>
+          <span class="hint">Single-database imports update only that database.</span>
+        </div>
+      </div>
+
 
       <div id="itemsImportOptions" class="card panel-card hidden">
-        <div class="panel-title"><h2>2. Fields &amp; safety options</h2></div>
+        <div class="panel-title"><h2>3. Fields &amp; safety options</h2></div>
         <div class="field-checks" id="fieldChecks">
           <label class="check-label"><input type="checkbox" data-field="title" checked> Title</label>
           <label class="check-label"><input type="checkbox" data-field="brand" checked> Brand</label>
@@ -147,7 +157,7 @@
       </div>
 
       <div id="countsImportOptions" class="card panel-card hidden">
-        <div class="panel-title"><h2>2. Apply inventory counts</h2></div>
+        <div class="panel-title"><h2>3. Apply inventory counts</h2></div>
         <p class="hint">Sets matched cloud inventory quantities to the counted values, preserving each row's shelf/back-stock split (back stock preserved up to counted qty, remainder to shelf). Unknown codes are listed and skipped; no new products are created.</p>
         <div class="options-row">
           <button id="previewCountsBtn" class="btn primary" type="button">Compare counts</button>

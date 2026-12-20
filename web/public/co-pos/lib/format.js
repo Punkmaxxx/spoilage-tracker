@@ -67,6 +67,22 @@ export const LOCATION_COLUMNS = [
   ["code", "Location Code"], ["description", "Description"], ["linear_feet", "Linear Feet"],
 ];
 
+export const MOVEMENT_COLUMNS = [
+  ["code", "Item Code"], ["description", "Description"], ["department", "Department"],
+  ["category", "Category"], ["brand", "Brand"], ["vendor", "Vendor"], ["cost", "Cost"],
+  ["srp", "SRP"], ["cogs", "COGS"], ["gross_profit", "Gross Profit"],
+  ["achieved_margin", "Achieved Margin"], ["applied_margin", "Applied Margin"],
+  ["date_added", "Date Added"], ["date_last_sold", "Date Last Sold"],
+  ["sold_6mo", "Sold last 6 months"], ["sold_3mo", "Sold last 3 months"],
+  ["sold_30d", "Sold last 30 days"], ["inactive", "Inactive"],
+];
+export const TLOG_LAYOUTS = {
+  SH: ["txn_type", "record_type", "sale_date", "sale_no", "gross_sale", "voided", "total_discount", "basic_member_discount", "worker_member_discount", "senior_discount", "employee_discount", "other_discount", "total_coupons", "manufacturer_coupons", "store_coupons", "total_sale", "sales_tax_total", "sales_tax_high", "sales_tax_low", "net_sale", "taxable_sales", "taxable_high", "taxable_low", "cash_paid_in", "cash_back", "check_paid_in", "credit_card_paid_in", "gift_cert_paid_in", "ebt_paid_in", "fees_paid_in", "charged_to_iou", "sale_time", "items_in_sale", "seconds_to_ring", "register_session", "cashier", "register_no", "member_no", "member_internal", "check_no", "gift_cert_purchased", "deposits_paid_in", "deposits_paid_out", "credit_card_code", "credit_card_internal", "amount_charged_cc", "non_member_surcharge", "iou_paid", "iou_written_off", "iou_credit", "pct_basic_member_discount", "pct_senior_discount", "pct_worker_discount", "pct_employee_discount", "pct_other_discount", "reserved_56", "uncollected_sales_tax", "total_if_tax_collected", "total_if_low_tax", "total_if_high_tax", "tax_exempt_entity", "iou_repaid", "iou_repaid_pointer", "equity_paid_in", "equity_paid_date", "reserved_66", "base_payment", "repeating_fee", "equity_segment", "non_equity_segment", "member_join_flag", "member_join_cashier", "savings_on_sale_items", "special_order_deposit_used", "customer_internal", "special_ordered_items", "cogs", "gross_profit", "void_flag", "voided_by", "special_order_deposit_later", "zip_code", "periodic_discount", "periodic_discount_type", "donated_discount", "donated_discount_bucket", "wic_paid_in", "wic_coupons", "patronage_accrued", "donations_paid", "special_order_balance_used", "special_order_deposit_collected", "special_order_deposit_returned", "bag_charges", "rerun_from_void", "paper_gift_cert_code", "import_flag", "consignee_reimburse", "attached_member_internal", "variable_day_member_flag", "fixed_one_time_discount", "storewide_coupon", "storewide_coupon_type", "delivery_charge"],
+  SL: ["txn_type", "record_type", "sale_date", "sale_no", "item_code", "item_internal", "units_of_sale", "department", "category_code", "category_internal", "food_item", "random_weight", "base_price", "price_used", "sale_indicator", "qty_sold", "extension", "sales_tax", "low_rate_tax_ind", "item_coupon_amount", "coupon_type", "variable_coupon_amount", "special_order_no", "special_order_items_received", "special_order_contract_price", "cogs", "gross_profit", "price_override", "price_increment", "bottle_deposit_increment", "wic_coupon_amount", "qty_pack", "singles_price", "line_discount_suppression", "sales_tax_adjustment", "price_overwritten_units"],
+  RH: ["txn_type", "record_type", "return_date", "return_no", "gross_return", "total_return", "sales_tax_total", "sales_tax_high", "sales_tax_low", "net_return", "register_no", "return_time", "cashier", "returned_items", "basic_member_discount", "senior_discount", "worker_discount", "employee_discount", "other_discount", "member_no", "member_internal", "return_method_code", "credit_card_code", "credit_card_internal", "non_member_surcharge", "total_bottle_deposits", "pct_total_discount", "pct_senior_discount", "pct_worker_discount", "pct_employee_discount", "store_credit_pointer", "non_member_name", "non_member_phone", "return_method_unused", "tax_exempt_member", "taxable_returns_total", "taxable_returns_high", "taxable_returns_low", "customer_internal", "consignor_payout"],
+  RL: ["txn_type", "record_type", "return_date", "return_no", "item_code", "item_internal", "item_units", "department", "category_code", "category_internal", "food_item", "random_weight", "price_used", "sale_indicator", "qty_returned", "extension", "sales_tax", "item_bad", "gross_return", "bottle_deposits", "cogs", "random_weight_uom"],
+};
+
 export const ITEM_DEFAULTS = {
   department: "1", item_units: "EA", food_item: "Y", random_weight: "N",
   ebt_eligible: "Y", discountable: "Y", taxable: "N", shelf_tags: "Y", hotlist: "N",
@@ -534,6 +550,64 @@ export function parseCountsText(text) {
     if (r) out.push(r);
   }
   return out;
+}
+
+export function parseSaleFileText(text) {
+  return parseTableText(text, SALE_FILE_COLUMNS).filter((r) => cleanText(r.code) || cleanText(r.description)).map((r) => ({
+    code: cleanText(r.code).replace(/^'/, ""), vendor_sku: cleanText(r.vendor_sku),
+    description: cleanText(r.description), qty_case: parseNumber(r.qty_case),
+    starts_on: cleanText(r.starts_on), ends_on: cleanText(r.ends_on),
+    sale_cost: parseNumber(r.sale_cost), sale_unit: cleanText(r.sale_unit),
+    sale_price: parseNumber(r.sale_price),
+  }));
+}
+
+export function parseMovementText(text) {
+  return parseTableText(text, MOVEMENT_COLUMNS, 16).filter((r) => cleanText(r.code)).map((r) => ({
+    code: cleanText(r.code).replace(/^'/, ""), description: cleanText(r.description),
+    department: cleanText(r.department), category: cleanText(r.category),
+    brand: cleanText(r.brand), vendor: cleanText(r.vendor),
+    cost: parseNumber(r.cost), srp: parseNumber(r.srp), cogs: parseNumber(r.cogs),
+    gross_profit: parseNumber(r.gross_profit), achieved_margin: parseNumber(r.achieved_margin),
+    applied_margin: parseNumber(r.applied_margin), date_added: cleanText(r.date_added),
+    date_last_sold: cleanText(r.date_last_sold), sold_6mo: parseNumber(r.sold_6mo),
+    sold_3mo: parseNumber(r.sold_3mo), sold_30d: parseNumber(r.sold_30d),
+    inactive: cleanText(r.inactive),
+  }));
+}
+
+export function parseTlogText(text) {
+  const txns = [];
+  const byKey = new Map();
+  const lines = String(text ?? "").replace(/^\ufeff/, "").split(/\r?\n/);
+  for (let lineno = 0; lineno < lines.length; lineno += 1) {
+    const raw = lines[lineno];
+    if (!raw.trim()) continue;
+    const cells = raw.replace(/\r$/, "").split("\t").map((c) => c.trim());
+    if (cells.length < 2 || !["S", "R"].includes(cells[0]) || !["H", "L"].includes(cells[1])) continue;
+    const ttype = cells[0], rec = cells[1];
+    const names = TLOG_LAYOUTS[`${ttype}${rec}`] || [];
+    if (!names.length) continue;
+    const rd = {};
+    for (let i = 0; i < names.length; i += 1) rd[names[i]] = cells[i] ?? "";
+    rd._raw_fields = cells.length; rd._line = lineno + 1;
+    const dateKey = ttype === "S" ? "sale_date" : "return_date";
+    const noKey = ttype === "S" ? "sale_no" : "return_no";
+    const key = `${ttype}|${cleanText(rd[dateKey])}|${cleanText(rd[noKey])}`;
+    if (rec === "H") {
+      const current = { txn_type: ttype, header: rd, lines: [] };
+      txns.push(current);
+      byKey.set(key, current);
+    } else {
+      let current = byKey.get(key);
+      if (!current) {
+        current = { txn_type: ttype, header: null, lines: [], _orphan: true };
+        txns.push(current); byKey.set(key, current);
+      }
+      current.lines.push(rd);
+    }
+  }
+  return txns;
 }
 
 export function detectTextKind(fileName, text) {

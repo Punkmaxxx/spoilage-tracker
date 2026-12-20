@@ -93,6 +93,26 @@ export function resolveFieldSelection(values) {
   return [...selected].sort();
 }
 
+export function dbSlugFilter(dbSlugs) {
+  if (dbSlugs === null || dbSlugs === undefined) return null;
+  const arr = Array.isArray(dbSlugs) ? dbSlugs : [dbSlugs];
+  const set = new Set(arr.map((x) => cleanText(x)).filter(Boolean));
+  return set.size ? set : null;
+}
+
+export function filterCatalogByDbs(catalogNorm, dbSlugs) {
+  const allow = dbSlugFilter(dbSlugs);
+  if (!allow) return catalogNorm;
+  const products = (catalogNorm.products || []).filter((p) =>
+    allow.has(cleanText(p.db_slug || p.source_slug)));
+  return {
+    ...catalogNorm,
+    products,
+    databases: (catalogNorm.databases || []).filter((d) => allow.has(cleanText(d.slug))),
+    categories: catalogNorm.categories,
+  };
+}
+
 export function fieldSelectionLabel(selection) {
   if (selection === null || selection === undefined) return "all fields";
   return selection.map((k) => FIELD_SPECS[k]?.label || k).join(", ");
@@ -319,7 +339,7 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
   const selectedFields = resolveFieldSelection(options.fields);
   const mapping = options.mapping || {};
   const targetLabel = options.target_label || mapping.target_label || "copos-import";
-  const catalogNorm = normalizeCatalog(catalog);
+  const catalogNorm = filterCatalogByDbs(normalizeCatalog(catalog), options.db_slugs);
   const revCats = reverseCategoryMap(mapping);
   const categoriesByCode = options.categories_by_code || {};
   const localByKey = new Map();
@@ -405,8 +425,9 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
   };
 }
 
-export function compareCounts(countRows, catalog) {
-  const norm = normalizeCatalog(catalog);
+export function compareCounts(countRows, catalog, dbScope = null) {
+  const dbSlugs = Array.isArray(dbScope) ? dbScope : (dbScope && dbScope.db_slugs) || null;
+  const norm = filterCatalogByDbs(normalizeCatalog(catalog), dbSlugs);
   const byKey = new Map();
   for (const p of norm.products) {
     const key = p.canonical_key || canonicalCode(p.upc);
@@ -455,26 +476,31 @@ export function tlogSummary(txns, catalog) {
   const top = new Map();
   let gross = 0, tax = 0, net = 0, cogs = 0, profit = 0, itemsCount = 0, lines = 0;
   const unmatched = new Set();
+  let salesCount = 0, returnCount = 0;
   for (const t of txns || []) {
-    gross += Number(t.gross_sale || 0);
-    tax += Number(t.sales_tax || 0);
-    net += Number(t.net_sale || 0);
-    cogs += Number(t.cogs || 0);
-    profit += Number(t.gross_profit || 0);
-    itemsCount += Number(t.items_count || 0);
+    const h = t.header || t;
+    const sign = t.txn_type === "R" ? -1 : 1;
+    if (sign > 0) salesCount += 1; else returnCount += 1;
+    gross += sign * Number(h.gross_sale || h.gross_return || 0);
+    tax += sign * Number(h.sales_tax_total || h.sales_tax || 0);
+    net += sign * Number(h.net_sale || h.net_return || 0);
+    cogs += sign * Number(h.cogs || 0);
+    profit += sign * Number(h.gross_profit || 0);
+    itemsCount += Number(h.items_in_sale ?? h.returned_items ?? 0) || 0;
     for (const l of t.lines || []) {
       lines += 1;
-      const code = cleanText(l.item_code);
+      const code = cleanText(l.item_code).replace(/^'/, "");
       if (code && !keys.has(canonicalCode(code))) unmatched.add(code);
       const key = code || "(unknown)";
       const cur = top.get(key) || { code, quantity: 0, extension: 0 };
-      cur.quantity += Number(l.qty || 0);
-      cur.extension += Number(l.extension || 0);
+      const lineQty = Number(l.qty_sold ?? l.qty_returned ?? l.qty ?? 0) || 0;
+      cur.quantity += sign * Math.abs(lineQty);
+      cur.extension += sign * (Number(l.extension || 0) || 0);
       top.set(key, cur);
     }
   }
   return {
-    transactions: (txns || []).length,
+    transactions: (txns || []).length, sales_count: salesCount, return_count: returnCount,
     gross_sale: Math.round(gross * 100) / 100,
     sales_tax: Math.round(tax * 100) / 100,
     net_sale: Math.round(net * 100) / 100,

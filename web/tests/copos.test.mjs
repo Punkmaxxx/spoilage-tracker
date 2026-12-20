@@ -338,3 +338,83 @@ test("vendor-only and cost-only plans isolate matching conflicts and new-item fi
   assert.equal(cNew.fill.vendor, undefined);
   assert.equal(cNew.fill.srp, undefined);
 });
+
+test("buildImportPlan and compareCounts restrict matching to selected database slugs", () => {
+  const catalog = makeCatalog();
+  const coposItems = plan.parseCoposItemsFromRows([
+    { code: "012000161001", description: "Cheerios", unit_srp: "6.49", qty_on_hand: "9" },
+  ]);
+  const aOnly = plan.buildImportPlan(coposItems, catalog, { fields: ["price"], db_slugs: ["a"], target_label: "A" });
+  assert.equal(aOnly.local_rows, 3);
+  const am = aOnly.entries.find((e) => e.status === "matched");
+  assert.equal(am.local.db_slug, "a");
+  assert.equal(am.local.db, "A");
+  const bOnly = plan.buildImportPlan(coposItems, catalog, { fields: ["price"], db_slugs: ["b"], target_label: "A" });
+  assert.equal(bOnly.local_rows, 2);
+  const bm = bOnly.entries.find((e) => e.status === "matched");
+  assert.equal(bm.local.db_slug, "b");
+  assert.equal(bm.local.db, "B");
+  const countsA = plan.compareCounts([{ code: "012000161001", quantity: 8 }], catalog, { db_slugs: ["a"] });
+  const hitA = countsA.entries.find((e) => e.matched);
+  assert.equal(hitA.db_slug, "a");
+  assert.equal(hitA.current_qty, 10);
+  const countsB = plan.compareCounts([{ code: "012000161001", quantity: 8 }], catalog, ["b"]);
+  const hitB = countsB.entries.find((e) => e.matched);
+  assert.equal(hitB.db_slug, "b");
+  assert.equal(hitB.current_qty, 0);
+});
+
+test("sale, movement, and TLOG parsers produce bridge summaries", () => {
+  const saleText = [
+    fmt.SALE_FILE_COLUMNS.map(([, label]) => label).join("\t"),
+    ["012000161001", "", "Cheerios", "12", "01/01/26", "01/31/26", "2.50", "EA", "3.99", ""].join("\t"),
+  ].join("\n");
+  const sales = fmt.parseSaleFileText(saleText);
+  assert.equal(sales.length, 1);
+  assert.equal(sales[0].code, "012000161001");
+  assert.equal(sales[0].sale_price, 3.99);
+
+  const moveText = [
+    fmt.MOVEMENT_COLUMNS.map(([, label]) => label).join("\t"),
+    ["012000161001", "Cheerios", "1", "BREAKFAST CEREAL", "General Mills", "UNFI", "3.25", "5.99", "3.25", "2.74", "45.7", "35.0", "01/01/26", "01/20/26", "40", "20", "8", "N"].join("\t"),
+  ].join("\n");
+  const moves = fmt.parseMovementText(moveText);
+  assert.equal(moves.length, 1);
+  assert.equal(moves[0].vendor, "UNFI");
+  assert.equal(moves[0].sold_30d, 8);
+
+  function rec(t, r, vals) {
+    const layout = fmt.TLOG_LAYOUTS[`${t}${r}`];
+    return layout.map((name) => vals[name] ?? "").join("\t");
+  }
+  const tlog = [
+    rec("S", "H", { txn_type: "S", record_type: "H", sale_date: "01/20/26", sale_no: "100", gross_sale: "10.00", sales_tax_total: "0.80", net_sale: "10.00", items_in_sale: "2" }),
+    rec("S", "L", { txn_type: "S", record_type: "L", sale_date: "01/20/26", sale_no: "100", item_code: "012000161001", qty_sold: "2", extension: "10.00" }),
+    rec("R", "H", { txn_type: "R", record_type: "H", return_date: "01/20/26", return_no: "5", gross_return: "5.00", sales_tax_total: "0.40", net_return: "5.00", returned_items: "1" }),
+    rec("R", "L", { txn_type: "R", record_type: "L", return_date: "01/20/26", return_no: "5", item_code: "012000161001", qty_returned: "1", extension: "5.00" }),
+  ].join("\n");
+  const txns = fmt.parseTlogText(tlog);
+  assert.equal(txns.length, 2);
+  assert.equal(txns[0].lines.length, 1);
+  const sm = plan.tlogSummary(txns, makeCatalog());
+  assert.equal(sm.transactions, 2);
+  assert.equal(sm.sales_count, 1);
+  assert.equal(sm.return_count, 1);
+  assert.equal(sm.gross_sale, 5);
+  assert.equal(sm.net_sale, 5);
+  assert.equal(sm.lines, 2);
+  assert.equal(sm.top_items[0].code, "012000161001");
+  assert.equal(sm.top_items[0].quantity, 1);
+});
+
+test("buildImportPlan uses staged ITMCAT category reference descriptions", () => {
+  const catalog = makeCatalog();
+  const rows = plan.parseCoposItemsFromRows([
+    { code: "011111111111", description: "New Snack", category_code: "X9", unit_srp: "2.99" },
+  ]);
+  const p = plan.buildImportPlan(rows, catalog, {
+    fields: ["category"],
+    categories_by_code: { X9: { code: "X9", description: "Snack Zone", food_item: "Y", random_weight: "N", margin: 35 } },
+  });
+  assert.equal(p.entries[0].fill.category, "Snack Zone");
+});

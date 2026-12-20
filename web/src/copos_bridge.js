@@ -65,6 +65,21 @@ export async function handleBridgeCatalog(env) {
 
 const BRIDGE_DB_BATCH = 80;
 
+function resolveDbSlugs(raw, catalog) {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw new Error("db_slugs must be an array of inventory database slugs.");
+  const valid = new Set((catalog.databases || []).map((d) => d.slug));
+  const slugs = [];
+  for (const v of raw) {
+    const slug = cleanText(v);
+    if (!slug) continue;
+    if (!valid.has(slug)) throw new Error(`Unknown inventory database slug: ${slug}`);
+    if (!slugs.includes(slug)) slugs.push(slug);
+  }
+  if (!slugs.length) throw new Error("Select at least one inventory database.");
+  return slugs;
+}
+
 function productKey(dbSlug, upc) {
   return `${dbSlug}\u0000${upc}`;
 }
@@ -99,6 +114,23 @@ function mapLogicFieldToCol(field) {
   return null;
 }
 
+function sanitizeCategoryReference(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawCode, val] of Object.entries(raw).slice(0, 1000)) {
+    const code = cleanText(rawCode).toUpperCase();
+    if (!code || !val || typeof val !== "object") continue;
+    out[code] = {
+      code,
+      description: cleanText(val.description).slice(0, 60),
+      food_item: cleanText(val.food_item || "Y").slice(0, 8) || "Y",
+      random_weight: cleanText(val.random_weight || "N").slice(0, 8) || "N",
+      margin: parseNumber(val.margin),
+    };
+  }
+  return out;
+}
+
 export async function handleBridgeImportItems(request, env, auth) {
   if (!canWrite(auth)) return apiError("forbidden", "Your account cannot import into inventory.", 403);
   const body = await readJson(request);
@@ -116,14 +148,23 @@ export async function handleBridgeImportItems(request, env, auth) {
   const now = nowIso();
   const actor = actorLabel(auth);
   const catalog = await loadBridgeCatalog(env);
+  let dbSlugs = null;
+  try { dbSlugs = resolveDbSlugs(body.db_slugs, catalog); }
+  catch (err) { return apiError("bad_input", err.message, 400); }
   const mapping = effectiveCategoryMapping(catalog, mappingIn);
+  const categoriesByCode = sanitizeCategoryReference(body.categories_by_code);
   const coposItems = parseCoposItemsFromRows(body.rows);
   if (!coposItems.length) return apiError("bad_input", "No usable CoPOS item rows found.", 400);
   const plan = buildImportPlan(coposItems, catalog, {
-    fields: selectedFields, mapping, target_label: targetLabel,
+    fields: selectedFields, mapping, target_label: targetLabel, db_slugs: dbSlugs,
+    categories_by_code: categoriesByCode,
   });
   const qtyAllowed = plan.selected_fields === null || plan.selected_fields.includes("qty_on_hand");
   const targetDb = catalog.databases.find((d) => d.slug === targetSlug) || null;
+  if (dbSlugs && targetDb && !dbSlugs.includes(targetSlug)) {
+    return apiError("bad_input",
+      "The target database for new items must be one of the selected databases, or a new database label.", 400);
+  }
   const hasNew = plan.entries.some((e) => e.status === "new" && e.fill && e.fill.upc);
   const matchedEntries = plan.entries.filter((e) => e.status === "matched");
   const newEntries = applyNew ? plan.entries.filter((e) => e.status === "new" && e.fill?.upc) : [];
@@ -309,7 +350,7 @@ export async function handleBridgeImportItems(request, env, auth) {
   const targetSummary = {
     kind: "items", target_label: targetLabel, target_slug: targetSlug, created_db: createdDb,
     parsed: coposItems.length, added, updated, skipped, conflicts,
-    duplicates_copos: duplicatesCopos, fields: plan.selected_fields,
+    duplicates_copos: duplicatesCopos, fields: plan.selected_fields, db_slugs: dbSlugs,
     field_labels: plan.selected_fields === null ? "all fields"
       : plan.selected_fields.map((k) => FIELD_SPECS[k]?.gui_label || k).join(", "),
     items: items.slice(0, 200), entries: plan.entries.length,
@@ -335,7 +376,10 @@ export async function handleBridgeImportCounts(request, env, auth) {
   const actor = actorLabel(auth);
   const rev = await nextRev(env);
   const catalog = await loadBridgeCatalog(env);
-  const stats = compareCounts(body.rows, catalog);
+  let dbSlugs = null;
+  try { dbSlugs = resolveDbSlugs(body.db_slugs, catalog); }
+  catch (err) { return apiError("bad_input", err.message, 400); }
+  const stats = compareCounts(body.rows, catalog, { db_slugs: dbSlugs });
   const matchedEntries = stats.entries.filter((e) => e.matched);
   const prefetched = await prefetchProducts(env, matchedEntries.map((e) => ({ dbSlug: e.db_slug, upc: e.upc })));
   const statements = [];
