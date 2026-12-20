@@ -1300,6 +1300,15 @@
     }
   }
 
+  function updateProductModalMeta(product) {
+    el.productModalMeta.textContent =
+      `Lookup: ${product.lookup_status || "not_found"}` +
+      (product.lookup_sources ? ` (${product.lookup_sources})` : "") +
+      ` · DB: ${product.db_slug}` +
+      (product.updated_by ? ` · last edited by ${product.updated_by}` : "") +
+      ` · rev ${product.rev ?? 0}`;
+  }
+
   function openProductModal(product) {
     const perms = state.permissions || defaultPermissions(state.role);
     if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
@@ -1311,12 +1320,7 @@
     state.editing = product;
     el.productModalTitle.textContent = perms.canEditProductMetadata ? "Product details" : "Amend stock";
     el.productModalUpc.textContent = `UPC/EAN  ${product.upc}`;
-    el.productModalMeta.textContent =
-      `Lookup: ${product.lookup_status || "not_found"}` +
-      (product.lookup_sources ? ` (${product.lookup_sources})` : "") +
-      ` · DB: ${product.db_slug}` +
-      (product.updated_by ? ` · last edited by ${product.updated_by}` : "") +
-      ` · rev ${product.rev ?? 0}`;
+    updateProductModalMeta(product);
     for (const [key, id] of FORM_FIELDS) el[id].value = product[key] || "";
     el.pfSrp.value = product.srp === null || product.srp === undefined ? "" : String(product.srp);
     el.pfCost.value = product.cost === null || product.cost === undefined ? "" : String(product.cost);
@@ -1330,7 +1334,9 @@
     el.pfBack.disabled = !canStock;
     el.pfQuantity.disabled = !canStock;
     el.pfRelookupBtn.classList.toggle("hidden", !perms.canRelookup);
-    el.pfSaveBtn.disabled = !(perms.canEditProductMetadata || perms.canAmendInventory);
+    const canSave = perms.canEditProductMetadata || perms.canAmendInventory;
+    el.pfSaveBtn.disabled = !canSave;
+    if (el.pfSaveCloseBtn) el.pfSaveCloseBtn.disabled = !canSave;
     el.pfError.textContent = "";
     updateStockWarning();
     showModal(el.productModal);
@@ -1400,8 +1406,8 @@
     return String(x) === String(y);
   }
 
-  async function submitProductForm(ev) {
-    ev.preventDefault();
+  async function submitProductForm(ev, closeAfter = true) {
+    if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
     const product = state.editing;
     if (!product) return;
     const perms = state.permissions || defaultPermissions(state.role);
@@ -1456,7 +1462,7 @@
     }
     const changedKeys = Object.keys(desired).filter((k) => !sameFormValue(k, desired[k], product[k]));
     if (!changedKeys.length) {
-      closeModal();
+      if (closeAfter) closeModal();
       notice("No changes to save.");
       return;
     }
@@ -1472,12 +1478,19 @@
     const applySaved = (data, message) => {
       replaceProduct(data.product);
       cacheState(state.dbSlug);
-      closeModal();
+      state.editing = data.product;
+      updateProductModalMeta(data.product);
+      if (closeAfter) closeModal();
+      else el.pfError.textContent = "";
       const defMsg = `Saved ${data.product.title || data.product.upc} (qty ${data.product.quantity_on_hand})` +
         (data.product.updated_by ? ` by ${data.product.updated_by}.` : ".");
       notice(message || (defMsg + noticesSuffix(data)));
     };
-    el.pfSaveBtn.disabled = true;
+    const setSaving = (busy) => {
+      el.pfSaveBtn.disabled = busy;
+      if (el.pfSaveCloseBtn) el.pfSaveCloseBtn.disabled = busy;
+    };
+    setSaving(true);
     try {
       const data = await api(path, { method: "PATCH", body });
       applySaved(data);
@@ -1492,7 +1505,10 @@
         for (const k of changedKeys) updated[k] = desired[k];
         updated.updated_at = new Date().toISOString();
         replaceProduct(updated);
-        closeModal();
+        state.editing = updated;
+        updateProductModalMeta(updated);
+        if (closeAfter) closeModal();
+        else el.pfError.textContent = "";
         cacheState(state.dbSlug);
         notice("Saved offline — product update queued for sync.");
         return;
@@ -1518,7 +1534,9 @@
             if (!safeKeys.length) {
               replaceProduct(cd.product);
               cacheState(state.dbSlug);
-              closeModal();
+              state.editing = cd.product;
+              updateProductModalMeta(cd.product);
+              if (closeAfter) closeModal();
               notice(`Kept existing ${keptLabels} for ${product.upc} (changed by ${cd.conflict.updated_by || "another device"}).`, true);
               return;
             }
@@ -1539,7 +1557,7 @@
       }
       el.pfError.textContent = err.message || "Could not save the product.";
     } finally {
-      el.pfSaveBtn.disabled = false;
+      setSaving(false);
     }
   }
 
@@ -3414,6 +3432,7 @@
     el.catCancel.addEventListener("click", closeModal);
 
     el.productForm.addEventListener("submit", submitProductForm);
+    el.pfSaveBtn.addEventListener("click", (ev) => submitProductForm(ev, false));
     el.pfCancelBtn.addEventListener("click", closeModal);
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
@@ -3573,7 +3592,7 @@
       "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfShelf", "pfBack",
       "pfQuantity", "pfDiscontinued", "pfStockWarning", "pfAllergens",
       "pfDescription", "pfIngredients", "pfNutriments", "pfError",
-      "pfRelookupBtn", "pfCancelBtn", "pfSaveBtn",
+      "pfRelookupBtn", "pfCancelBtn", "pfSaveBtn", "pfSaveCloseBtn",
       "newDbModal", "newDbForm", "newDbLabel", "newDbError", "newDbCancel",
       "manageDbModal", "manageDbList", "manageDbError", "manageDbClose",
       "catModal", "catForm", "catName", "catError", "catCancel",

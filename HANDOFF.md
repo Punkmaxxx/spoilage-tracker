@@ -21,6 +21,23 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Save changes vs Save & close (2026-12-20)** — desktop `DetailPopover` now
+  shows a primary **Save & close** button beside **Save changes** (`_save(close_after=True)`):
+  Save changes saves and keeps the edit window open (Saved ✓), Save & close
+  validates/saves and destroys only on success; validation/save errors keep it
+  open, and no-changes closes for Save & close. Same class covers Local and
+  Live Mode. Web `/inventory/` product modal (`#pfSaveCloseBtn`) adds matching
+  **Save changes** (stays open; updates `state.editing` + meta/rev and shows
+  notice) and **Save & close** (form submit; enters/saves/closes) with
+  offline/conflict paths honoring closeAfter. Shell cache bumped to
+  `spoiled-rotten-shell-v18`. Deployed Worker
+  **`9973760b-a583-49fa-8e9c-af8df3bca6d3`** (supersedes
+  `6ed9b6ae-98f0-4895-ad72-fda797a4502e`); live `/inventory/` and
+  `/inventory/app.js` contain `pfSaveCloseBtn`/`Save &amp; close`/
+  `updateProductModalMeta`/`submitProductForm`, `/sw.js` shows v18, health 200
+  with security headers, unauth state 401. Desktop Xvfb and web browser
+  verified both save modes. Tests: **web 55/55**, **inventory 124/124**,
+  **spoilage 35/35**.
 - **Bulk actions, bulk category change & category management (2026-12-20)** —
   desktop `barcode-inventory` multi-select now applies every row command to all
   selected rows (`+1`/`−1` quantity, quick category dropdown, discontinued
@@ -872,7 +889,7 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v17`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v18`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
