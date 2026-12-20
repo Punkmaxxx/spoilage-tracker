@@ -11,6 +11,7 @@ import * as sync from "./sync.js";
 import * as users from "./users.js";
 import * as daily from "./daily_email.js";
 import * as history from "./history.js";
+import * as dataQuality from "./data_quality.js";
 import * as coposSim from "./copos_sim.js";
 import * as coposBridge from "./copos_bridge.js";
 
@@ -158,6 +159,13 @@ async function handleApi(request, env, url, ctx) {
   // --- inventory -----------------------------------------------------------
   if (path === "/api/inventory/state" && method === "GET") {
     return inv.handleInventoryState(env, url);
+  }
+  if (path === "/api/inventory/data-quality" && method === "GET") {
+    return dataQuality.handleDataQuality(env);
+  }
+  if (path === "/api/inventory/enrich/preview" && method === "POST") {
+    if (!auth.permissions.canWriteInventory) return forbid();
+    return dataQuality.handleEnrichPreview(request, env);
   }
   if (path === "/api/inventory/databases" && method === "POST") {
     if (!auth.permissions.canManageDatabases) return forbid();

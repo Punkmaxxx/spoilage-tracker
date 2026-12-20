@@ -32,10 +32,11 @@ plain text + color-coded HTML.
 - **Desktop spoilage log** — scan-to-log expiration dates and incoming stock with delivery and inventory-check modes.
 - **Undo changes…** — per-user query window listing the last 10 spoilage edits with multi-select undo (newest-first for selected entries; delivery adds, edits, thrown-away marks, deletes, inventory checks); older undos refuse when a newer edit changed the same fields, and restored entries sync back to D1.
 - **All databases view (inventory)** — desktop and web Database selectors include a read-only combined view of every aisle database with a Database column, combined stats, search, sort and export.
+- **Inventory data quality + enrichment preview** — desktop and web `/inventory/` report duplicate UPCs across aisles, missing vendor/cost/category, and GS1 check-digit/length issues; guided actions preview filling only empty fields from a keeper/cross-aisle/external lookup source (choose source, fields and database scope per batch), move duplicate rows to another aisle, and explicitly remove a duplicate with confirmation + Undo history (never auto-delete). Existing values are never overwritten.
 - **Thrown-away tracking** — partial or full throws reduce stock/reports, show struck-through rows and remaining units.
 - **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
 - **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
-- **Cloud apps at `spoiled-rotten.date`** — `/spoilage/`, `/inventory/` and the `/co-pos/` area (blue-screen CoPOS simulator + inventory ↔ CoPOS bridge) share one login, D1 database and reference catalogue.
+- **Cloud apps at `spoiled-rotten.date`** — `/spoilage/`, `/inventory/` and the `/co-pos/` area (blue-screen CoPOS simulator + inventory ↔ CoPOS bridge) share one login, D1 database and reference catalogue. The clean CoPOS adapter contract (field mappings, header templates, synthetic fixture packs, reversible pre-write backup/ledger/restore contract) is owned by [`copos-bridge/docs/ADAPTER_CONTRACT.md`](../copos-bridge/docs/ADAPTER_CONTRACT.md) (GitHub: https://github.com/Punkmaxxx/copos-bridge/blob/main/docs/ADAPTER_CONTRACT.md).
 - **Inventory product fields** — SRP, Cost, Vendor, Shelf stock, Back stock and a **Discontinued / no longer available** flag (kept in the database for reference; web inventory shows it in product details and as a row badge), with an edit-window recount warning when shelf + back does not equal quantity on hand.
 - **Multi-select bulk actions & category management** — desktop and web inventory apply `+1`/`−1` quantity, category changes, discontinued toggles, delete, re-lookup and **Move to:** another aisle database (with optional discontinued status) across selected rows; both have a **Manage categories…** dialog to rename a category across every database or delete it when unused (desktop updates all local DBs and syncs a single category op; web uses admin `PATCH`/`DELETE /api/inventory/categories`).
 - **Audit catalog highlights + Anomalies popup**, plus Audit inventory stock counts.
@@ -851,7 +852,7 @@ name in barcode-inventory shows up here automatically.
 | `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
 | `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
 | `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/tests/` | Node test suite (`npm test`, 62 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
+| `web/tests/` | Node test suite (`npm test`, 69 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases + data-quality report/previews |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests

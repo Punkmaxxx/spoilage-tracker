@@ -21,6 +21,41 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Data quality tools + CoPOS adapter contract/backups quick wins (2026-12-20)** —
+  `/inventory/` and desktop `barcode-inventory` gained **Data quality…** reports
+  (duplicate UPCs across aisle DBs, missing vendor/cost/category, GS1
+  validation) with jump-to-product, keeper/cross-aisle/external enrichment
+  previews, field + database scope choice per batch, fill-empty-only apply
+  (existing values kept, stale/conflict fields skipped), guided move-to-aisle
+  and explicit confirmed duplicate removal with Undo history; never automatic
+  deletion. Web endpoints `GET /api/inventory/data-quality`,
+  `POST /api/inventory/enrich/preview` (`src/data_quality.js`;
+  `public/inventory/app.js` `#dqModal`/`#dqPreviewModal`); desktop
+  `data_quality.py` + `data_quality_ui.py`. `copos-bridge` now owns the clean
+  adapter contract (`docs/ADAPTER_CONTRACT.md`, header-only
+  `docs/templates/`, synthetic `fixtures/pack-basic` + `pack-edge`) and
+  reversible local import backups (`backups.py`: timestamped snapshots +
+  `manifest.json` + JSONL ledger, 20 per target retention, `backups
+  list|restore|delete|prune` CLI, header **Backups…** GUI dialog with Restore /
+  Delete / Prune; restore takes a pre-restore safety snapshot and removes
+  files the import created). `copos-sim`/`spoilage-tracker` docs link the
+  contract. Latest Worker deploy:
+  **`bc79f728-fd1c-460e-ab51-c56688b4357e`** (shell
+  `spoiled-rotten-shell-v22`; supersedes `28c346f4-b82c-4194-9f33-4fdfc20d71b1`,
+  `542407d7-391b-4e90-928c-2a81cb94b03b`). Live verified `/api/health`,
+  `/inventory/`, `/inventory/app.js`, `/inventory/style.css`, `/sw.js` markers
+  (`Data quality…`, `dqModal`, `dqPreviewModal`, `dq-tab`, `data-quality`,
+  `inventory/enrich/preview`, `spoiled-rotten-shell-v22`); unauth data-quality
+  and preview 401; authenticated production `hermes-llm` report 4,188 products
+  / 17 active-product databases / 81 duplicate groups (162 rows) / missing
+  vendor 866, cost 720, category 842 / 3 invalid GS1; read-only cross-aisle
+  preview 1 proposal; local browser verified report, keeper preview+apply
+  (existing fields kept), missing filter + preview, GS1 tab, jump-to-product
+  modal, and external preview via Open Food Facts; local D1 endpoints and
+  desktop Xvfb GUI verified. Tests: **web 69/69** (incl. data-quality shared
+  rules + handlers), **barcode-inventory 143/143**, **spoilage 36/36**,
+  **copos-bridge 48/48**, **copos-sim 42/42**. Older entries below are dated
+  historical snapshots.
 - **Multi-select undo, All databases view & debug fixes (2026-12-20)** — both
   desktop apps and web apps now list the last 10 edits per user and support
   selecting multiple history entries to undo newest-first
@@ -34,9 +69,9 @@
   checkbox-only (row/card bubble only highlights), phone cards show plain-text
   category, and desktop lookup results post to
   `POST /api/sync/inventory/lookup` so cloud lookup queues are cleared after
-  desktop identification. **Latest Worker deploy:
+  desktop identification. **At that stage Worker:
   `28c346f4-b82c-4194-9f33-4fdfc20d71b1`** (shell cache
-  `spoiled-rotten-shell-v21`). Live verified `/api/health` 200 + security
+  `spoiled-rotten-shell-v21`; superseded above). Live verified `/api/health` 200 + security
   headers, `/inventory/`, `/inventory/app.js`, `/inventory/style.css`,
   `/camera-scan.css`, `/spoilage/app.js`, `/sw.js`; authenticated production
   all-databases state returned 4,188 products across 18 DBs and the
@@ -887,7 +922,7 @@ multi-select + bulk re-lookup + security headers + single-tone camera scan ding
 `8927721f-0daf-4654-b836-31b7fc74f584` (supersedes
 `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`; D1 migrations 0005, 0006, 0007, and
 0008 applied remote; pre-0008 export backup kept in scratch).
-Tests: `cd web && npm test` (Node built-in test runner, 62 tests) plus
+Tests: `cd web && npm test` (Node built-in test runner, 69 tests) plus
 `python3 -m unittest test_spoilage` (32) and
 `python3 -m unittest test_inventory` (111). Production verification after
 deploy: `/api/health` 200 with HSTS/CSP/XCTO/XFO/Permissions headers;
@@ -936,13 +971,13 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v21`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v22`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 62 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases state |
+| `web/tests/` | Node tests (`npm test`, 69 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases state, data-quality report/preview rules + handlers |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls

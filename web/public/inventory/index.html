@@ -90,6 +90,7 @@
         <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="anomaliesBtn" class="btn anomalies-btn" type="button" title="Show only catalog audit anomalies: new items added during Audit catalog and existing items not scanned">Anomalies</button>
         <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 10 edits in this database and selectively undo one or more">Undo changes…</button>
+        <button id="dataQualityBtn" class="btn" type="button" title="Data quality reports: duplicate UPCs across aisles, missing vendor/cost/category, GS1 validation, bulk enrichment preview">Data quality…</button>
         <button id="bulkCatBtn" class="btn" type="button" disabled title="Move selected products to another aisle database (and optionally change discontinued status)">Move to:</button>
         <span class="hint">Audit catalog: green = new, orange = unscanned · Anomalies lists both</span>
       </div>
@@ -403,6 +404,64 @@
       <div class="modal-buttons">
         <button id="conflictKeepBtn" type="button" class="btn">Keep existing data</button>
         <button id="conflictForceBtn" type="button" class="btn primary">Force this add/edit</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Data quality report + bulk enrichment preview modals -->
+  <div id="dqModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dqTitle">
+    <div class="modal-card card dq-card">
+      <div class="dq-head">
+        <h2 id="dqTitle">Data quality &amp; enrichment</h2>
+        <button id="dqCloseBtn" class="btn" type="button">Close</button>
+      </div>
+      <p id="dqSummary" class="hint"></p>
+      <div class="dq-toolbar">
+        <input id="dqSearch" type="search" placeholder="Filter by UPC, product, brand, database…" aria-label="Filter data quality report">
+        <button id="dqBulkBtn" class="btn" type="button">Bulk enrichment…</button>
+        <button id="dqRefreshBtn" class="btn" type="button">↻ Refresh</button>
+      </div>
+      <div class="dq-tabs" role="tablist">
+        <button id="dqTabDuplicates" type="button" class="btn dq-tab" data-dq-tab="duplicates" aria-pressed="true">Duplicates</button>
+        <button id="dqTabMissing" type="button" class="btn dq-tab" data-dq-tab="missing" aria-pressed="false">Missing fields</button>
+        <button id="dqTabGs1" type="button" class="btn dq-tab" data-dq-tab="gs1" aria-pressed="false">GS1 validation</button>
+        <span id="dqTabCounts" class="hint"></span>
+      </div>
+      <div id="dqBody" class="dq-body"></div>
+      <div id="dqNotice" class="dq-notice" role="status" aria-live="polite"></div>
+      <p class="hint">Reports are read-only · enrichment previews only fill empty fields and never overwrite existing values · duplicate removal always asks for confirmation and is undoable.</p>
+    </div>
+  </div>
+
+  <div id="dqPreviewModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dqPreviewTitle">
+    <div class="modal-card card dq-card dq-preview-card">
+      <div class="dq-head">
+        <h2 id="dqPreviewTitle">Bulk enrichment preview</h2>
+        <button id="dqPreviewCloseBtn" class="btn" type="button">Close</button>
+      </div>
+      <p class="hint">Fill ONLY empty target fields — existing values are never overwritten. Preview first, then apply selected rows.</p>
+      <div class="dq-controls">
+        <label>Source
+          <select id="dqPreviewSource">
+            <option value="cross-aisle">Cross-aisle — same UPC in another aisle database</option>
+            <option value="external">External — online lookup chain</option>
+          </select>
+        </label>
+        <div class="dq-field-picks" id="dqPreviewFields"></div>
+        <div class="dq-scope-picks" id="dqPreviewScopes"></div>
+        <button id="dqPreviewRunBtn" class="btn primary" type="button">Preview</button>
+      </div>
+      <div id="dqPreviewNotice" class="dq-notice" role="status" aria-live="polite"></div>
+      <div class="dq-table-wrap">
+        <table id="dqPreviewTable">
+          <thead><tr><th>Select</th><th>Database</th><th>UPC</th><th>Product</th><th>Would fill</th><th>Source</th></tr></thead>
+          <tbody id="dqPreviewBody"></tbody>
+        </table>
+      </div>
+      <div class="modal-buttons">
+        <button id="dqPreviewSelectAll" class="btn" type="button">Select all</button>
+        <button id="dqPreviewClear" class="btn" type="button">Clear selection</button>
+        <button id="dqPreviewApplyBtn" class="btn primary" type="button" disabled>Apply selected (0)</button>
       </div>
     </div>
   </div>

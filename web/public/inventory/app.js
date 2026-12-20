@@ -15,6 +15,12 @@
     { key: "database", label: "Database" },
   ];
   const ALL_DB_SLUG = "__all__";
+  const DQ_FIELDS = ["vendor", "cost", "category", "srp", "title", "brand", "size", "description"];
+  const DQ_MISSING = ["vendor", "cost", "category"];
+  const DQ_LABELS = {
+    vendor: "Vendor", cost: "Cost", category: "Category", srp: "SRP",
+    title: "Title", brand: "Brand", size: "Size", description: "Description",
+  };
   const EXPORT_FIELDS = [
     "db_slug", "upc", "title", "brand", "vendor", "description",
     "category", "gpc_category", "size", "image_url", "srp", "cost",
@@ -78,6 +84,12 @@
   let undoSelectedIds = new Set();
   let undoBusy = false;
   let undoActor = "";
+  let dqReport = null;
+  let dqTab = "duplicates";
+  let dqKeepers = {};
+  let dqMissingFilter = "All";
+  let dqLoading = false;
+  let dqPreview = { proposals: [], selected: new Set(), targets: null, sourceSlug: null };
   const METADATA_FIELD_IDS = ["pfTitle", "pfBrand", "pfVendor", "pfCategory",
     "pfGpc", "pfSize", "pfImage", "pfSrp", "pfCost", "pfAllergens",
     "pfDescription", "pfIngredients", "pfNutriments", "pfDiscontinued"];
@@ -207,6 +219,12 @@
         : (p.canWriteInventory
           ? "List your last 10 edits in this database and selectively undo one or more"
           : "Your permission level cannot undo inventory changes");
+    }
+    if (el.dataQualityBtn) {
+      el.dataQualityBtn.disabled = allView;
+      el.dataQualityBtn.title = allView
+        ? "All databases view is read-only — choose one database to use Data quality tools"
+        : "Data quality reports: duplicate UPCs across aisles, missing vendor/cost/category, GS1 validation, bulk enrichment preview";
     }
     if (el.scanInput) {
       el.scanInput.disabled = allView;
@@ -1272,7 +1290,7 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal, el.dqModal, el.dqPreviewModal]) {
       if (m) m.classList.add("hidden");
     }
     undoBusy = false;
@@ -1498,6 +1516,756 @@
       ` · DB: ${product.db_slug}` +
       (product.updated_by ? ` · last edited by ${product.updated_by}` : "") +
       ` · rev ${product.rev ?? 0}`;
+  }
+
+  // -----------------------------------------------------------------------
+  // Data quality reports + bulk enrichment preview (web parity with desktop)
+  // -----------------------------------------------------------------------
+  function dqEl(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function showDqNotice(message, isError = false) {
+    if (!el.dqNotice) return;
+    el.dqNotice.textContent = message || "";
+    el.dqNotice.className = "dq-notice" + (isError ? " error" : "");
+  }
+
+  function openDataQualityModal() {
+    if (!state.authed) return;
+    if (isAllDatabasesView()) {
+      notice("All databases view is read-only — choose one database to use Data quality tools.", true);
+      return;
+    }
+    dqTab = "duplicates";
+    dqKeepers = {};
+    dqMissingFilter = "All";
+    if (el.dqSearch) el.dqSearch.value = "";
+    showDqNotice("");
+    state.modal = "dq";
+    el.dqSummary.textContent = "Loading data quality report…";
+    el.dqBody.textContent = "";
+    showModal(el.dqModal);
+    refreshDataQuality();
+  }
+
+  async function refreshDataQuality() {
+    if (dqLoading) return;
+    dqLoading = true;
+    if (el.dqRefreshBtn) el.dqRefreshBtn.disabled = true;
+    try {
+      dqReport = await api("/api/inventory/data-quality");
+    } catch (err) {
+      el.dqSummary.textContent = "Could not load data quality report.";
+      showDqNotice((err && err.message) || "Could not load data quality report.", true);
+      dqLoading = false;
+      if (el.dqRefreshBtn) el.dqRefreshBtn.disabled = false;
+      return;
+    }
+    dqLoading = false;
+    if (el.dqRefreshBtn) el.dqRefreshBtn.disabled = false;
+    if (!dqReport) return;
+    const s = dqReport.summary || {};
+    const miss = s.missing || {};
+    el.dqSummary.textContent = `${s.products || 0} products in ${s.databases || 0} databases · ` +
+      `${s.duplicate_groups || 0} duplicate UPC group(s) (${s.duplicate_rows || 0} rows) · ` +
+      `missing vendor ${miss.vendor || 0}, cost ${miss.cost || 0}, category ${miss.category || 0} · ` +
+      `invalid GS1 ${s.invalid_gtins || 0}`;
+    renderDataQuality();
+  }
+
+  function dqRowMatches(row, q) {
+    if (!q) return true;
+    return [row.db_label, row.upc, row.title, row.brand, row.vendor, row.category, row.size]
+      .some((v) => String(v || "").toLowerCase().includes(q));
+  }
+
+  function renderDataQuality() {
+    if (!dqReport) return;
+    if (!el.dqBody) return;
+    for (const [tab, btn] of [["duplicates", el.dqTabDuplicates], ["missing", el.dqTabMissing], ["gs1", el.dqTabGs1]]) {
+      if (btn) btn.setAttribute("aria-pressed", dqTab === tab ? "true" : "false");
+    }
+    const s = dqReport.summary || {};
+    if (el.dqTabCounts) {
+      el.dqTabCounts.textContent = `${s.duplicate_groups || 0} duplicate groups · ` +
+        `${(s.missing || {}).vendor || 0} missing vendor · ${(s.missing || {}).cost || 0} missing cost · ` +
+        `${(s.missing || {}).category || 0} missing category · ${s.invalid_gtins || 0} invalid GS1`;
+    }
+    el.dqBody.textContent = "";
+    if (dqTab === "missing") renderDqMissing();
+    else if (dqTab === "gs1") renderDqGs1();
+    else renderDqDuplicates();
+  }
+
+  function renderDqDuplicates() {
+    const q = (el.dqSearch && el.dqSearch.value ? el.dqSearch.value : "").trim().toLowerCase();
+    const perms = state.permissions || defaultPermissions(state.role);
+    const canMeta = Boolean(perms.canEditProductMetadata);
+    const groups = (dqReport.duplicates || []).filter((g) => {
+      if (!q) return true;
+      return String(g.upc || "").toLowerCase().includes(q) ||
+        g.rows.some((r) => dqRowMatches(r, q));
+    });
+    if (!groups.length) {
+      el.dqBody.appendChild(dqEl("div", "empty", q ? "No duplicate UPCs match the filter." : "No duplicate UPCs across aisle databases."));
+      return;
+    }
+    const allDbs = (state.databases || []).slice().sort((a, b) => String(a.label || a.slug).localeCompare(String(b.label || b.slug)));
+    groups.forEach((group, gi) => {
+      const card = dqEl("div", "dq-group");
+      const head = dqEl("div", "dq-group-head");
+      head.appendChild(dqEl("strong", "", `Duplicate UPC ${group.upc}`));
+      head.appendChild(dqEl("span", "hint", ` — ${group.rows.length} rows across ${group.databases.join(", ")}`));
+      const fillBtn = dqEl("button", "btn", "Fill blank fields from keeper…");
+      fillBtn.type = "button";
+      fillBtn.dataset.dqFillGroup = group.upc;
+      fillBtn.disabled = !canMeta;
+      fillBtn.title = canMeta ? "Preview filling empty fields on the other duplicate rows from the chosen keeper" : "Admin permission required";
+      head.appendChild(fillBtn);
+      card.appendChild(head);
+      const wrap = dqEl("div", "dq-table-wrap");
+      const table = dqEl("table", "dq-table");
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const h of ["Keeper", "Database", "Product", "Qty", "Vendor", "Cost", "Category", "Actions"]) {
+        hr.appendChild(dqEl("th", "", h));
+      }
+      thead.appendChild(hr);
+      table.appendChild(thead);
+      const tbody = document.createElement("tbody");
+      const keeper = dqKeepers[group.upc] || group.rows[0].db_slug;
+      group.rows.forEach((row) => {
+        if (q && !dqRowMatches(row, q) && !String(group.upc || "").toLowerCase().includes(q)) return;
+        const tr = document.createElement("tr");
+        const keeperTd = dqEl("td", "dq-keeper-cell");
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = `dqkeep-${gi}`;
+        radio.value = row.db_slug;
+        radio.checked = row.db_slug === keeper;
+        radio.dataset.dqKeeper = group.upc;
+        radio.title = "Choose this row as the keeper source";
+        keeperTd.appendChild(radio);
+        keeperTd.appendChild(dqEl("span", "", row.db_slug === keeper ? " ★ keeper" : ""));
+        tr.appendChild(keeperTd);
+        tr.appendChild(dqEl("td", "", row.db_label || row.db_slug));
+        tr.appendChild(dqEl("td", "", row.title || "(no title)"));
+        tr.appendChild(dqEl("td", "", String(row.quantity_on_hand ?? 0)));
+        tr.appendChild(dqEl("td", "", row.vendor || ""));
+        tr.appendChild(dqEl("td", "", row.cost === null || row.cost === undefined ? "" : String(row.cost)));
+        tr.appendChild(dqEl("td", "", row.category || ""));
+        const act = dqEl("td", "dq-row-actions");
+        const openBtn = dqEl("button", "btn tiny", "Open");
+        openBtn.type = "button";
+        openBtn.dataset.dqOpen = "1";
+        openBtn.dataset.dqDb = row.db_slug;
+        openBtn.dataset.dqUpc = row.upc;
+        act.appendChild(openBtn);
+        const destinations = allDbs.filter((d) => d.slug !== row.db_slug);
+        const selects = destinationSelect(row.upc, group, row.db_slug, destinations);
+        if (selects) act.appendChild(selects);
+        const moveBtn = dqEl("button", "btn tiny", "Move");
+        moveBtn.type = "button";
+        moveBtn.dataset.dqMove = "1";
+        moveBtn.dataset.dqDb = row.db_slug;
+        moveBtn.dataset.dqUpc = row.upc;
+        moveBtn.dataset.dqRev = String(row.rev || 0);
+        moveBtn.disabled = !canMeta || !selects || !selects.dataset.hasDest;
+        moveBtn.title = canMeta ? "Move this duplicate row to another aisle database" : "Admin permission required";
+        act.appendChild(moveBtn);
+        const removeBtn = dqEl("button", "btn tiny danger", "Remove…");
+        removeBtn.type = "button";
+        removeBtn.dataset.dqRemove = "1";
+        removeBtn.dataset.dqDb = row.db_slug;
+        removeBtn.dataset.dqUpc = row.upc;
+        removeBtn.dataset.dqRev = String(row.rev || 0);
+        removeBtn.dataset.dqLabel = row.db_label || row.db_slug;
+        removeBtn.dataset.dqTitle = row.title || "";
+        removeBtn.disabled = !perms.canDeleteInventory;
+        removeBtn.title = perms.canDeleteInventory
+          ? "Explicitly remove this duplicate row (asks for confirmation; recorded in Undo history)"
+          : "Admin permission required to delete products";
+        act.appendChild(removeBtn);
+        tr.appendChild(act);
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      card.appendChild(wrap);
+      el.dqBody.appendChild(card);
+    });
+  }
+
+  function destinationSelect(upc, group, fromSlug, destinations) {
+    const avail = destinations.filter((d) => !group.rows.some((r) => r.db_slug === d.slug));
+    const sel = document.createElement("select");
+    sel.className = "dq-move-select";
+    sel.title = avail.length ? "Destination aisle database" : "No other aisle without this UPC";
+    if (!avail.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No other aisle";
+      sel.appendChild(opt);
+      sel.disabled = true;
+      sel.dataset.hasDest = "";
+      return sel;
+    }
+    for (const d of destinations) {
+      const opt = document.createElement("option");
+      opt.value = d.slug;
+      const hasDup = group.rows.some((r) => r.db_slug === d.slug);
+      opt.textContent = `${d.label || d.slug}${hasDup ? " (has same UPC)" : ""}`;
+      opt.disabled = hasDup;
+      sel.appendChild(opt);
+    }
+    const firstOk = avail[0];
+    sel.value = firstOk.slug;
+    sel.dataset.hasDest = "1";
+    return sel;
+  }
+
+  function dqMissingEntries() {
+    const fields = dqMissingFilter === "All" ? DQ_MISSING : [dqMissingFilter];
+    const map = new Map();
+    for (const f of fields) {
+      for (const row of ((dqReport.missing || {})[f] || [])) {
+        const key = `${row.db_slug}::${row.upc}`;
+        if (!map.has(key)) map.set(key, { key, row, missing: new Set() });
+        map.get(key).missing.add(f);
+      }
+    }
+    const q = (el.dqSearch && el.dqSearch.value ? el.dqSearch.value : "").trim().toLowerCase();
+    return [...map.values()]
+      .filter((e) => !q || dqRowMatches(e.row, q))
+      .sort((a, b) => (String(a.row.db_label).toLowerCase().localeCompare(String(b.row.db_label).toLowerCase()))
+        || String(a.row.upc).localeCompare(String(b.row.upc)));
+  }
+
+  function renderDqMissing() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    const canMeta = Boolean(perms.canEditProductMetadata);
+    const top = dqEl("div", "dq-toolbar dq-missing-toolbar");
+    const label = dqEl("label", "", "Missing field: ");
+    const sel = document.createElement("select");
+    sel.dataset.dqMissingFilter = "1";
+    for (const f of ["All", ...DQ_MISSING]) {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f === "All" ? "All (vendor, cost, category)" : DQ_LABELS[f] || f;
+      sel.appendChild(opt);
+    }
+    sel.value = dqMissingFilter;
+    label.appendChild(sel);
+    top.appendChild(label);
+    const bulkBtn = dqEl("button", "btn", "Bulk enrich selected…");
+    bulkBtn.type = "button";
+    bulkBtn.dataset.dqMissingBulk = "1";
+    bulkBtn.disabled = !canMeta;
+    bulkBtn.title = canMeta ? "Preview filling empty fields on checked rows" : "Admin permission required";
+    top.appendChild(bulkBtn);
+    top.appendChild(dqEl("span", "hint", "Enrichment previews only fill empty fields — existing values are never overwritten."));
+    el.dqBody.appendChild(top);
+    const entries = dqMissingEntries();
+    if (!entries.length) {
+      el.dqBody.appendChild(dqEl("div", "empty", "No missing vendor/cost/category rows match the filter."));
+      return;
+    }
+    const wrap = dqEl("div", "dq-table-wrap");
+    const table = dqEl("table", "dq-table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    const allTh = document.createElement("th");
+    const allCb = document.createElement("input");
+    allCb.type = "checkbox";
+    allCb.dataset.dqMissingAll = "1";
+    allCb.title = "Select all visible rows";
+    allTh.appendChild(allCb);
+    hr.appendChild(allTh);
+    for (const h of ["Database", "UPC", "Product", "Missing", "Vendor", "Cost", "Category", "Qty", "Open"]) {
+      hr.appendChild(dqEl("th", "", h));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const entry of entries) {
+      const row = entry.row;
+      const tr = document.createElement("tr");
+      const cbTd = document.createElement("td");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "dq-missing-check";
+      cb.dataset.key = entry.key;
+      cbTd.appendChild(cb);
+      tr.appendChild(cbTd);
+      tr.appendChild(dqEl("td", "", row.db_label || row.db_slug));
+      tr.appendChild(dqEl("td", "", row.upc));
+      tr.appendChild(dqEl("td", "", row.title || "(no title)"));
+      tr.appendChild(dqEl("td", "", [...entry.missing].map((f) => DQ_LABELS[f] || f).join(", ")));
+      tr.appendChild(dqEl("td", "", row.vendor || ""));
+      tr.appendChild(dqEl("td", "", row.cost === null || row.cost === undefined ? "" : String(row.cost)));
+      tr.appendChild(dqEl("td", "", row.category || ""));
+      tr.appendChild(dqEl("td", "", String(row.quantity_on_hand ?? 0)));
+      const openTd = dqEl("td");
+      const openBtn = dqEl("button", "btn tiny", "Open");
+      openBtn.type = "button";
+      openBtn.dataset.dqOpen = "1";
+      openBtn.dataset.dqDb = row.db_slug;
+      openBtn.dataset.dqUpc = row.upc;
+      openTd.appendChild(openBtn);
+      tr.appendChild(openTd);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    el.dqBody.appendChild(wrap);
+  }
+
+  function renderDqGs1() {
+    const q = (el.dqSearch && el.dqSearch.value ? el.dqSearch.value : "").trim().toLowerCase();
+    const rows = (dqReport.invalid_gtins || []).filter((r) => !q || dqRowMatches(r, q));
+    el.dqBody.appendChild(dqEl("p", "hint",
+      "GS1 check digit / length validation — reported only; scans and imports are not blocked. Open a product to correct its code manually."));
+    if (!rows.length) {
+      el.dqBody.appendChild(dqEl("div", "empty", "No invalid GS1 codes match the filter."));
+      return;
+    }
+    const wrap = dqEl("div", "dq-table-wrap");
+    const table = dqEl("table", "dq-table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const h of ["Database", "UPC / PLU", "Product", "Issue", "Expected", "Open"]) {
+      hr.appendChild(dqEl("th", "", h));
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    for (const rec of rows) {
+      const tr = document.createElement("tr");
+      tr.appendChild(dqEl("td", "", rec.db_label || rec.db_slug));
+      tr.appendChild(dqEl("td", "", rec.upc));
+      tr.appendChild(dqEl("td", "", rec.title || "(no title)"));
+      tr.appendChild(dqEl("td", "", (rec.gs1 && rec.gs1.reason) || ""));
+      const expTd = dqEl("td", "", rec.gs1 && rec.gs1.expected !== null && rec.gs1.expected !== undefined ? String(rec.gs1.expected) : "");
+      tr.appendChild(expTd);
+      const openTd = dqEl("td");
+      const openBtn = dqEl("button", "btn tiny", "Open");
+      openBtn.type = "button";
+      openBtn.dataset.dqOpen = "1";
+      openBtn.dataset.dqDb = rec.db_slug;
+      openBtn.dataset.dqUpc = rec.upc;
+      openTd.appendChild(openBtn);
+      tr.appendChild(openTd);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    el.dqBody.appendChild(wrap);
+  }
+
+  async function onDqBodyClick(ev) {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+    if (!btn) return;
+    if (btn.dataset.dqTab) {
+      dqTab = btn.dataset.dqTab;
+      renderDataQuality();
+      return;
+    }
+    if (btn.dataset.dqOpen) {
+      ev.preventDefault();
+      dqOpenProduct(btn.dataset.dqDb, btn.dataset.dqUpc);
+      return;
+    }
+    if (btn.dataset.dqFillGroup) {
+      const group = (dqReport.duplicates || []).find((g) => g.upc === btn.dataset.dqFillGroup);
+      if (!group) return;
+      const perms = state.permissions || defaultPermissions(state.role);
+      if (!perms.canEditProductMetadata) {
+        showDqNotice("Admin permission is required for bulk enrichment.", true);
+        return;
+      }
+      const card = btn.closest(".dq-group");
+      const checkedRadio = card ? card.querySelector("input[data-dq-keeper]:checked") : null;
+      const keeper = (checkedRadio && checkedRadio.value) || dqKeepers[group.upc] || group.rows[0].db_slug;
+      const targets = group.rows.filter((r) => r.db_slug !== keeper)
+        .map((r) => ({ db_slug: r.db_slug, upc: r.upc }));
+      if (!targets.length) {
+        showDqNotice("Choose a keeper and make sure there is a non-keeper duplicate row to fill.", true);
+        return;
+      }
+      openDqPreview({ source: "cross-aisle", fields: DQ_FIELDS.slice(), targets, sourceSlug: keeper });
+      return;
+    }
+    if (btn.dataset.dqMove) {
+      const tr = btn.closest("tr");
+      const sel = tr ? tr.querySelector("select.dq-move-select") : null;
+      const toDb = sel ? sel.value : "";
+      if (!toDb) {
+        showDqNotice("No destination aisle database without this UPC is available.", true);
+        return;
+      }
+      const fromDb = btn.dataset.dqDb;
+      const upc = btn.dataset.dqUpc;
+      btn.disabled = true;
+      try {
+        await api(`/api/inventory/products/${encodeURIComponent(upc)}/move?db=${encodeURIComponent(fromDb)}`, {
+          method: "POST",
+          body: {
+            from_db: fromDb, to_db: toDb, base_rev: Number(btn.dataset.dqRev || 0), op_id: opId(),
+          },
+        });
+        const destLabel = (state.databases.find((d) => d.slug === toDb) || {}).label || toDb;
+        showDqNotice(`Moved ${upc} to aisle database "${destLabel}".`);
+        await refreshDataQuality();
+        if (!isAllDatabasesView() && (state.dbSlug === fromDb || state.dbSlug === toDb)) {
+          try { await loadState(state.dbSlug); } catch (_) { /* report refreshed */ }
+        }
+      } catch (err) {
+        showDqNotice(`Move failed: ${(err && err.message) || "unknown error"}`, true);
+        btn.disabled = false;
+      }
+      return;
+    }
+    if (btn.dataset.dqRemove) {
+      const perms = state.permissions || defaultPermissions(state.role);
+      if (!perms.canDeleteInventory) {
+        showDqNotice("Admin permission is required to remove duplicate products.", true);
+        return;
+      }
+      const dbSlug = btn.dataset.dqDb;
+      const upc = btn.dataset.dqUpc;
+      const title = btn.dataset.dqTitle || "";
+      const label = btn.dataset.dqLabel || dbSlug;
+      if (!window.confirm(`Remove duplicate ${upc}${title ? ` (${title})` : ""} from database "${label}"?\n\nThis is recorded in Undo history and never removes the other duplicate rows.`)) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/inventory/products/${encodeURIComponent(upc)}?db=${encodeURIComponent(dbSlug)}`, {
+          method: "DELETE",
+          body: { db: dbSlug, op_id: opId(), base_rev: Number(btn.dataset.dqRev || 0) },
+        });
+        showDqNotice(`Removed duplicate ${upc} from "${label}".`);
+        await refreshDataQuality();
+        if (!isAllDatabasesView() && state.dbSlug === dbSlug) {
+          try { await loadState(state.dbSlug); } catch (_) { /* report refreshed */ }
+        }
+      } catch (err) {
+        showDqNotice(`Remove failed: ${(err && err.message) || "unknown error"}`, true);
+        btn.disabled = false;
+      }
+      return;
+    }
+    if (btn.dataset.dqMissingBulk) {
+      const perms = state.permissions || defaultPermissions(state.role);
+      if (!perms.canEditProductMetadata) {
+        showDqNotice("Admin permission is required for bulk enrichment.", true);
+        return;
+      }
+      const entries = dqMissingEntries();
+      const checkedKeys = new Set([...el.dqBody.querySelectorAll("input.dq-missing-check:checked")].map((cb) => cb.dataset.key));
+      const chosen = entries.filter((e) => checkedKeys.has(e.key));
+      if (!chosen.length) {
+        showDqNotice("Check one or more missing-field rows first.", true);
+        return;
+      }
+      const fields = new Set();
+      for (const e of chosen) for (const f of e.missing) fields.add(f);
+      const ordered = DQ_FIELDS.filter((f) => fields.has(f));
+      openDqPreview({
+        source: "cross-aisle",
+        fields: ordered.length ? ordered : DQ_MISSING.slice(),
+        targets: chosen.map((e) => ({ db_slug: e.row.db_slug, upc: e.row.upc })),
+        sourceSlug: null,
+      });
+    }
+  }
+
+  function onDqBodyChange(ev) {
+    const t = ev.target;
+    if (!t) return;
+    if (t.matches && t.matches("[data-dq-missing-filter]")) {
+      dqMissingFilter = t.value;
+      renderDataQuality();
+      return;
+    }
+    if (t.matches && t.matches("input[data-dq-missing-all]")) {
+      for (const cb of el.dqBody.querySelectorAll("input.dq-missing-check")) cb.checked = t.checked;
+      return;
+    }
+    if (t.matches && t.matches("input[data-dq-keeper]")) {
+      dqKeepers[t.dataset.dqKeeper] = t.value;
+      renderDataQuality();
+    }
+  }
+
+  async function dqOpenProduct(dbSlug, upc) {
+    if (!dbSlug || !upc) return;
+    closeModal();
+    try {
+      if (state.dbSlug !== dbSlug) {
+        const ok = await loadState(dbSlug);
+        if (!ok) return;
+        updateDbSelect();
+        applyPermissions();
+        render();
+      }
+      if (isAllDatabasesView()) {
+        notice("Choose a specific database to open a product.", true);
+        return;
+      }
+      const product = state.products.find((p) => p.upc === upc);
+      if (!product) {
+        notice(`Product ${upc} was not found in database "${dbSlug}".`, true);
+        return;
+      }
+      selectOnly(rowKeyFor(product));
+      render();
+      openProductModal(product);
+    } catch (err) {
+      notice(`Could not open product ${upc}: ${(err && err.message) || "unknown error"}`, true);
+    }
+  }
+
+  function closeDqPreview() {
+    if (el.dqPreviewModal) el.dqPreviewModal.classList.add("hidden");
+    if (el.dqModal && !el.dqModal.classList.contains("hidden")) {
+      state.modal = "dq";
+    } else {
+      state.modal = null;
+      document.body.classList.remove("modal-open");
+    }
+  }
+
+  function openDqPreview(opts = {}) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canEditProductMetadata) {
+      showDqNotice("Admin permission is required for bulk enrichment.", true);
+      return;
+    }
+    dqPreview = {
+      proposals: [],
+      selected: new Set(),
+      targets: Array.isArray(opts.targets) && opts.targets.length ? opts.targets : null,
+      sourceSlug: opts.sourceSlug || null,
+    };
+    const source = opts.source || "cross-aisle";
+    const fields = Array.isArray(opts.fields) && opts.fields.length ? opts.fields : DQ_MISSING.slice();
+    el.dqPreviewSource.value = source;
+    el.dqPreviewFields.textContent = "";
+    for (const f of DQ_FIELDS) {
+      const label = document.createElement("label");
+      label.className = "dq-pick";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "dq-field-pick";
+      cb.value = f;
+      cb.checked = fields.includes(f);
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(` ${DQ_LABELS[f] || f}`));
+      el.dqPreviewFields.appendChild(label);
+    }
+    el.dqPreviewScopes.textContent = "";
+    const scopeTitle = dqEl("span", "hint", "Database scope (targets):");
+    el.dqPreviewScopes.appendChild(scopeTitle);
+    const dbs = (state.databases || []).slice().sort((a, b) => String(a.label || a.slug).localeCompare(String(b.label || b.slug)));
+    const targetDbs = dqPreview.targets ? new Set(dqPreview.targets.map((t) => t.db_slug)) : null;
+    for (const d of dbs) {
+      const label = document.createElement("label");
+      label.className = "dq-pick";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "dq-scope-pick";
+      cb.value = d.slug;
+      cb.checked = targetDbs ? targetDbs.has(d.slug) : true;
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(` ${d.label || d.slug}`));
+      el.dqPreviewScopes.appendChild(label);
+    }
+    if (dqPreview.sourceSlug) {
+      const keeperLabel = (state.databases.find((d) => d.slug === dqPreview.sourceSlug) || {}).label || dqPreview.sourceSlug;
+      el.dqPreviewNotice.textContent = `Keeper source: ${keeperLabel} (cross-aisle preview fills empty fields on the other rows).`;
+    } else {
+      el.dqPreviewNotice.textContent = "";
+    }
+    el.dqPreviewBody.textContent = "";
+    el.dqPreviewApplyBtn.disabled = true;
+    el.dqPreviewApplyBtn.textContent = "Apply selected (0)";
+    state.modal = "dqPreview";
+    showModal(el.dqPreviewModal);
+    runDqPreview();
+  }
+
+  async function runDqPreview() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canEditProductMetadata) {
+      el.dqPreviewNotice.textContent = "Admin permission is required for bulk enrichment.";
+      return;
+    }
+    const source = el.dqPreviewSource.value === "external" ? "external" : "cross-aisle";
+    const fields = [...el.dqPreviewFields.querySelectorAll("input.dq-field-pick:checked")].map((cb) => cb.value);
+    if (!fields.length) {
+      el.dqPreviewNotice.textContent = "Choose at least one field to fill before previewing.";
+      return;
+    }
+    const scopes = [...el.dqPreviewScopes.querySelectorAll("input.dq-scope-pick:checked")].map((cb) => cb.value);
+    if (!scopes.length) {
+      el.dqPreviewNotice.textContent = "Check at least one target database in the scope.";
+      return;
+    }
+    let targets = dqPreview.targets ? dqPreview.targets.filter((t) => scopes.includes(t.db_slug)) : null;
+    if (dqPreview.targets && !targets.length) {
+      dqPreview.proposals = [];
+      dqPreview.selected = new Set();
+      el.dqPreviewBody.textContent = "";
+      updateDqPreviewApply();
+      el.dqPreviewNotice.textContent = "No selected target rows are inside the checked database scope.";
+      return;
+    }
+    const body = { source, fields, db_slugs: scopes };
+    if (targets) body.targets = targets;
+    if (source === "cross-aisle" && dqPreview.sourceSlug) body.source_slug = dqPreview.sourceSlug;
+    el.dqPreviewRunBtn.disabled = true;
+    el.dqPreviewApplyBtn.disabled = true;
+    el.dqPreviewNotice.textContent = source === "external"
+      ? "Looking up target UPCs online — this may take a moment…" : "Building cross-aisle preview…";
+    let data;
+    try {
+      data = await api("/api/inventory/enrich/preview", { method: "POST", body });
+    } catch (err) {
+      el.dqPreviewNotice.textContent = `Preview failed: ${(err && err.message) || "unknown error"}`;
+      el.dqPreviewRunBtn.disabled = false;
+      updateDqPreviewApply();
+      return;
+    }
+    el.dqPreviewRunBtn.disabled = false;
+    dqPreview.proposals = data.proposals || [];
+    dqPreview.selected = new Set(dqPreview.proposals.map((_, i) => i));
+    el.dqPreviewBody.textContent = "";
+    if (!dqPreview.proposals.length) {
+      el.dqPreviewBody.appendChild(dqEl("tr")).appendChild(dqEl("td", "empty",
+        "No empty selected fields can be filled from this source/scope."));
+      el.dqPreviewBody.lastChild.firstChild.colSpan = 6;
+      updateDqPreviewApply();
+      let note = "No proposals to apply — existing values are kept.";
+      if (data.truncated) note += " External lookup was limited to the first 50 UPCs; narrow the scope/targets for more.";
+      if ((data.errors || []).length) note += ` ${data.errors.length} lookup error(s).`;
+      el.dqPreviewNotice.textContent = note;
+      return;
+    }
+    dqPreview.proposals.forEach((prop, idx) => {
+      const tr = document.createElement("tr");
+      const cbTd = document.createElement("td");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "dq-p-select";
+      cb.dataset.index = String(idx);
+      cb.checked = true;
+      cbTd.appendChild(cb);
+      tr.appendChild(cbTd);
+      tr.appendChild(dqEl("td", "", prop.db_label || prop.db_slug));
+      tr.appendChild(dqEl("td", "", prop.upc));
+      tr.appendChild(dqEl("td", "", prop.title || "(no title)"));
+      const fillTd = dqEl("td", "dq-fills");
+      for (const ch of (prop.changes || [])) {
+        fillTd.appendChild(dqEl("div", "", `${ch.label || ch.field}: ${ch.after}`));
+      }
+      tr.appendChild(fillTd);
+      tr.appendChild(dqEl("td", "", prop.source || ""));
+      el.dqPreviewBody.appendChild(tr);
+    });
+    updateDqPreviewApply();
+    let note = `${dqPreview.proposals.length} proposal(s) previewed — nothing has been written yet.`;
+    if (data.truncated) note += " External lookup limited to the first 50 UPCs; narrow the scope/targets for more.";
+    if ((data.errors || []).length) note += ` ${data.errors.length} lookup error(s).`;
+    el.dqPreviewNotice.textContent = note;
+  }
+
+  function updateDqPreviewApply() {
+    if (!el.dqPreviewApplyBtn) return;
+    const count = dqPreview.selected.size;
+    el.dqPreviewApplyBtn.disabled = count === 0;
+    el.dqPreviewApplyBtn.textContent = `Apply selected (${count})`;
+  }
+
+  function dqPreviewSelectAll() {
+    dqPreview.selected = new Set(dqPreview.proposals.map((_, i) => i));
+    for (const cb of el.dqPreviewBody.querySelectorAll("input.dq-p-select")) cb.checked = true;
+    updateDqPreviewApply();
+  }
+
+  function dqPreviewClear() {
+    dqPreview.selected = new Set();
+    for (const cb of el.dqPreviewBody.querySelectorAll("input.dq-p-select")) cb.checked = false;
+    updateDqPreviewApply();
+  }
+
+  async function applyDqPreview() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canEditProductMetadata) {
+      el.dqPreviewNotice.textContent = "Admin permission is required for bulk enrichment.";
+      return;
+    }
+    const idxs = [...dqPreview.selected].sort((a, b) => a - b);
+    if (!idxs.length) return;
+    el.dqPreviewApplyBtn.disabled = true;
+    el.dqPreviewRunBtn.disabled = true;
+    el.dqPreviewNotice.textContent = "Applying selected enrichment proposals…";
+    let applied = 0, skipped = 0, failed = 0, conflicts = 0;
+    const errors = [];
+    const touchedDbs = new Set();
+    for (const idx of idxs) {
+      const prop = dqPreview.proposals[idx];
+      if (!prop) continue;
+      const baseFields = {};
+      for (const key of Object.keys(prop.fields || {})) {
+        baseFields[key] = (key === "srp" || key === "cost") ? null : "";
+      }
+      const path = `/api/inventory/products/${encodeURIComponent(prop.upc)}?db=${encodeURIComponent(prop.db_slug)}`;
+      try {
+        await api(path, {
+          method: "PATCH",
+          body: {
+            ...prop.fields,
+            db: prop.db_slug,
+            base_rev: Number(prop.rev || 0),
+            base_fields: baseFields,
+            op_id: opId(),
+          },
+        });
+        applied += 1;
+        touchedDbs.add(prop.db_slug);
+      } catch (err) {
+        if (err && err.offline) {
+          failed += 1;
+          errors.push(`${prop.upc}: offline — enrichment needs a connection`);
+          break;
+        }
+        if (err && err.status === 409) {
+          conflicts += 1;
+          skipped += 1;
+          errors.push(`${prop.upc}: kept existing data (${err.message || "field changed elsewhere"})`);
+          continue;
+        }
+        failed += 1;
+        errors.push(`${prop.upc}: ${(err && err.message) || "unknown error"}`);
+      }
+    }
+    el.dqPreviewRunBtn.disabled = false;
+    const msg = `Applied ${applied} row(s); skipped ${skipped}` +
+      (conflicts ? ` (${conflicts} changed elsewhere — existing values kept)` : "") +
+      `; failed ${failed}` + (errors.length ? ` — ${errors.slice(0, 3).join("; ")}` : "");
+    el.dqPreviewNotice.textContent = msg;
+    showDqNotice(msg, failed > 0);
+    dqPreview.proposals = [];
+    dqPreview.selected = new Set();
+    el.dqPreviewBody.textContent = "";
+    updateDqPreviewApply();
+    try { await refreshDataQuality(); } catch (_) { /* report may be mid-render */ }
+    if (!isAllDatabasesView() && state.dbSlug && touchedDbs.has(state.dbSlug)) {
+      try { await loadState(state.dbSlug); } catch (_) { /* state refresh failed */ }
+    }
   }
 
   function openProductModal(product) {
@@ -3527,6 +4295,28 @@
     if (el.undoBtn) el.undoBtn.addEventListener("click", openUndoModal);
     if (el.undoCancelBtn) el.undoCancelBtn.addEventListener("click", closeModal);
     if (el.undoApplyBtn) el.undoApplyBtn.addEventListener("click", applyUndoSelected);
+    if (el.dataQualityBtn) el.dataQualityBtn.addEventListener("click", openDataQualityModal);
+    if (el.dqCloseBtn) el.dqCloseBtn.addEventListener("click", closeModal);
+    for (const [btn, tab] of [[el.dqTabDuplicates, "duplicates"], [el.dqTabMissing, "missing"], [el.dqTabGs1, "gs1"]]) {
+      if (btn) btn.addEventListener("click", () => { dqTab = tab; renderDataQuality(); });
+    }
+    if (el.dqRefreshBtn) el.dqRefreshBtn.addEventListener("click", refreshDataQuality);
+    if (el.dqBulkBtn) el.dqBulkBtn.addEventListener("click", () => openDqPreview({}));
+    if (el.dqSearch) el.dqSearch.addEventListener("input", () => { if (el.dqModal && !el.dqModal.classList.contains("hidden")) renderDataQuality(); });
+    if (el.dqBody) el.dqBody.addEventListener("click", onDqBodyClick);
+    if (el.dqBody) el.dqBody.addEventListener("change", onDqBodyChange);
+    if (el.dqPreviewCloseBtn) el.dqPreviewCloseBtn.addEventListener("click", closeDqPreview);
+    if (el.dqPreviewRunBtn) el.dqPreviewRunBtn.addEventListener("click", runDqPreview);
+    if (el.dqPreviewSelectAll) el.dqPreviewSelectAll.addEventListener("click", dqPreviewSelectAll);
+    if (el.dqPreviewClear) el.dqPreviewClear.addEventListener("click", dqPreviewClear);
+    if (el.dqPreviewApplyBtn) el.dqPreviewApplyBtn.addEventListener("click", applyDqPreview);
+    if (el.dqPreviewBody) el.dqPreviewBody.addEventListener("change", (ev) => {
+      const cb = ev.target.closest && ev.target.closest("input.dq-p-select");
+      if (!cb) return;
+      const idx = Number(cb.dataset.index);
+      if (cb.checked) dqPreview.selected.add(idx); else dqPreview.selected.delete(idx);
+      updateDqPreviewApply();
+    });
     if (el.anomaliesResetBtn) {
       el.anomaliesResetBtn.addEventListener("click", () => {
         resetAuditMarks(state.dbSlug);
@@ -3689,7 +4479,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal, el.dqModal, el.dqPreviewModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -3834,6 +4624,11 @@
       "bulkCatModal", "bulkCatInfo", "bulkCatSelect", "bulkCatDiscSelect", "bulkCatError", "bulkCatCancel", "bulkCatApply",
       "manageCatModal", "manageCatList", "manageCatError", "manageCatClose",
       "undoModal", "undoWho", "undoList", "undoEmpty", "undoError", "undoCancelBtn", "undoApplyBtn",
+      "dataQualityBtn", "dqModal", "dqSummary", "dqSearch", "dqBulkBtn", "dqRefreshBtn", "dqCloseBtn",
+      "dqTabDuplicates", "dqTabMissing", "dqTabGs1", "dqTabCounts", "dqBody", "dqNotice",
+      "dqPreviewModal", "dqPreviewTitle", "dqPreviewCloseBtn", "dqPreviewSource", "dqPreviewFields",
+      "dqPreviewScopes", "dqPreviewRunBtn", "dqPreviewNotice", "dqPreviewTable", "dqPreviewBody",
+      "dqPreviewSelectAll", "dqPreviewClear", "dqPreviewApplyBtn",
       "auditLegend", "auditLegendCounts", "anomaliesModal", "anomaliesSummary", "anomaliesBody", "anomaliesTable", "anomaliesEmpty", "anomaliesResetBtn", "anomaliesCloseBtn",
       "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn", "mobileViewToggle", "mobileCardsBtn", "mobileTableBtn",
       "syncDataModal", "syncDataInfo", "syncDataError", "syncDataStatus", "syncDataRun", "syncDataCancel",
