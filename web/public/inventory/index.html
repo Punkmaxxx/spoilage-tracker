@@ -90,7 +90,7 @@
         <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="anomaliesBtn" class="btn anomalies-btn" type="button" title="Show only catalog audit anomalies: new items added during Audit catalog and existing items not scanned">Anomalies</button>
         <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 4 edits in this database and selectively undo one">Undo changes…</button>
-        <button id="bulkCatBtn" class="btn" type="button" disabled title="Change category (and optionally discontinued status) for all selected products">Bulk category…</button>
+        <button id="bulkCatBtn" class="btn" type="button" disabled title="Move selected products to another category (and optionally change discontinued status)">Move to:</button>
         <span class="hint">Audit catalog: green = new, orange = unscanned · Anomalies lists both</span>
       </div>
     </div>
@@ -324,14 +324,14 @@
     </div>
   </div>
 
-  <!-- Bulk category modal -->
+  <!-- Move to category modal -->
   <div id="bulkCatModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bulkCatTitle">
     <div class="modal-card card">
-      <h2 id="bulkCatTitle">Bulk category change</h2>
+      <h2 id="bulkCatTitle">Move to category</h2>
       <p id="bulkCatInfo" class="hint"></p>
-      <label for="bulkCatSelect">Category for selected products</label>
+      <label for="bulkCatSelect">Destination category for selected products</label>
       <select id="bulkCatSelect"></select>
-      <label for="bulkCatDiscSelect">Discontinued status</label>
+      <label for="bulkCatDiscSelect">Also change discontinued status (optional)</label>
       <select id="bulkCatDiscSelect">
         <option value="keep">Leave unchanged</option>
         <option value="1">Mark discontinued (keep in database)</option>
@@ -340,7 +340,7 @@
       <div id="bulkCatError" class="error" role="alert"></div>
       <div class="modal-buttons">
         <button id="bulkCatCancel" type="button" class="btn">Cancel</button>
-        <button id="bulkCatApply" type="button" class="btn primary">Apply to selected</button>
+        <button id="bulkCatApply" type="button" class="btn primary">Move selected</button>
       </div>
     </div>
   </div>

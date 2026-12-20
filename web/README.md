@@ -17,7 +17,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 
 - **Shared multi-user cloud backend** — one Cloudflare Worker + D1 at `spoiled-rotten.date` with authenticated admin/staff/read-only roles.
 - **`/spoilage/`** — delivery and inventory-check modes, thrown-away tracking with strikethrough, status list, 7-day color report with red flags, recipient management and immediate email.
-- **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference, multi-select bulk actions (+1/−1 Qty, Bulk category… with optional Discontinued change, Delete, Re-lookup selected) and a **Manage categories…** rename/delete dialog mirrored with the desktop app.
+- **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference, multi-select bulk actions (+1/−1 Qty, **Move to:** category picker — formerly Bulk category… — with optional Discontinued change, Delete, Re-lookup selected) and a **Manage categories…** rename/delete dialog mirrored with the desktop app.
 - **Product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and Discontinued; edit-window recount warning when the stock split does not match quantity on hand; discontinued products stay in the catalog (and sync/export) with a row badge and a details checkbox.
 - **Audit catalog** — green highlights for newly added items, amber for unscanned catalog items, and an Anomalies popup; plus Audit inventory and bulk re-lookup/delete/quantity/category actions.
 - **Category management** — **Manage categories…** lists categories with usage counts for the current database; Rename (`PATCH /api/inventory/categories`) updates every active product across all databases and replaces the category row (tombstone old + active new) for desktop sync; Delete (`DELETE /api/inventory/categories`) refuses while any product still uses the category and otherwise tombstones the unused row. Desktop apps queue the same operations with `ensure:true` so unused preset defaults sync too; cloud category tombstones are applied to desktop registries on pull.
@@ -117,6 +117,8 @@ spoilage edits, while restoring deleted rows requires admin. Browser flows
 verified locally (login → Undo changes → select → undo → updated notice/data)
 and production asset hashes/route status verified.
 
+**Move to: category label (2026-12-20):** `/inventory/`'s multi-select category action now reads **Move to:** (`#bulkCatBtn`, shows `Move to: (N)` when multiple selected; modal title "Move to category", `Move N selected product(s) to a category:` preview, Destination category label, optional "Also change discontinued status (optional)" field, `Move selected` primary). Moving shows `Moved N of M selected product(s) to "…"` and preserves selection. Desktop `barcode-inventory` has matching **Move to:** audit-row button + "Move to category" dialog (`Move selected`); Manage categories delete refusal directs users to `Move to:`. Shell cache `spoiled-rotten-shell-v19`.
+
 **Product modal Save changes / Save & close (2026-12-20):** `/inventory/` product details modal (also Amend stock for staff and mobile) now has two save buttons: `#pfSaveBtn` **Save changes** (`type=button`, saves and keeps the modal open, updating `state.editing` + modal meta/rev so subsequent edits use the fresh revision baseline) and primary `#pfSaveCloseBtn` **Save & close** (`type=submit`, saves then closes; Enter triggers it). Validation errors, server errors, offline saves and 409 conflict resolution all honor close-versus-stay; no-changes closes for Save & close and shows `No changes to save.`. Desktop `DetailPopover` has the same primary **Save & close** (`_save(close_after=True)`) beside **Save changes**; Xvfb/browser verified. Shell cache `spoiled-rotten-shell-v18`.
 
 **Multi-select + bulk actions (inventory web app):** every product's Status
@@ -130,11 +132,12 @@ selected rows, preserving shelf/back split and queueing offline PATCHes),
 admin-only **↻ Re-lookup selected** (`#relookupBtn`, label shows the selected
 count and `Re-lookup running…` while busy; sequential
 `POST /api/inventory/relookup` with fresh `op_id`s, reports
-`Re-lookup finished: …` and stops when offline), and **Bulk category…** on the
-audit row (`#bulkCatBtn`, label shows selected count; opens `#bulkCatModal`
-with Category + optional Discontinued status = leave unchanged / mark
-discontinued / mark active; "Leave category unchanged" is the default for
-mixed-category selections). Bulk category/discontinued loops sequentially over
+`Re-lookup finished: …` and stops when offline), and **Move to:** on the
+audit row (`#bulkCatBtn`, shows selected count as `Move to: (N)`; opens
+`#bulkCatModal` titled “Move to category” with Destination category + optional
+Discontinued status = leave unchanged / mark discontinued / mark active;
+"Leave category unchanged" is the default for mixed-category selections;
+formerly labeled Bulk category…). Move to:/discontinued loops sequentially over
 selected rows via `PATCH /api/inventory/products/:upc`, recording per-row
 history, updating local state once at the end, preserving selection, and
 queueing offline PATCHes; a 409 conflict stops cleanly with a notice.
@@ -150,7 +153,7 @@ keyset-paginated 200-row pages, updates them with CAS retries in 80-statement
 batches, and writes per-field `category` metadata. Row clicks, checkbox clicks, inline category
 `<select>`s, and double-click editing operate independently. Browser-verified:
 checkboxes + Ctrl/Shift range selection, select-all, bulk +1 Qty across 4
-rows, Bulk category… with category + discontinued changes, keep-category
+rows, Move to: with category + discontinued changes, keep-category
 option, Manage categories rename/delete/unused and in-use refusal, admin bulk
 Re-lookup of 2 selected products with sequential calls and refreshed rows, and
 mobile card layout checkboxes/toolbar.
@@ -158,13 +161,13 @@ mobile card layout checkboxes/toolbar.
 **Bulk actions & category management (2026-12-19):** desktop `barcode-inventory`
 and web `/inventory/` now share the full multi-select command set. Desktop:
 `+1 Qty`/`−1 Qty`, quick category dropdown, quick discontinued checkbox,
-delete and re-lookup apply to every selected row, plus a **Bulk category…**
-dialog on the audit row; **Manage categories…** lists preset/custom/orphan
+delete and re-lookup apply to every selected row, plus a **Move to:** button
+(formerly Bulk category…) dialog on the audit row; **Manage categories…** lists preset/custom/orphan
 categories with usage counts across local DBs and renames/deletes them
 (rename updates every local DB and queues one cloud category op; delete is
-refused while used). Web: `+1 Qty`, `−1 Qty`, `Bulk category…` (with optional
-discontinued status and leave-category-unchanged default for mixed selections),
-Delete, Re-lookup selected and **Manage categories…**. Server endpoints
+refused while used). Web: `+1 Qty`, `−1 Qty`, **Move to:** (formerly
+Bulk category…; with optional discontinued status and leave-category-unchanged
+default for mixed selections), Delete, Re-lookup selected and **Manage categories…**. Server endpoints
 `PATCH/DELETE /api/inventory/categories` require admin (`canAddCategory`),
 validate names (normalized, ≤80 chars, duplicate/unchanged guards), update all
 active matching products with CAS retries and per-field `category` metadata in
@@ -329,7 +332,7 @@ added:true}`. Audit mode persists across database switches/new databases and
 offline outbox replay (offline audit checks locally cached rows, ignores
 existing ones, or queues the new scan with `audit:true`).
 
-**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v18` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
+**Audit inventory mode:** toolbar green toggle **Audit inventory** (`state.inventoryAuditMode`, `Audit inventory: ON`, `aria-pressed`), mutually exclusive with Audit catalog. Scanning a UPC present in the current DB opens `#inventoryAuditModal` showing the product metadata and only **Units on hand**, prefilled with current stock and selected. The value is saved as the new absolute `quantity_on_hand` via the existing `PATCH /api/inventory/products/:upc?db=` endpoint (with `op_id`; offline uses the outbox) when Enter/Save is pressed, or automatically after 5 seconds (timer clears on close; blank/invalid timeout closes without changing stock). Next-item scanning while the popup is focused is detected inside the input's keydown handler using the same rapid-burst rule (restore the user's prefilled figure when >=8 rapid digits are seen, collect the UPC, save the current value, then open the next popup). Unknown UPCs are skipped with a notice to add them via Audit catalog. Mode persists across DB switches; service-worker shell cache is `spoiled-rotten-shell-v19` (network-first, cached offline fallback). **External scheduler (implemented):** the Worker exposes protected
 `GET/POST /api/run-cron` (`Authorization: Bearer <CRON_SECRET>`, checked with
 timing-safe compare) that calls the same `runScheduledTask(env)` drain helper
 as the native `scheduled()` handler and returns immediately via `ctx.waitUntil`.
@@ -589,7 +592,9 @@ The static shells and their JS modules are served by Workers Assets; every `/api
 
 `migrations/0010_copos.sql` creates the simulator tables (no data seeded): `copos_items` (73 template columns mirroring `copos-sim` minus `old_code`, with `rev`, timestamps, indices), `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, and `copos_meta` (`store_name`, `tax_rate=7.0`, `member_discount_rate=10.0`, `next_category_int`, `rev`). Import the store's terminal export into the simulator via `10.6` (or `POST /api/copos/sim/import/rows` batches) — the local 18,511-row `databasedec2026.xlsx` is not committed and no production CoPOS data is seeded by the migration.
 
-**Deployed 2026-12-20 (Save & close parity):** latest Worker version `9973760b-a583-49fa-8e9c-af8df3bca6d3` (shell cache `spoiled-rotten-shell-v18`; supersedes `6ed9b6ae-98f0-4895-ad72-fda797a4502e`). Web `/inventory/` item edit modal now has **Save changes** (saves and stays open, updating `state.editing`/rev meta for the next save) and primary **Save & close** (saves and closes; form submit/Enter also saves & closes); offline and 409 conflict resolution honor stay-versus-close. Desktop `barcode-inventory` DetailPopover got the matching primary **Save & close** beside **Save changes**. Live checks: `/api/health` 200 with security headers, `/inventory/` 200 containing `pfSaveCloseBtn`/`Save &amp; close`, `/inventory/app.js` 200 containing `pfSaveCloseBtn`/`updateProductModalMeta`/`submitProductForm`, `/sw.js` shell v18, unauth `/api/inventory/state` 401. Local browser verified Save changes stays open with updated row/rev then Save & close saves+closes; desktop Xvfb verified buttons, save-and-stay, save-and-close, invalid-stays-open, no-changes-close. Tests: web **55/55**, `test_inventory` **124/124**, `test_spoilage` **35/35**.
+**Deployed 2026-12-20 (Move to: category UI):** latest Worker version `c8922f61-c1fc-4129-a0d1-e90e0ca4c65e` (shell cache `spoiled-rotten-shell-v19`; supersedes `9973760b-a583-49fa-8e9c-af8df3bca6d3`). Renames the selected-products category action to the requested **Move to:** wording on desktop and web (web button `#bulkCatBtn` shows `Move to:` / `Move to: (N)`; modal heading “Move to category”, label “Destination category for selected products”, apply button “Move selected”; optional discontinued status stays clearly optional; web notices read `Moved N of M selected product(s) to "…"`). No backend or D1 changes. Live checks: `/api/health` 200 with security headers, `/inventory/` 200 with `Move to:` / `Move to category` / `Move selected`, `/inventory/app.js` 200 with `Move to:` notices, `/sw.js` shell v19, unauth `/api/inventory/state` 401. Desktop Xvfb verified button text + Move selected dialog action; local browser verified selecting all 4 rows, opening the Move to modal, moving them to `Chips & Crisps` with selection preserved and notice. Tests: web **55/55**, `test_inventory` **124/124**, `test_spoilage` **35/35**.
+
+**Deployed 2026-12-20 (Save & close parity):** Worker version `9973760b-a583-49fa-8e9c-af8df3bca6d3` (shell cache `spoiled-rotten-shell-v18`; supersedes `6ed9b6ae-98f0-4895-ad72-fda797a4502e`). Web `/inventory/` item edit modal now has **Save changes** (saves and stays open, updating `state.editing`/rev meta for the next save) and primary **Save & close** (saves and closes; form submit/Enter also saves & closes); offline and 409 conflict resolution honor stay-versus-close. Desktop `barcode-inventory` DetailPopover got the matching primary **Save & close** beside **Save changes**. Live checks: `/api/health` 200 with security headers, `/inventory/` 200 containing `pfSaveCloseBtn`/`Save &amp; close`, `/inventory/app.js` 200 containing `pfSaveCloseBtn`/`updateProductModalMeta`/`submitProductForm`, `/sw.js` shell v18, unauth `/api/inventory/state` 401. Local browser verified Save changes stays open with updated row/rev then Save & close saves+closes; desktop Xvfb verified buttons, save-and-stay, save-and-close, invalid-stays-open, no-changes-close. Tests: web **55/55**, `test_inventory` **124/124**, `test_spoilage` **35/35**.
 
 **Deployed 2026-12-20 (bulk actions + category management):** Worker version `6ed9b6ae-98f0-4895-ad72-fda797a4502e` (adds keyset-paginated category-rename product fetch; supersedes `cb997a8b-381a-4049-b4a8-06a4913b7352`, which superseded `dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e`; shell cache `spoiled-rotten-shell-v17`). Adds `PATCH`/`DELETE /api/inventory/categories` (rename/delete with cross-database product updates, tombstones, `ensure` flag for desktop preset operations) and `/inventory/` UI for **+1 Qty**, **−1 Qty**, **Bulk category…** (category + optional discontinued status), and **Manage categories…**; desktop `barcode-inventory` gained the matching multi-select actions, bulk category dialog, category management dialog and cloud category ops. No D1 migration required (existing `inventory_categories`/`inventory_products` tables). Live checks: `/api/health` 200 with HSTS/CSP etc., `/inventory/` and `/inventory/app.js` 200 with `bulkCatModal`, `manageCatModal`, `qtyPlusBtn`, `bulkCatBtn`, `manageCatBtn`, `adjustSelectedQty`, `openBulkCatModal`, `openManageCatModal`; `/sw.js` shows `spoiled-rotten-shell-v17`; unauth `/api/inventory/state` and `PATCH /api/inventory/categories` return 401. Local wrangler-dev API verified create/rename/delete/refusal/permissions/replay/ensure and cross-db rename; browser verified bulk +1, bulk category + discontinued, keep-category option, and Manage categories rename/delete/in-use refusal; desktop Xvfb verified bulk qty/category, manage-categories dialog, cross-DB rename/delete and row fit. Tests: web **55/55**, `test_inventory` **124/124**, `test_spoilage` **35/35**.
 
@@ -715,7 +720,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
   skipped so the keyboard does not pop over the camera CTA; manual field still
   works via tap/scan. Desktop CSS is untouched.
-- **Service worker:** shell cache `spoiled-rotten-shell-v18` pre-caches
+- **Service worker:** shell cache `spoiled-rotten-shell-v19` pre-caches
   `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
@@ -733,7 +738,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v18`
+  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v19`
   with **network-first** fetch so online devices always pick up new shell
   assets immediately after a deploy, cache as offline fallback; also caches
   the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
@@ -789,7 +794,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/copos_bridge.js` | CoPOS bridge API: cloud inventory catalog (`GET /api/copos/bridge/catalog`), field-selective safe item import (batch re-plan, field metadata, new-target creation permission), counts apply preserving shelf/back split |
 | `src/copos_app_source.js` | Read-only derived CoPOS view over cloud `inventory_products` / `inventory_databases` for simulator SOURCE=app |
 | `public/co-pos/` | Portal (`index.html`, `style.css`, `auth.js`), simulator (`sim/`), bridge (`bridge/`), shared stdlib browser codecs (`lib/format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v18`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v19`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |

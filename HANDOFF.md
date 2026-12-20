@@ -21,6 +21,24 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Move to: category UI (2026-12-20)** — renamed the selected-products
+  category action from **Bulk category…** to **Move to:** on desktop
+  `barcode-inventory` and web `/inventory/` (web button `#bulkCatBtn` shows
+  `Move to:` / `Move to: (N)`; modal heading “Move to category”, destination
+  category select, optional discontinued status, primary **Move selected**;
+  notices read `Moved N of M selected product(s) to "…"`). Works for one or
+  many selected rows and preserves selection; desktop dialog title “Move to
+  category” / `Move N selected product(s) to category:` / `Move selected`
+  button and logs `Moved … to category …`; Manage categories delete refusal
+  now directs users to `Move to:`. No backend or D1 change. Shell cache bumped
+  to `spoiled-rotten-shell-v19`. Deployed Worker
+  **`c8922f61-c1fc-4129-a0d1-e90e0ca4c65e`** (supersedes
+  `9973760b-a583-49fa-8e9c-af8df3bca6d3`); live `/inventory/` and
+  `/inventory/app.js` contain `Move to:`/`Move to category`/`Move selected`,
+  `/sw.js` shows v19, health 200 with security headers, unauth state 401.
+  Desktop Xvfb and local browser verified button/modal + moving 4 selected
+  rows to `Chips & Crisps` with preserved selection. Tests: **inventory
+  124/124**, **web 55/55**, **spoilage 35/35**.
 - **Save changes vs Save & close (2026-12-20)** — desktop `DetailPopover` now
   shows a primary **Save & close** button beside **Save changes** (`_save(close_after=True)`):
   Save changes saves and keeps the edit window open (Saved ✓), Save & close
@@ -41,11 +59,11 @@
 - **Bulk actions, bulk category change & category management (2026-12-20)** —
   desktop `barcode-inventory` multi-select now applies every row command to all
   selected rows (`+1`/`−1` quantity, quick category dropdown, discontinued
-  checkbox, delete, re-lookup); a **Bulk category…** button on the audit row
-  opens a category picker for the whole selection, and a **Manage categories…**
+  checkbox, delete, re-lookup); a **Move to:** button (formerly Bulk category…)
+  on the audit row opens a category picker for the whole selection, and a **Manage categories…**
   dialog (with cross-database product counts) renames or deletes categories
   across all local DBs. Web `/inventory/` got **+1 Qty** / **−1 Qty**,
-  **Bulk category…** (also optional discontinued status, leave-category-
+  **Move to:** (also optional discontinued status, leave-category-
   unchanged default for mixed selections) and **Manage categories…** using
   new admin endpoints `PATCH /api/inventory/categories` (rename all matching
   active products with CAS retries/batched field metadata + tombstone old/active
@@ -889,7 +907,7 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v18`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v19`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |

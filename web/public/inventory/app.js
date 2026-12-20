@@ -605,9 +605,9 @@
     if (el.bulkCatBtn) {
       const canMeta = !!p.canEditProductMetadata;
       el.bulkCatBtn.disabled = count === 0 || !canMeta || state.bulkBusy;
-      el.bulkCatBtn.textContent = count > 1 ? `Bulk category (${count})…` : "Bulk category…";
+      el.bulkCatBtn.textContent = count > 1 ? `Move to: (${count})` : "Move to:";
       el.bulkCatBtn.title = !canMeta ? "Admin permission required to edit product categories"
-        : (count ? "Change category (and optionally discontinued status) for all selected products"
+        : (count ? "Move selected products to another category (and optionally change discontinued status)"
           : "Select one or more products first");
     }
     if (el.relookupBtn) {
@@ -1886,7 +1886,7 @@
     el.bulkCatDiscSelect.value = "keep";
     const preview = products.slice(0, 6).map((p) => `${p.title || p.upc} (qty ${p.quantity_on_hand})`)
       .join(", ") + (products.length > 6 ? ` …and ${products.length - 6} more` : "");
-    el.bulkCatInfo.textContent = `Apply to ${products.length} selected product(s): ${preview}`;
+    el.bulkCatInfo.textContent = `Move ${products.length} selected product(s) to a category: ${preview}`;
     el.bulkCatError.textContent = "";
     state.modal = "bulkCat";
     showModal(el.bulkCatModal);
@@ -1958,11 +1958,11 @@
             continue;
           }
           if (err && err.status === 409 && err.conflict) {
-            notice(`Bulk category change stopped at ${p.upc}: ${err.message || "changed elsewhere"}.`, true);
+            notice(`Move to: stopped at ${p.upc}: ${err.message || "changed elsewhere"}.`, true);
             failed += 1;
             break;
           }
-          notice(`Bulk category update failed for ${p.upc}: ${err.message}`, true);
+          notice(`Move to: failed for ${p.upc}: ${err.message}`, true);
           failed += 1;
         }
         if ((updated + failed) > 0 && (updated + failed) % 10 === 0) {
@@ -1977,13 +1977,16 @@
     cacheState(state.dbSlug);
     updateActionButtons();
     if (updated) {
-      const bits = [];
-      if (category !== null && changes.some((p) => (p.category || "") !== category)) {
-        bits.push(`category → ${category || "(none)"}`);
+      let msg;
+      if (category !== null) {
+        msg = `Moved ${updated} of ${products.length} selected product(s) to "${category || "(no category)"}"`;
+        if (discValue !== null) {
+          msg += discValue ? " and marked discontinued" : " and marked active";
+        }
+      } else {
+        msg = `Updated discontinued status for ${updated} of ${products.length} selected product(s) ` +
+          `(${discValue ? "discontinued" : "active"})`;
       }
-      if (discValue !== null) bits.push(discValue ? "discontinued" : "active");
-      let msg = `Updated ${updated} of ${products.length} selected product(s)` +
-        (bits.length ? ` (${bits.join(", ")})` : "");
       if (failed) msg += `; ${failed} failed`;
       notice(msg + ".");
     }
