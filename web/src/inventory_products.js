@@ -667,6 +667,11 @@ export async function handleRelookup(request, env, auth = null) {
       `UPDATE inventory_products SET ${u.sets.join(", ")} WHERE db_slug = ? AND upc = ?`
     ).bind(...u.params, dbSlug, upc).run();
   }
+  if (result.found || !result.had_error) {
+    await env.DB.prepare(
+      "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+    ).bind(dbSlug, upc).run();
+  }
   const finalRow = await env.DB.prepare(
     "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
   ).bind(dbSlug, upc).first();
@@ -691,6 +696,8 @@ export async function handleQueueStatus(env) {
             COALESCE(MAX(d.sort_order), 999999) AS sort_order
        FROM inventory_lookup_queue q
        LEFT JOIN inventory_databases d ON d.slug = q.db_slug
+       LEFT JOIN inventory_products p ON p.db_slug = q.db_slug AND p.upc = q.upc
+      WHERE p.lookup_status IS NULL OR p.lookup_status <> 'found'
       GROUP BY q.db_slug
       ORDER BY sort_order, q.db_slug`
   ).all();
@@ -730,10 +737,16 @@ export async function drainLookupQueue(env, opts = {}) {
       "UPDATE inventory_lookup_queue SET state = 'queued', started_at = '' WHERE state = 'running' AND started_at <> '' AND started_at < ?"
     ).bind(cutoff).run();
 
-    // Drop orphan jobs whose product or database no longer exists.
+    // Drop jobs for rows already resolved (found) by any path (web lookup,
+    // desktop lookup propagation) plus orphan jobs whose product/database is gone.
     await env.DB.prepare(
       `DELETE FROM inventory_lookup_queue
-        WHERE NOT EXISTS (
+        WHERE EXISTS (
+          SELECT 1 FROM inventory_products p
+          WHERE p.db_slug = inventory_lookup_queue.db_slug
+            AND p.upc = inventory_lookup_queue.upc
+            AND p.lookup_status = 'found'
+        ) OR NOT EXISTS (
           SELECT 1 FROM inventory_products p
           JOIN inventory_databases d ON d.slug = p.db_slug
           WHERE p.db_slug = inventory_lookup_queue.db_slug
@@ -864,6 +877,189 @@ async function restoreInventoryProductRow(env, { dbSlug, upc, snapshot, auth }) 
   return row;
 }
 
+// ---------------------------------------------------------------------------
+// Move a product to another aisle database (soft-deletes the source row;
+// revives a destination tombstone if present; refuses an active destination
+// duplicate). Records a per-user undo history entry under the source database.
+// ---------------------------------------------------------------------------
+
+const MOVE_COPY_COLS = [
+  "title", "brand", "vendor", "description", "category", "gpc_category",
+  "size", "image_url", "srp", "cost", "shelf_stock", "back_stock",
+  "discontinued", "allergens", "ingredients", "nutriments", "lookup_status",
+  "lookup_sources", "quantity_on_hand", "last_scanned_at", "created_at",
+  "created_by", "field_updates",
+];
+
+async function performProductMove(env, { fromSlug, toSlug, upc, actor, baseRev = null, force = false, discontinued = null }) {
+  if (!fromSlug || !toSlug) return { status: 400, error: "bad_input", message: "from_db and to_db are required." };
+  if (fromSlug === toSlug) return { status: 400, error: "bad_input", message: "Choose a different destination database." };
+  const fromDb = await env.DB.prepare(
+    "SELECT slug, label FROM inventory_databases WHERE slug = ? AND deleted = 0"
+  ).bind(fromSlug).first();
+  const toDb = await env.DB.prepare(
+    "SELECT slug, label FROM inventory_databases WHERE slug = ? AND deleted = 0"
+  ).bind(toSlug).first();
+  if (!fromDb) return { status: 404, error: "not_found", message: "Source database not found." };
+  if (!toDb) return { status: 404, error: "not_found", message: "Destination database not found." };
+  const source = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
+  ).bind(fromSlug, upc).first();
+  if (!source) return { status: 404, error: "not_found", message: `Product ${upc} not found in ${fromSlug}.` };
+  const sourceRev = Number(source.rev || 0);
+  if (baseRev !== null && baseRev !== sourceRev && !force) {
+    return {
+      status: 409, error: "conflict",
+      message: `${upc} changed on another device while moving — reload and try again.`,
+      product: mapProduct(source),
+      conflict: {
+        db_slug: fromSlug, upc, expected_rev: baseRev, current_rev: sourceRev,
+        updated_by: source.updated_by || "", updated_at: source.updated_at || "",
+      },
+    };
+  }
+  const destAny = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(toSlug, upc).first();
+  if (destAny && Number(destAny.deleted || 0) === 0) {
+    return {
+      status: 409, error: "conflict",
+      message: `${upc} already exists in "${toDb.label || toSlug}". Remove it there first or choose another database.`,
+      product: mapProduct(destAny),
+      conflict: {
+        db_slug: toSlug, upc, expected_rev: baseRev, current_rev: Number(destAny.rev || 0),
+        updated_by: destAny.updated_by || "", updated_at: destAny.updated_at || "",
+        existing_in_destination: true,
+      },
+    };
+  }
+  const now = nowIso();
+  const queueRow = await env.DB.prepare(
+    "SELECT * FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+  ).bind(fromSlug, upc).first();
+  if (destAny) {
+    const destRev = await nextRev(env);
+    const srcRev = await nextRev(env);
+    const sets = MOVE_COPY_COLS.map((c) => `${c} = ?`).join(", ");
+    const copyVals = MOVE_COPY_COLS.map((c) => {
+      if (c === "discontinued" && discontinued !== null && discontinued !== undefined) {
+        return discontinued ? 1 : 0;
+      }
+      return source[c] === undefined ? null : source[c];
+    });
+    const results = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE inventory_products SET ${sets}, deleted = 0, updated_at = ?, updated_by = ?, rev = ?
+          WHERE db_slug = ? AND upc = ? AND deleted = 1`
+      ).bind(...copyVals, now, actor, destRev, toSlug, upc),
+      env.DB.prepare(
+        `UPDATE inventory_products SET deleted = 1, rev = ?, updated_at = ?, updated_by = ?
+          WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+      ).bind(srcRev, now, actor, fromSlug, upc, sourceRev),
+    ]);
+    if (Number(results?.[0]?.meta?.changes || 0) !== 1 || Number(results?.[1]?.meta?.changes || 0) !== 1) {
+      return { status: 409, error: "conflict", message: `${upc} changed on another device while moving — reload and try again.` };
+    }
+  } else {
+    const rev = await nextRev(env);
+    const sets = ["db_slug = ?", "rev = ?", "updated_at = ?", "updated_by = ?"];
+    const vals = [toSlug, rev, now, actor];
+    if (discontinued !== null && discontinued !== undefined) {
+      sets.push("discontinued = ?"); vals.push(discontinued ? 1 : 0);
+    }
+    const res = await env.DB.prepare(
+      `UPDATE inventory_products SET ${sets.join(", ")}
+        WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+    ).bind(...vals, fromSlug, upc, sourceRev).run();
+    if (Number(res.meta?.changes || 0) !== 1) {
+      return { status: 409, error: "conflict", message: `${upc} changed on another device while moving — reload and try again.` };
+    }
+  }
+  if (queueRow) {
+    await env.DB.prepare(
+      "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+    ).bind(fromSlug, upc).run();
+    if (source.lookup_status !== "found") {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO inventory_lookup_queue
+           (db_slug, upc, state, queued_at, started_at, attempts, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(toSlug, upc, queueRow.state || "queued", queueRow.queued_at || now,
+        queueRow.started_at || "", Number(queueRow.attempts || 0), queueRow.last_error || "").run();
+    }
+  }
+  const dest = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+  ).bind(toSlug, upc).first();
+  return { ok: true, source, dest, fromDb, toDb };
+}
+
+export async function handleMoveProduct(request, env, upc, url, auth = null) {
+  if (!auth || !auth.permissions?.canEditProductMetadata) {
+    return apiError("forbidden", "Admin permission is required to move products between databases.", 403);
+  }
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const fromSlug = cleanMoveSlug(body.from_db || url.searchParams.get("db") || body.from || "");
+  const toSlug = cleanMoveSlug(body.to_db || body.to || "");
+  const normalizedUpc = String(upc || "").trim();
+  if (!/^\d{4,24}$/.test(normalizedUpc)) return apiError("bad_input", "Invalid UPC.", 400);
+  let baseRev = null;
+  if (body.base_rev !== undefined && body.base_rev !== null && body.base_rev !== "") {
+    baseRev = Number(body.base_rev);
+    if (!Number.isInteger(baseRev) || baseRev < 0) return apiError("bad_input", "Invalid base revision.", 400);
+  }
+  let discontinued = null;
+  if (body.discontinued !== undefined && body.discontinued !== null && body.discontinued !== "") {
+    discontinued = parseFlagInput(body.discontinued);
+    if (discontinued === null) return apiError("bad_input", "Discontinued must be yes or no.", 400);
+  }
+  const force = body.force === true;
+  const actor = actorLabel(auth);
+  const moved = await performProductMove(env, {
+    fromSlug, toSlug, upc: normalizedUpc, actor, baseRev, force, discontinued,
+  });
+  if (!moved.ok) {
+    const payload = { error: moved.error || "conflict", message: moved.message || "Could not move product." };
+    if (moved.product) payload.product = moved.product;
+    if (moved.conflict) payload.conflict = moved.conflict;
+    return json(payload, moved.status || 409);
+  }
+  const fromLabel = moved.fromDb.label || fromSlug;
+  const toLabel = moved.toDb.label || toSlug;
+  const summary = `Moved product ${moved.source.title || normalizedUpc} (UPC ${normalizedUpc}) from "${fromLabel}" to "${toLabel}"`
+    + (Number(moved.source.discontinued || 0) !== Number(moved.dest.discontinued || 0) ? " · discontinued changed" : "");
+  await recordEdit(env, {
+    app: "inventory", scope: fromSlug, auth, action: "move-db",
+    target: normalizedUpc, summary,
+    before: moved.source, after: moved.dest,
+    changes: {
+      db_slug: { before: fromSlug, after: toSlug },
+      ...(Number(moved.source.discontinued || 0) !== Number(moved.dest.discontinued || 0)
+        ? { discontinued: { before: Number(moved.source.discontinued || 0), after: Number(moved.dest.discontinued || 0) } }
+        : {}),
+    },
+  });
+  await logActivity(env, auth, "move-product-db", {
+    db_slug: fromSlug, target: normalizedUpc,
+    detail: `moved product ${normalizedUpc} from ${fromLabel} to ${toLabel}`,
+  });
+  const resp = {
+    ok: true, product: mapProduct(moved.dest),
+    from_db: fromSlug, to_db: toSlug,
+    from_label: fromLabel, to_label: toLabel,
+  };
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+function cleanMoveSlug(raw) {
+  return String(raw || "").trim().toLowerCase().slice(0, 120);
+}
+
 export async function handleRestoreProduct(request, env, upc, url, auth = null) {
   if (!auth || !auth.permissions?.canDeleteInventory) {
     return apiError("forbidden", "Admin permission is required to restore deleted products.", 403);
@@ -930,7 +1126,34 @@ export async function handleUndoInventory(request, env, url, auth = null) {
   let resultRow = null;
   let actionTaken = "";
 
-  if (!edit.before) {
+  if (edit.action === "move-db" && edit.before && edit.after) {
+    if (!auth.permissions.canEditProductMetadata) {
+      return apiError("forbidden", "Admin permission is required to undo a database move.", 403);
+    }
+    const before = edit.before;
+    const after = edit.after;
+    const fromSlug = String(before.db_slug || edit.scope || "");
+    const toSlug = String(after.db_slug || (edit.changes && edit.changes.db_slug && edit.changes.db_slug.after) || "");
+    if (!fromSlug || !toSlug || fromSlug === toSlug) {
+      return apiError("bad_input", "This move record is incomplete.", 400);
+    }
+    const current = await getProductRow(env, toSlug, upc);
+    if (!current) {
+      return conflict(`Cannot undo this move: product ${upc} is no longer in ${toSlug}. Undo the newer change first.`);
+    }
+    if (Number(current.rev || 0) !== Number(after.rev || 0)) {
+      return conflict(`Cannot undo this move: product ${upc} changed in ${toSlug} afterwards. Undo the newer edit(s) first.`);
+    }
+    const movedBack = await performProductMove(env, {
+      fromSlug: toSlug, toSlug: fromSlug, upc, actor: actorLabel(auth),
+      baseRev: Number(current.rev || 0), force: false,
+      discontinued: before.discontinued === undefined || before.discontinued === null
+        ? null : Number(before.discontinued || 0),
+    });
+    if (!movedBack.ok) return conflict(movedBack.message || "Cannot undo this move.");
+    resultRow = movedBack.dest;
+    actionTaken = "undo-move-db";
+  } else if (!edit.before) {
     // Undo creation/scan of a new product: remove it (soft delete).
     const current = await getProductRow(env, dbSlug, upc);
     if (!current) return conflict(`Cannot undo this addition: product ${upc} is no longer in ${dbSlug}. Undo the newer change first.`);

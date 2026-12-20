@@ -1217,6 +1217,17 @@ class TestUndoHistory(TempDirCase):
                        if r["upc"] == self.upc and r["location"] == "shelf")
         self.assertEqual(after, before)
 
+    def test_multi_entry_undo_newest_first(self):
+        e = self.store.add_entry(self.upc, "2027-02-15", 5, location="shelf")
+        eid = e["id"]
+        self.store.update_entry(eid, quantity=4)
+        self.store.update_entry(eid, quantity=3)
+        edits = self.store.recent_edits(10)
+        ok, msg = self.store.undo_history_entries([x["id"] for x in edits])
+        self.assertTrue(ok, msg)
+        self.assertIn("Undid 3 selected change(s)", msg)
+        self.assertIsNone(self.store.get_entry(eid))
+
     def test_undo_conflict_and_per_user_list(self):
         e = self.store.add_entry(self.upc, "2027-02-15", 5, location="shelf")
         eid = e["id"]

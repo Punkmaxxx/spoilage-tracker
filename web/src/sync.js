@@ -2,6 +2,8 @@
 
 import { json, apiError, readJson, nowIso, slugify, nextRev, getSyncRev } from "./util.js";
 import { logActivity, actorLabel } from "./users.js";
+import { changedUpdateFields, mergeFieldMeta } from "./fields.js";
+import { mapProduct } from "./inventory.js";
 
 export async function handleSyncChanges(env, url) {
   const since = Math.max(0, Number.parseInt(url.searchParams.get("since") || "0", 10) || 0);
@@ -307,4 +309,140 @@ export async function handleSyncInventoryAdd(request, env, auth = null) {
     detail: `additive sync by ${actorLabel(auth)}: +${out.databases_added} db, +${out.categories_added} categories, +${out.products_added} products (${out.products_skipped} skipped)`,
   });
   return json(out);
+}
+
+
+// ---------------------------------------------------------------------------
+// Desktop lookup-result propagation: fill empty cloud fields, mark lookup
+// found, and clear the matching cloud lookup-queue job so the web worker does
+// not keep retrying items the desktop already resolved.
+// ---------------------------------------------------------------------------
+
+const LOOKUP_TEXT_FIELDS = [
+  "title", "brand", "vendor", "description", "category", "gpc_category",
+  "size", "image_url", "allergens", "ingredients", "nutriments",
+];
+const LOOKUP_PRICE_FIELDS = ["srp", "cost"];
+
+export async function handleSyncInventoryLookup(request, env, auth = null) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const rawItems = Array.isArray(body.items) ? body.items : [body];
+  if (rawItems.length > 200) {
+    return apiError("bad_input", "Too many lookup results in one batch (max 200).", 400);
+  }
+  const now = nowIso();
+  const actor = actorLabel(auth) || "desktop-sync";
+  const out = {
+    ok: true, processed: 0, updated: 0, cleared: 0, skipped: 0, results: [],
+  };
+  for (const raw of rawItems) {
+    const dbSlug = String(raw?.db_slug || raw?.db || "").trim();
+    const upc = String(raw?.upc || "").trim();
+    if (!dbSlug || !/^\d{4,24}$/.test(upc)) {
+      out.skipped += 1;
+      continue;
+    }
+    const row = await env.DB.prepare(
+      "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
+    ).bind(dbSlug, upc).first();
+    if (!row) {
+      out.skipped += 1;
+      out.results.push({ db_slug: dbSlug, upc, status: "missing", updated: false, cleared: false });
+      continue;
+    }
+    out.processed += 1;
+    const info = raw?.info && typeof raw.info === "object" ? raw.info : {};
+    const found = raw?.status === "found" || raw?.lookup_status === "found"
+      || info.lookup_status === "found";
+    const status = found ? "found" : "not_found";
+    const updates = {};
+    if (found) {
+      for (const field of LOOKUP_TEXT_FIELDS) {
+        const val = cleanLookupText(info[field]);
+        if (val && !String(row[field] || "").trim()) updates[field] = val;
+      }
+      for (const field of LOOKUP_PRICE_FIELDS) {
+        const rawVal = info[field];
+        if (rawVal === null || rawVal === undefined || String(rawVal).trim() === "") continue;
+        const n = Number(rawVal);
+        if (!Number.isFinite(n) || n < 0) continue;
+        if (row[field] === null || row[field] === undefined || row[field] === "") {
+          updates[field] = n;
+        }
+      }
+      if (row.lookup_status !== "found") updates.lookup_status = "found";
+      const existingSources = String(row.lookup_sources || "").split(",")
+        .map((x) => x.trim()).filter(Boolean);
+      const rawSources = Array.isArray(raw?.sources) ? raw.sources
+        : Array.isArray(raw?.lookup_sources) ? raw.lookup_sources
+        : String(raw?.lookup_sources || "").split(",");
+      const sources = [...existingSources];
+      for (const src of rawSources) {
+        const one = cleanLookupText(src).slice(0, 40);
+        if (one && !sources.includes(one)) sources.push(one);
+      }
+      if (sources.length && sources.join(",") !== String(row.lookup_sources || "")) {
+        updates.lookup_sources = sources.join(",");
+      }
+    }
+    let product = row;
+    let updated = false;
+    if (Object.keys(updates).length) {
+      const rev = await nextRev(env);
+      const changed = changedUpdateFields(row, updates);
+      const write = {
+        ...updates, updated_at: now,
+        updated_by: found ? "Online lookup" : actor, rev,
+      };
+      if (changed.length) {
+        write.field_updates = mergeFieldMeta(
+          row.field_updates, changed, found ? "Online lookup" : actor, now, rev
+        );
+      }
+      const sets = Object.keys(write).map((key) => `${key} = ?`).join(", ");
+      const res = await env.DB.prepare(
+        `UPDATE inventory_products SET ${sets}
+          WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+      ).bind(...Object.values(write), dbSlug, upc, Number(row.rev || 0)).run();
+      if (Number(res.meta?.changes || 0) > 0) {
+        product = await env.DB.prepare(
+          "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ?"
+        ).bind(dbSlug, upc).first();
+        out.updated += 1;
+        updated = true;
+      } else {
+        out.skipped += 1;
+        out.results.push({
+          db_slug: dbSlug, upc, status: "conflict", updated: false,
+          cleared: false, product: mapProduct(row),
+        });
+        continue;
+      }
+    }
+    const shouldClear = found || raw?.clear_queue === true;
+    let cleared = false;
+    if (shouldClear) {
+      const del = await env.DB.prepare(
+        "DELETE FROM inventory_lookup_queue WHERE db_slug = ? AND upc = ?"
+      ).bind(dbSlug, upc).run();
+      cleared = Number(del.meta?.changes || 0) > 0;
+      if (cleared) out.cleared += 1;
+    }
+    out.results.push({
+      db_slug: dbSlug, upc, status, updated, cleared,
+      product: product ? mapProduct(product) : null,
+    });
+  }
+  if (out.updated || out.cleared) {
+    await logActivity(env, auth, "sync-lookup", {
+      detail: `desktop lookup sync: updated ${out.updated}, cleared ${out.cleared} queue job(s)`,
+    });
+  }
+  return json(out);
+}
+
+function cleanLookupText(value) {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 2000);
 }

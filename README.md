@@ -30,13 +30,14 @@ plain text + color-coded HTML.
 ## Features
 
 - **Desktop spoilage log** — scan-to-log expiration dates and incoming stock with delivery and inventory-check modes.
-- **Undo changes…** — per-user query window listing the last 4 spoilage edits with selective undo (delivery adds, edits, thrown-away marks, deletes, inventory checks); older undos refuse when a newer edit changed the same fields, and restored entries sync back to D1.
+- **Undo changes…** — per-user query window listing the last 10 spoilage edits with multi-select undo (newest-first for selected entries; delivery adds, edits, thrown-away marks, deletes, inventory checks); older undos refuse when a newer edit changed the same fields, and restored entries sync back to D1.
+- **All databases view (inventory)** — desktop and web Database selectors include a read-only combined view of every aisle database with a Database column, combined stats, search, sort and export.
 - **Thrown-away tracking** — partial or full throws reduce stock/reports, show struck-through rows and remaining units.
 - **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
 - **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
 - **Cloud apps at `spoiled-rotten.date`** — `/spoilage/`, `/inventory/` and the `/co-pos/` area (blue-screen CoPOS simulator + inventory ↔ CoPOS bridge) share one login, D1 database and reference catalogue.
 - **Inventory product fields** — SRP, Cost, Vendor, Shelf stock, Back stock and a **Discontinued / no longer available** flag (kept in the database for reference; web inventory shows it in product details and as a row badge), with an edit-window recount warning when shelf + back does not equal quantity on hand.
-- **Multi-select bulk actions & category management** — desktop and web inventory apply `+1`/`−1` quantity, category changes (including **Move to:**, formerly Bulk category…, with optional discontinued status on web), discontinued toggles, delete and re-lookup across all selected rows; both have a **Manage categories…** dialog to rename a category across every database or delete it when unused (desktop updates all local DBs and syncs a single category op; web uses admin `PATCH`/`DELETE /api/inventory/categories`).
+- **Multi-select bulk actions & category management** — desktop and web inventory apply `+1`/`−1` quantity, category changes, discontinued toggles, delete, re-lookup and **Move to:** another aisle database (with optional discontinued status) across selected rows; both have a **Manage categories…** dialog to rename a category across every database or delete it when unused (desktop updates all local DBs and syncs a single category op; web uses admin `PATCH`/`DELETE /api/inventory/categories`).
 - **Audit catalog highlights + Anomalies popup**, plus Audit inventory stock counts.
 - **Web/desktop parity** — two-way D1 sync, additive multi-user Sync Data, 30s auto-refresh, offline PWA caches/outboxes, and Live Mode.
 - **Mobile web apps** — camera barcode scanner (video forced inline with overlay controls stacked above it for iPhone/iPad Safari and Android WebViews), compact inventory cards, and a read-only scrollable Table mode with heading sorting.
@@ -74,10 +75,12 @@ plain text + color-coded HTML.
   in days 3-4.
 - **Undo changes… (per-user recent edits)** — the toolbar has an **Undo
   changes…** button (web: `/spoilage/` toolbar) that opens a query window
-  listing the last 4 edits by the signed-in user (desktop: OS login unless
-  `SPOILAGE_UNDO_USER`/`INVENTORY_UNDO_USER` overrides it). Select a row to
-  undo an added delivery entry, quantity/date/location/throw edit, deleted
-  entry, or an inventory-check lot replacement. Undo refuses with a clear
+  listing the last 10 edits by the signed-in user (desktop: OS login unless
+  `SPOILAGE_UNDO_USER`/`INVENTORY_UNDO_USER` overrides it). Select one or more
+  rows (Ctrl/Shift-click on desktop, toggle multiple cards on web; applied
+  newest-first, stopping at the first conflict with a partial-success report)
+  to undo added delivery entries, quantity/date/location/throw edits, deleted
+  entries, or inventory-check lot replacements. Undo refuses with a clear
   message if a newer edit changed the same fields/lots (`Undo the newer
   edit(s) first`), and is isolated per user and store/database. Desktop keeps
   history in `edit_history` in `spoilage.db`; deletions queue an explicit
@@ -848,7 +851,7 @@ name in barcode-inventory shows up here automatically.
 | `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
 | `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
 | `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/tests/` | Node test suite (`npm test`, 36 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
+| `web/tests/` | Node test suite (`npm test`, 62 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests

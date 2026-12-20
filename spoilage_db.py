@@ -588,13 +588,13 @@ class SpoilageStore:
         )
         self.conn.commit()
 
-    def recent_edits(self, limit: int = 4, username: str | None = None) -> list[dict]:
+    def recent_edits(self, limit: int = 10, username: str | None = None) -> list[dict]:
         username = (username or self.history_username()).strip().lower()
         with self._lock:
             rows = self.conn.execute(
                 "SELECT id, action, target, summary, actor, created_at, changes_json "
                 "FROM edit_history WHERE username = ? ORDER BY id DESC LIMIT ?",
-                (username, max(1, min(int(limit or 4), 20))),
+                (username, max(1, min(int(limit or 10), 20))),
             ).fetchall()
         out = []
         for row in rows:
@@ -818,6 +818,26 @@ class SpoilageStore:
             self.conn.execute("DELETE FROM edit_history WHERE id = ?", (int(history_id),))
             self.conn.commit()
         return True, msg
+
+    def undo_history_entries(self, history_ids, username: str | None = None) -> tuple[bool, str]:
+        """Undo several selected spoilage history entries newest-first."""
+        ordered = sorted({int(h) for h in history_ids if str(h).strip()}, reverse=True)
+        if not ordered:
+            return False, "Select at least one edit to undo."
+        succeeded = 0
+        message = ""
+        for history_id in ordered:
+            ok, msg = self.undo_history_entry(history_id, username)
+            if not ok:
+                if succeeded:
+                    return False, (f"Undid {succeeded} of {len(ordered)} selected change(s). "
+                                   f"{msg}")
+                return False, msg
+            succeeded += 1
+            message = msg
+        if len(ordered) == 1:
+            return True, message
+        return True, f"Undid {succeeded} selected change(s)."
 
     def list_sync_deleted(self) -> list[dict]:
         with self._lock:

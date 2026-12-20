@@ -89,8 +89,8 @@
         <button id="auditBtn" class="btn audit-btn" type="button" aria-pressed="false" title="Audit catalog mode: scan a whole aisle; UPCs already in this database are ignored (no quantity change), new UPCs are added once and queued for lookup; green = new audit item, orange = existing item not scanned">Audit catalog</button>
         <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="anomaliesBtn" class="btn anomalies-btn" type="button" title="Show only catalog audit anomalies: new items added during Audit catalog and existing items not scanned">Anomalies</button>
-        <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 4 edits in this database and selectively undo one">Undo changes…</button>
-        <button id="bulkCatBtn" class="btn" type="button" disabled title="Move selected products to another category (and optionally change discontinued status)">Move to:</button>
+        <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 10 edits in this database and selectively undo one or more">Undo changes…</button>
+        <button id="bulkCatBtn" class="btn" type="button" disabled title="Move selected products to another aisle database (and optionally change discontinued status)">Move to:</button>
         <span class="hint">Audit catalog: green = new, orange = unscanned · Anomalies lists both</span>
       </div>
     </div>
@@ -324,12 +324,12 @@
     </div>
   </div>
 
-  <!-- Move to category modal -->
+  <!-- Move to another aisle database modal -->
   <div id="bulkCatModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bulkCatTitle">
     <div class="modal-card card">
-      <h2 id="bulkCatTitle">Move to category</h2>
+      <h2 id="bulkCatTitle">Move to another aisle database</h2>
       <p id="bulkCatInfo" class="hint"></p>
-      <label for="bulkCatSelect">Destination category for selected products</label>
+      <label for="bulkCatSelect">Destination aisle database for selected products</label>
       <select id="bulkCatSelect"></select>
       <label for="bulkCatDiscSelect">Also change discontinued status (optional)</label>
       <select id="bulkCatDiscSelect">

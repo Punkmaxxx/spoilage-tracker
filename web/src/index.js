@@ -218,7 +218,15 @@ async function handleApi(request, env, url, ctx) {
     if (!action && method === "DELETE") return inv.handleDeleteDatabase(request, env, slug, auth);
     return apiError("method_not_allowed", "Method not allowed.", 405);
   }
-  const restoreMatch = /^\/api\/inventory\/products\/([^/]+)\/restore$/.exec(path);
+  const moveMatch = /^\/api\/inventory\/products\/([^/]+)\/move$/.exec(path);
+  if (moveMatch) {
+    let upc;
+    try { upc = decodeURIComponent(moveMatch[1]); }
+    catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
+    if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    return invprod.handleMoveProduct(request, env, upc, url, auth);
+  }
+      const restoreMatch = /^\/api\/inventory\/products\/([^/]+)\/restore$/.exec(path);
   if (restoreMatch) {
     let upc;
     try { upc = decodeURIComponent(restoreMatch[1]); }
@@ -257,6 +265,10 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/sync/inventory/add" && method === "POST") {
     if (!auth.permissions.canSyncWrite) return forbid();
     return sync.handleSyncInventoryAdd(request, env, auth);
+  }
+  if (path === "/api/sync/inventory/lookup" && method === "POST") {
+    if (!auth.permissions.canSyncWrite) return forbid();
+    return sync.handleSyncInventoryLookup(request, env, auth);
   }
 
   // --- CoPOS simulator + bridge (/co-pos area) ------------------------------

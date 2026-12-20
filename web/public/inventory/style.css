@@ -235,6 +235,7 @@ tbody tr { cursor: pointer; user-select: none; }
 tbody tr:nth-child(odd) td { background: #fafafa; }
 tbody tr:hover td { background: #f2f7ff; }
 tbody tr.selected td { background: #dcecff !important; }
+tbody tr.focused td { background: #eef5ff !important; outline: 1px solid rgba(0, 122, 255, 0.45); }
 
 tbody tr.level-expired td { background: #ffe3e1 !important; color: #7a1a1a; }
 tbody tr.level-today td { background: #fff1cc !important; color: #6b4a00; }
@@ -501,6 +502,7 @@ body.is-mobile .anomaly-chip { font-size: 10px; padding: 1px 6px; }
 .undo-item { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; cursor: pointer; font: inherit; }
 .undo-item:hover { background: var(--separator); }
 .undo-item.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.18); background: #eef5ff; }
+.undo-item.selected::after { content: "✓ selected"; align-self: flex-end; font-size: 11px; font-weight: 700; color: var(--accent); }
 .undo-item .undo-time { font-size: 12px; color: var(--secondary); }
 .undo-item .undo-summary { font-size: 14px; line-height: 1.35; }
 
@@ -534,3 +536,11 @@ body.is-mobile .anomaly-chip { font-size: 10px; padding: 1px 6px; }
   white-space: nowrap;
 }
 tbody tr.discontinued-row td:nth-child(3) { color: #6b7280; }
+
+/* All databases view: read-only combined catalog */
+#headRow th.database-col,
+#entriesBody td.database-col { display: none; }
+body.all-databases-view #headRow th.database-col,
+body.all-databases-view #entriesBody td.database-col { display: table-cell; }
+body.all-databases-view #headRow th[data-col="status"] .row-select { display: none; }
+body.all-databases-view #entriesBody .status-cell { white-space: nowrap; }

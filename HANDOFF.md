@@ -21,6 +21,32 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Multi-select undo, All databases view & debug fixes (2026-12-20)** — both
+  desktop apps and web apps now list the last 10 edits per user and support
+  selecting multiple history entries to undo newest-first
+  (`undo_history_entries` on desktop; web loop stops at first conflict and
+  reports partial success). Inventory desktop/web Database selectors gained a
+  read-only **All databases** view combining every active aisle database with a
+  Database column, combined stats, search, sort and export; duplicate UPCs use
+  `slug::upc` row keys. **Move to:** now moves selected products to another
+  aisle database (not a category), with optional discontinued status and an
+  undoable `move-db` history row; web inventory laptop/phone selection is
+  checkbox-only (row/card bubble only highlights), phone cards show plain-text
+  category, and desktop lookup results post to
+  `POST /api/sync/inventory/lookup` so cloud lookup queues are cleared after
+  desktop identification. **Latest Worker deploy:
+  `28c346f4-b82c-4194-9f33-4fdfc20d71b1`** (shell cache
+  `spoiled-rotten-shell-v21`). Live verified `/api/health` 200 + security
+  headers, `/inventory/`, `/inventory/app.js`, `/inventory/style.css`,
+  `/camera-scan.css`, `/spoilage/app.js`, `/sw.js`; authenticated production
+  all-databases state returned 4,188 products across 18 DBs and the
+  authenticated UI rendered the read-only view; local D1 API verified move,
+  move undo, all-state, lookup sync clearing cloud/local queues, 10-entry
+  history, and local browser verified multi-select undo + desktop/phone All
+  databases view. Tests: **barcode-inventory 135/135**, **spoilage 36/36**,
+  **web 62/62**, **copos-bridge 42/42**, **copos-sim 42/42**. Older entries
+  below are dated historical snapshots (where they say last 4 or Move to
+  category, current behavior is last 10 + multi-select and Move to database).
 - **Dedicated CoPOS Cloudflare D1 + bridge parity/scope (2026-12-20)** — the CoPOS area now has its **own D1 database** `copos-tracker-db` (ID `52a96d31-d9df-4a65-be2d-f93a523d2019`, Worker binding `COPOS_DB`), completely separate from the inventory+spoilage DB (`spoilage-tracker-db`, binding `DB`). Migration `migrations/0010_copos.sql` was applied to the new DB; production CoPOS data already present in the shared DB (18,511 items / 148 categories / 17 departments) was exported (backups in hidden scratch `prod-backup/pre-split-20261220.sql` and `copos-data-20261220.sql`) and copied into the new DB before the switch, then `migrations/0012_drop_copos_from_main.sql` dropped the legacy `copos_*` tables from `spoilage-tracker-db`. `src/copos_sim.js` now uses `env.COPOS_DB` for every `copos_*` query; app source stays on `env.DB` inventory tables and bridge inventory writes stay on `env.DB`. **Worker deploy `60977ef0-738c-4045-a4c3-3cb780b1aec1`** — live `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/`, `lib/format.js`, `bridge/app.js` return 200 with new markers; unauthenticated `/api/copos/*` return 401; new DB holds 18,511 items. **Bridge parity & import scoping:** desktop and web Export/Import have database-scope selectors (desktop shared checkboxes; web shared picker; server `db_slugs`, CLI `--db-scope`), so selecting one database only matches/updates that database; adding an existing target outside scope is refused (new target label explicit). Sequential price → vendor/cost imports have desktop + local D1 API regression tests proving all three values persist. Desktop bridge gained `.xlsx/.xlsm` item import, counts Compare/Apply GUI, Save ZIP, Reset auto codes, editable target combobox; web bridge gained staged ITMCAT category reference for item preview/apply, sale/movement/TLOG summary parsers (TLOG nets returns), selected-scope target choices, and corrected import section numbering. Tests: web **60/60**, `copos-bridge` **42 + 1 integration**, `copos-sim` **42**, spoilage **35/35**, `barcode-inventory` **124/124**.
 - **Bridge runs on CoPOS sim database (2026-12-20)** — desktop `copos-bridge` now defaults to the built `copos-sim/copos-sim.db` CoPOS `items` database for preview/export/import (18,511 items) instead of `barcode-inventory/databases`. The top **Database** field can temporarily switch to another `.db` or barcode-inventory folder for an import (`DB file…`, `Folder…`, `Sim DB`, `Reload`); changes are not persisted, so a fresh launch / **Sim DB** returns to the built simulator DB. Imports update CoPOS `items` fields directly (description/brand_code/vendor_code/category_code/pack_size/unit_srp/unit_cost/qty_on_hand), insert new items into `items`, fill empty target rows only, and back up next to the sim DB; counts apply update `qty_on_hand`. Legacy barcode-inventory folder imports remain supported. Tests at that stage: `copos-bridge` 39 + 1 integration (now 42 + 1; web now 60/60; sim 42).
 - **CoPOS vendor/cost field imports (2026-12-20)** — desktop `copos-bridge` and web `/co-pos/bridge/` now expose **Vendor (Vendor Code)** and **Cost (Unit Cost)** as independently selectable import fields with 8 field checkboxes and `Vendors only` / `Costs only` / `Prices only` / `All fields` presets. Matched rows fill empty fields or report conflicts; overwrite amends only selected fields; new rows contain only selected fields; `--no-new` / **Create new items** off / **Do not create new items** restricts imports to existing entries. Desktop applies to modern `vendor`/`cost` columns (legacy schema capability-gated); web updates existing rows via field metadata and inserts/revives target rows with vendor/cost. Tests at that stage: web 57/57, `copos-bridge` 39 + 1 integration, `copos-sim` 42 (now 60/60 and 42 + 1). Deployed Worker `3b384025-dce2-45b6-90c5-e33518e2fb25` (supersedes `c8922f61-c1fc-4129-a0d1-e90e0ca4c65e`); verified live assets/markers and local D1 vendor-only/cost-only amend flows (price untouched).
@@ -199,8 +225,8 @@
   active products / 16 active expirations / 0 history rows; Worker deployed
   **`fabe08e1-4b75-473a-8a89-02bcd4a842af`** with shell cache `v14` and
   matching asset hashes verified.
-- `python3 -m unittest test_spoilage`: **35 offline tests** (now including
-  undo history add/edit/throw/delete/inventory-check, conflicts, per-user
+- `python3 -m unittest test_spoilage`: **36 offline tests** (now including
+  multi-select newest-first undo, undo history add/edit/throw/delete/inventory-check, conflicts, per-user
   listing, restore sync payload/pending protection); desktop GUI verified
   under Xvfb (delivery dialog, inventory-check lot loop, thrown-away
   dialog/strikethrough, report, recipients, plus new table headings and audit
@@ -861,7 +887,7 @@ multi-select + bulk re-lookup + security headers + single-tone camera scan ding
 `8927721f-0daf-4654-b836-31b7fc74f584` (supersedes
 `b897ad6d-2cb1-4157-8ee6-988a7a0e6e8a`; D1 migrations 0005, 0006, 0007, and
 0008 applied remote; pre-0008 export backup kept in scratch).
-Tests: `cd web && npm test` (Node built-in test runner, 36 tests) plus
+Tests: `cd web && npm test` (Node built-in test runner, 62 tests) plus
 `python3 -m unittest test_spoilage` (32) and
 `python3 -m unittest test_inventory` (111). Production verification after
 deploy: `/api/health` 200 with HSTS/CSP/XCTO/XFO/Permissions headers;
@@ -910,13 +936,13 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v19`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v21`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |
 | `web/migrations/0001_init.sql` ... `0008_product_fields.sql` | D1 schema: init/inventory/queue/users+conflict/per-field metadata+device/stage-one location+entry_mode+report_recipients/thrown_away (`expirations.client_key` from 0001 now used for desktop↔D1 sync) |
 | `web/public/outbox.js` | shared offline outbox queue + device-label helper (classic script) |
-| `web/tests/` | Node tests (`npm test`, 36 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, session cookies, camera mobile detection/normalization/error copy/Web Audio ding |
+| `web/tests/` | Node tests (`npm test`, 62 tests): fields conflicts, lookup mapping/parity, offline outbox, stage-one report/recipients, thrown-away remaining, mapEntry sync fields, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases state |
 | `web/scripts/push_inventory.py` | local databases → cloud snapshot |
 
 ## Key behaviours / pitfalls

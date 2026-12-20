@@ -53,7 +53,7 @@ test("recordEdit stores snapshots/changes, lowercases username and prunes", asyn
   assert.equal(calls[1].args[6], 20);
 });
 
-test("listRecentHistory parses changes and limits to 4 by default", async () => {
+test("listRecentHistory parses changes and limits to 10 by default", async () => {
   const { env, calls } = fakeEnv(null, [[
     { id: 9, action: "scan", target: "111", summary: "Scan test",
       actor: "Zack", created_at: "2026-12-19T00:00:00Z",
@@ -82,7 +82,7 @@ test("handleHistoryList validates app and scopes inventory history by database",
   const body = await ok.json();
   assert.equal(body.scope, "dairy");
   assert.equal(body.user.username, "zack");
-  assert.equal(body.limit, 4);
+  assert.equal(body.limit, 10);
   assert.match(calls[0].sql, /inventory_databases/);
   assert.equal(calls[0].args[0], "dairy");
   assert.equal(calls[1].args[1], "dairy");

@@ -97,12 +97,25 @@ async function dbList(env) {
 // State + database management
 // ---------------------------------------------------------------------------
 
+export const ALL_DATABASES_SLUG = "__all__";
+
 export async function handleInventoryState(env, url) {
   const databases = await dbList(env);
   const wanted = (url.searchParams.get("db") || "").trim();
-  let selected = databases.find((d) => d.slug === wanted) || databases[0] || null;
+  const allDatabases = wanted === ALL_DATABASES_SLUG;
+  let selected = allDatabases
+    ? { slug: ALL_DATABASES_SLUG, label: "All databases" }
+    : (databases.find((d) => d.slug === wanted) || databases[0] || null);
   let products = [];
-  if (selected) {
+  if (allDatabases) {
+    const res = await env.DB.prepare(
+      `SELECT p.* FROM inventory_products p
+         JOIN inventory_databases d ON d.slug = p.db_slug AND d.deleted = 0
+       WHERE p.deleted = 0
+       ORDER BY p.last_scanned_at DESC, d.sort_order ASC, d.label COLLATE NOCASE ASC, p.upc ASC`
+    ).all();
+    products = (res.results || []).map(mapProduct);
+  } else if (selected) {
     const res = await env.DB.prepare(
       `SELECT * FROM inventory_products
        WHERE db_slug = ? AND deleted = 0
@@ -115,6 +128,7 @@ export async function handleInventoryState(env, url) {
     databases,
     categories,
     db_slug: selected ? selected.slug : "",
+    all_databases: allDatabases,
     products,
     stats: {
       products: products.length,

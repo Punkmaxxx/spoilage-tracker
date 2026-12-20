@@ -51,7 +51,7 @@
   let pendingConflict = null;
   let activityTimer = null;
   let undoEntries = [];
-  let undoSelectedId = null;
+  let undoSelectedIds = new Set();
   let undoBusy = false;
   let undoActor = "";
 
@@ -146,7 +146,7 @@
     if (el.undoBtn) {
       el.undoBtn.disabled = !p.canWriteSpoilage;
       el.undoBtn.title = p.canWriteSpoilage
-        ? "List your last 4 spoilage edits and selectively undo one"
+        ? "List your last 10 spoilage edits and selectively undo one"
         : "Your permission level cannot undo spoilage changes";
     }
     updateModeButtons();
@@ -824,7 +824,11 @@
 
   function updateUndoApplyState() {
     if (!el.undoApplyBtn) return;
-    el.undoApplyBtn.disabled = undoBusy || !undoSelectedId;
+    const count = undoSelectedIds.size;
+    el.undoApplyBtn.disabled = undoBusy || count === 0;
+    el.undoApplyBtn.textContent = count > 1
+      ? `Undo selected changes (${count})`
+      : "Undo selected change(s)";
   }
 
   function renderUndoEntries() {
@@ -839,9 +843,9 @@
       for (const entry of undoEntries) {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "undo-item" + (Number(entry.id) === Number(undoSelectedId) ? " selected" : "");
+        btn.className = "undo-item" + (undoSelectedIds.has(Number(entry.id)) ? " selected" : "");
         btn.dataset.id = String(entry.id);
-        btn.setAttribute("aria-pressed", Number(entry.id) === Number(undoSelectedId) ? "true" : "false");
+        btn.setAttribute("aria-pressed", undoSelectedIds.has(Number(entry.id)) ? "true" : "false");
         const when = document.createElement("span");
         when.className = "undo-time";
         when.textContent = formatUndoTime(entry.created_at);
@@ -850,7 +854,9 @@
         summary.textContent = entry.summary || entry.action || "Edit";
         btn.append(when, summary);
         btn.addEventListener("click", () => {
-          undoSelectedId = Number(entry.id);
+          const id = Number(entry.id);
+          if (undoSelectedIds.has(id)) undoSelectedIds.delete(id);
+          else undoSelectedIds.add(id);
           renderUndoEntries();
         });
         el.undoList.appendChild(btn);
@@ -864,10 +870,10 @@
       const data = await api("/api/history?app=spoilage");
       if (state.modal !== "undo") return;
       undoEntries = Array.isArray(data.entries) ? data.entries : [];
-      undoSelectedId = null;
+      undoSelectedIds = new Set();
       const user = data.user || {};
       undoActor = user.actor || user.username || "you";
-      el.undoWho.textContent = `Showing the last ${data.limit || 4} edits by ${undoActor}. Select one change to undo.`;
+      el.undoWho.textContent = `Showing the last ${data.limit || 10} edits by ${undoActor}. Select one or more changes to undo.`;
       renderUndoEntries();
     } catch (err) {
       if (state.modal !== "undo") return;
@@ -885,7 +891,7 @@
       return;
     }
     undoEntries = [];
-    undoSelectedId = null;
+    undoSelectedIds = new Set();
     undoBusy = false;
     undoActor = "";
     state.modal = "undo";
@@ -899,32 +905,65 @@
   }
 
   async function applyUndoSelected() {
-    if (!undoSelectedId || undoBusy) return;
+    if (!undoSelectedIds.size || undoBusy) return;
     undoBusy = true;
     updateUndoApplyState();
     el.undoError.textContent = "";
-    const historyId = undoSelectedId;
+    const slug = state.dbSlug;
+    const ids = [...undoSelectedIds].sort((a, b) => b - a);
+    const summaries = [];
+    let failure = null;
     try {
-      const res = await api("/api/spoilage/undo", {
-        method: "POST",
-        body: { id: historyId, op_id: opId() },
-      });
-      undoBusy = false;
-      closeModal();
-      notice(`Undone${res && res.summary ? `: ${res.summary}` : " recent change"}.`);
-      scheduleActivityRefresh();
-      try {
-        await loadData({ quiet: true });
-      } catch (_) { /* undo already applied; next refresh will pick it up */ }
-    } catch (err) {
-      undoBusy = false;
-      const message = (err && err.offline)
-        ? "Undo needs a connection." : (err.message || "Could not undo that edit.");
-      if (err && err.status === 404) {
-        await loadUndoEntries();
+      for (const historyId of ids) {
+        try {
+          const res = await api("/api/spoilage/undo", {
+            method: "POST",
+            body: { id: historyId, op_id: opId() },
+          });
+          summaries.push((res && res.summary) || "");
+        } catch (err) {
+          failure = err;
+          break;
+        }
       }
-      el.undoError.textContent = message;
+      if (!failure) {
+        undoBusy = false;
+        closeModal();
+        if (ids.length === 1) {
+          notice(`Undone${summaries[0] ? `: ${summaries[0]}` : " recent change"}.`);
+        } else {
+          notice(`Undone ${ids.length} changes.`);
+        }
+        scheduleActivityRefresh();
+        try {
+          await loadData({ quiet: true });
+        } catch (_) { /* undo already applied; next refresh will pick it up */ }
+        return;
+      }
+      undoBusy = false;
+      if (summaries.length) {
+        try {
+          await loadData({ quiet: true });
+        } catch (_) { /* undo already applied; next refresh will pick it up */ }
+      }
+      let message = (failure && failure.offline)
+        ? "Undo needs a connection." : (failure.message || "Could not undo that edit.");
+      if (summaries.length) {
+        message = `Undid ${summaries.length} of ${ids.length} changes. ${message}`;
+      }
+      if (summaries.length || (failure && failure.status === 404)) {
+        await loadUndoEntries();
+        el.undoError.textContent = message;
+      } else {
+        renderUndoEntries();
+        el.undoError.textContent = message;
+      }
       updateUndoApplyState();
+    } finally {
+      if (undoBusy) {
+        undoBusy = false;
+        updateUndoApplyState();
+      }
     }
   }
 

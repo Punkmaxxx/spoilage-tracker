@@ -5,8 +5,8 @@ One Cloudflare Worker + D1 backend serving two apps on **https://spoiled-rotten.
 | URL | App |
 |---|---|
 | `/` | landing page linking both apps (shared login session) |
-| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email, **Undo changes…** per-user last-4 query modal, mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
-| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, SRP/Cost/Vendor fields + shelf/back stock split with recount warning, Audit catalog (green new / amber unscanned rows) & Audit inventory modes (own toolbar row), Anomalies popup, **Undo changes…** per-user last-4 query modal, **multi-select bulk +1/−1 quantity, bulk category/discontinued changes, delete and re-lookup**, **Manage categories…** rename/delete dialog, product edit modal with **Save changes** (stay open) and **Save & close**, Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker in the main table; compact mobile cards + read-only scrollable Table mode |
+| `/spoilage/` | **Spoilage Tracker** — expiration-date & incoming-stock log; Delivery check-in + Inventory check modes, thrown-away popup with strikethrough rows and remaining stock, color-coded 7-day week report with red flags, admin report recipients + Send email, **Undo changes…** per-user last-10 multi-select query modal, mobile browser gets camera barcode scanner + mobile card/bottom-sheet layout |
+| `/inventory/` | **Barcode Inventory** — labeled aisle databases, scanner (including phone camera on mobile browsers), per-database persistent lookup queue, SRP/Cost/Vendor fields + shelf/back stock split with recount warning, Audit catalog (green new / amber unscanned rows) & Audit inventory modes (own toolbar row), Anomalies popup, **Undo changes…** per-user last-10 multi-select query modal, **All databases** read-only combined view (Database column, combined stats, search/sort/export), **checkbox-only selection**, **multi-select bulk +1/−1 quantity, Move to another aisle database + discontinued changes, delete and re-lookup**, **Manage categories…** rename/delete dialog, product edit modal with **Save changes** (stay open) and **Save & close**, Sync Data modal (additive push/pull/merge or local wipe & refresh), 30s multi-user auto-refresh, online lookup, inline category picker on laptop; compact phone cards (plain-text category) + read-only scrollable Table mode |
 | `/api/*` | REST API, auth, and sync endpoints |
 
 Both apps share one password session (`APP_PASSWORD` Worker secret), one D1
@@ -17,11 +17,11 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 
 - **Shared multi-user cloud backend** — one Cloudflare Worker + D1 at `spoiled-rotten.date` with authenticated admin/staff/read-only roles.
 - **`/spoilage/`** — delivery and inventory-check modes, thrown-away tracking with strikethrough, status list, 7-day color report with red flags, recipient management and immediate email.
-- **`/inventory/`** — labeled aisle databases, scanner and persistent per-database lookup queue, online enrichment and category inference, multi-select bulk actions (+1/−1 Qty, **Move to:** category picker — formerly Bulk category… — with optional Discontinued change, Delete, Re-lookup selected) and a **Manage categories…** rename/delete dialog mirrored with the desktop app.
+- **`/inventory/`** — labeled aisle databases + read-only **All databases** view, scanner and persistent per-database lookup queue, online enrichment and category inference, checkbox-only multi-select bulk actions (+1/−1 Qty, **Move to:** another aisle database with optional Discontinued change, Delete, Re-lookup selected), and a **Manage categories…** rename/delete dialog mirrored with the desktop app.
 - **Product fields** — Vendor, SRP, Cost, Shelf stock, Back stock and Discontinued; edit-window recount warning when the stock split does not match quantity on hand; discontinued products stay in the catalog (and sync/export) with a row badge and a details checkbox.
 - **Audit catalog** — green highlights for newly added items, amber for unscanned catalog items, and an Anomalies popup; plus Audit inventory and bulk re-lookup/delete/quantity/category actions.
 - **Category management** — **Manage categories…** lists categories with usage counts for the current database; Rename (`PATCH /api/inventory/categories`) updates every active product across all databases and replaces the category row (tombstone old + active new) for desktop sync; Delete (`DELETE /api/inventory/categories`) refuses while any product still uses the category and otherwise tombstones the unused row. Desktop apps queue the same operations with `ensure:true` so unused preset defaults sync too; cloud category tombstones are applied to desktop registries on pull.
-- **Undo changes…** — both web apps show a query window listing the last 4 edits by the signed-in user; selectively undo a scan, quantity/field edit, add, delete, thrown-away mark, or inventory-check lot replacement. Stale same-field conflicts are refused (409) until newer edits are undone; entries are removed from history as they are undone.
+- **Undo changes…** — both web apps show a query window listing the last 10 edits by the signed-in user and allow selecting multiple entries; they are undone newest-first, stopping at the first conflict with a partial-success report. Undo a scan, quantity/field edit, add, delete, thrown-away mark, or inventory-check lot replacement. Stale same-field conflicts are refused (409) until newer edits are undone; entries are removed from history as they are undone.
 - **Sync and offline support** — additive Sync Data, two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
 - **Mobile support** — mobile camera barcode scanner, compact cards and a read-only scrollable Table mode with heading sorting.
 - **Admin tooling** — users/roles, report recipients, activity log, trigger-protected daily email and lookup-queue drain.
@@ -41,7 +41,7 @@ immediately visible to `/spoilage/` through the `reference_products` view.
 | `reference_products` (view) | unique UPC product, first database by `sort_order`; used by Spoilage Tracker |
 | `meta` | includes the monotonic `sync_rev` revision clock |
 | `sync_ops` | idempotent operation cache keyed by `op_id` (offline outbox replays) |
-| `edit_history` | per-user recent edit history for selective undo: `app` (`inventory`/`spoilage`), `scope` (inventory db slug; empty for spoilage), `username`, `actor`, `action`, `target`, `summary`, `before_json`, `after_json`, `changes_json`, `created_at`; indexed `(app, scope, username, id DESC)`; pruned to 20/user, last 4 listed |
+| `edit_history` | per-user recent edit history for selective undo: `app` (`inventory`/`spoilage`), `scope` (inventory db slug; empty for spoilage), `username`, `actor`, `action`, `target`, `summary`, `before_json`, `after_json`, `changes_json`, `created_at`; indexed `(app, scope, username, id DESC)`; pruned to 20/user, last 10 listed |
 
 `products` from the first Worker version is kept but unused.
 
@@ -65,14 +65,14 @@ GET    /api/report?days=6        coming-week report + red_flags (default days=6 
 GET    /api/report/recipients    admin: stored running list + env fallback/effective
 PUT    /api/report/recipients    admin: replace recipient list {emails:[…] or text}
 POST   /api/report/send-email    admin: send coming-week report now via Brevo
-GET    /api/history              ?app=spoilage → last 4 edits by signed-in user; ?app=inventory&scope=slug → last 4 for that DB
-POST   /api/spoilage/undo        {id} selectively undo one of your last-4 spoilage edits (409 when newer edits conflict; op_id idempotent)
+GET    /api/history              ?app=spoilage → last 10 edits by signed-in user; ?app=inventory&scope=slug → last 10 for that DB
+POST   /api/spoilage/undo        {id} selectively undo one of your last-10 spoilage edits (409 when newer edits conflict; op_id idempotent; web UI applies multiple selected ids newest-first)
 POST   /api/sync/spoilage        desktop↔D1 entry sync (push/pull/tombstones, per-field merge, restore:true resurrects an undone delete)
 ```
 
 **Inventory**
 ```
-GET    /api/inventory/state?db=slug     databases + categories + selected DB products
+GET    /api/inventory/state?db=slug     databases + categories + selected DB products; ?db=__all__ returns combined read-only All databases products (each with db_slug)
 POST   /api/inventory/databases         {label} create labeled database
 PATCH  /api/inventory/databases/:slug   rename (Default protected)
 DELETE /api/inventory/databases/:slug   delete (Default protected)
@@ -89,16 +89,17 @@ POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
 POST   /api/inventory/products/:upc/restore?db=slug  admin/desktop sync: restore a soft-deleted product snapshot (idempotent op_id; used by Undo delete)
-POST   /api/inventory/undo              {db, id} selectively undo one of your last-4 inventory edits (409 when newer edits conflict)
+POST   /api/inventory/products/:upc/move   move a product to another aisle database {from_db,to_db,base_rev,discontinued?,op_id}; undoable move-db history
+POST   /api/inventory/undo              {db, id} selectively undo one of your last-10 inventory edits (409 when newer edits conflict; web UI applies multiple selected ids newest-first)
 POST   /api/sync/inventory/add          additive-only Sync Data push (missing DBs/categories/products; never overwrites)
 GET    /api/sync/inventory/export       active catalog snapshot (databases + categories + products + rev) for Sync Data pull
 ```
 
-**Undo changes… (per-user last 4 edits, 2026-12-19):** both apps expose an
+**Undo changes… (per-user last 10 edits, multi-select, 2026-12-20):** both apps expose an
 **Undo changes…** button (`#undoBtn`) opening `#undoModal`, which fetches
 `GET /api/history?app=…` (scoped by current `db_slug` for inventory) and lists
-the signed-in user's last 4 edits (timestamp + readable summary; click a row,
-then **Undo selected change**). History is recorded best-effort in D1
+the signed-in user's last 10 edits (timestamp + readable summary; toggle one or more rows; apply sends selected ids newest-first),
+then **Undo selected change(s)**; multiple selected entries are undone newest-first and stop at the first conflict with a partial-success report). History is recorded best-effort in D1
 `edit_history` by `src/history.js` from real mutation handlers only:
 inventory scans/new adds, quantity/field edits, deletes; spoilage create
 (`add-checkin`), edit/throw-away, delete, and inventory-check lot replacement
@@ -117,16 +118,18 @@ spoilage edits, while restoring deleted rows requires admin. Browser flows
 verified locally (login → Undo changes → select → undo → updated notice/data)
 and production asset hashes/route status verified.
 
-**Move to: category label (2026-12-20):** `/inventory/`'s multi-select category action now reads **Move to:** (`#bulkCatBtn`, shows `Move to: (N)` when multiple selected; modal title "Move to category", `Move N selected product(s) to a category:` preview, Destination category label, optional "Also change discontinued status (optional)" field, `Move selected` primary). Moving shows `Moved N of M selected product(s) to "…"` and preserves selection. Desktop `barcode-inventory` has matching **Move to:** audit-row button + "Move to category" dialog (`Move selected`); Manage categories delete refusal directs users to `Move to:`. Shell cache `spoiled-rotten-shell-v19`.
+**Move to another aisle database (2026-12-20):** `/inventory/` and desktop `barcode-inventory` **Move to:** moves selected products to a different aisle database (`POST /api/inventory/products/:upc/move`, body `{from_db,to_db,base_rev,discontinued?,op_id}`), not a different category. The modal/title reads **Move to another aisle database**, lists other databases, offers optional discontinued status, and preserves selection; notices read `Moved N of M selected product(s) to database "…"`. Server `performProductMove` copies the product field set, soft-deletes source, revives a destination tombstone, refuses active duplicates with 409, transfers pending lookup queue entries, and records undoable `move-db` history under the source DB. Undoing a move returns the product only while the destination row still matches the recorded after-rev. Categories are changed via the row category selector/details dialog, **Manage categories…**, or bulk category controls.
 
 **Product modal Save changes / Save & close (2026-12-20):** `/inventory/` product details modal (also Amend stock for staff and mobile) now has two save buttons: `#pfSaveBtn` **Save changes** (`type=button`, saves and keeps the modal open, updating `state.editing` + modal meta/rev so subsequent edits use the fresh revision baseline) and primary `#pfSaveCloseBtn` **Save & close** (`type=submit`, saves then closes; Enter triggers it). Validation errors, server errors, offline saves and 409 conflict resolution all honor close-versus-stay; no-changes closes for Save & close and shows `No changes to save.`. Desktop `DetailPopover` has the same primary **Save & close** (`_save(close_after=True)`) beside **Save changes**; Xvfb/browser verified. Shell cache `spoiled-rotten-shell-v18`.
 
 **Multi-select + bulk actions (inventory web app):** every product's Status
-cell has a selection checkbox (`input.row-select`), the Status header has a
-tri-state **select-all-visible** checkbox, and on desktop **Ctrl/Cmd-click**
-toggles a row while **Shift-click** selects a range in current sorted/filtered
-order (mobile uses the 20px touch checkboxes). Selection survives re-renders
-and auto-refreshes, and clears on database switch/logout. The toolbar has
+cell has a selection checkbox (`input.row-select`) and the Status header has a
+tri-state **select-all-visible** checkbox. Checkboxes are the ONLY multi-select
+trigger on laptop and phone; clicking/tapping the row/card bubble only
+highlights that single item (clears checkbox selection and never checks a box
+or re-renders the row, so double-click edit works). Phone compact cards show
+category as plain text (no inline select). Selection survives re-renders and
+auto-refreshes, and clears on database switch/logout. The toolbar has
 **+1 Qty** / **−1 Qty** (staff/admin quantity permission; loops over all
 selected rows, preserving shelf/back split and queueing offline PATCHes),
 admin-only **↻ Re-lookup selected** (`#relookupBtn`, label shows the selected
@@ -134,13 +137,24 @@ count and `Re-lookup running…` while busy; sequential
 `POST /api/inventory/relookup` with fresh `op_id`s, reports
 `Re-lookup finished: …` and stops when offline), and **Move to:** on the
 audit row (`#bulkCatBtn`, shows selected count as `Move to: (N)`; opens
-`#bulkCatModal` titled “Move to category” with Destination category + optional
-Discontinued status = leave unchanged / mark discontinued / mark active;
-"Leave category unchanged" is the default for mixed-category selections;
-formerly labeled Bulk category…). Move to:/discontinued loops sequentially over
-selected rows via `PATCH /api/inventory/products/:upc`, recording per-row
-history, updating local state once at the end, preserving selection, and
-queueing offline PATCHes; a 409 conflict stops cleanly with a notice.
+`#bulkCatModal` titled **Move to another aisle database** listing other aisle
+databases + optional Discontinued status = keep / mark discontinued / mark
+active). Move to loops sequentially over selected rows via
+`POST /api/inventory/products/:upc/move`, recording undoable `move-db` history,
+updating local state once at the end, preserving selection, and queueing
+offline POSTs; a 409 conflict stops cleanly with a notice.
+
+**All databases view (inventory web + desktop):** the Database selector lists
+**All databases** at the top. `GET /api/inventory/state?db=__all__` joins all
+active databases and returns combined products (each with `db_slug`), combined
+stats and the read-only flag; desktop loads each local DB similarly and adds a
+Database column. Search, sorting (including Database sort key) and CSV/JSON
+export work across the combined catalog; duplicate UPCs stay distinct by
+`slug::upc` row keys. All mutations (scanning, edit, delete, quantity, Move to,
+re-lookup, Undo, Sync Data, audits, database/category management) are disabled
+and guarded in All databases view; phone compact cards show the database label
+next to brand while Table mode shows the Database column. Switch back to a
+specific database to edit.
 **Edit product…** is enabled only when exactly one product is selected;
 **Delete** deletes the single product (as before) or, with multiple selected,
 confirms and deletes all selected products sequentially (stops on
@@ -592,6 +606,8 @@ The static shells and their JS modules are served by Workers Assets; every `/api
 
 `migrations/0010_copos.sql` creates the simulator tables **in the dedicated `copos-tracker-db` database**: `copos_items` (73 template columns mirroring `copos-sim` minus `old_code`, with `rev`, timestamps, indices), `copos_categories`, `copos_locations`, `copos_counts`, `copos_sales_headers`, `copos_sales_lines`, and `copos_meta` (`store_name`, `tax_rate=7.0`, `member_discount_rate=10.0`, `next_category_int`, `rev`). Apply it to `copos-tracker-db` via `npx wrangler d1 execute copos-tracker-db --remote --file=migrations/0010_copos.sql`; `migrations/0012_drop_copos_from_main.sql` removes legacy `copos_*` tables from the main DB. Production `copos-tracker-db` was populated from the pre-split shared tables (18,511 items / 148 categories / 17 departments copied; full backup in hidden scratch `prod-backup/pre-split-20261220.sql`) before the switch. Import a terminal export via `10.6` (or batched `POST /api/copos/sim/import/rows`); the local 18,511-row `databasedec2026.xlsx` is git-ignored and not committed.
 
+**Deployed 2026-12-20 (multi-select undo, All databases view, move-to-database, lookup sync):** latest Worker version `28c346f4-b82c-4194-9f33-4fdfc20d71b1` (shell cache `spoiled-rotten-shell-v21`; supersedes `542407d7-391b-4e90-928c-2a81cb94b03b`, `cf9ffcf4-a870-448b-98e1-2b55a3efebc9`). Web `/inventory/` and desktop `barcode-inventory` gained the read-only **All databases** view (server `GET /api/inventory/state?db=__all__`, Database column, combined stats/search/sort/export; all edits/scanning/undo/sync disabled), multi-select Undo changes… (last 10; toggle multiple entries, newest-first sequential undo with partial conflict report), **Move to:** another aisle database (`POST /api/inventory/products/:upc/move`, undoable `move-db` history), checkbox-only selection on laptop/phone (bubble highlights only; phone cards show plain-text category), and desktop lookup propagation to `POST /api/sync/inventory/lookup` clearing cloud/local lookup queues. Live checks: `/api/health` 200 + HSTS/CSP; `/inventory/`, `/inventory/app.js`, `/inventory/style.css`, `/camera-scan.css`, `/spoilage/app.js`, `/sw.js` 200 with markers (`All databases (view only)`, `ALL_DB_SLUG`, `database-col`, `undoSelectedIds`, `Undo selected changes`, `Move to another aisle database`, `List your last 10 edits`, `spoiled-rotten-shell-v21`); unauthenticated `/api/inventory/state` and `/api/history` 401. Authenticated production check: `/api/inventory/state?db=__all__` returned 4,188 products across 18 databases and the UI rendered the read-only view; `/api/history` limit 10. Tests: **web 62/62**, **inventory 135/135**, **spoilage 36/36**, **copos-bridge 42/42**, **copos-sim 42/42**.
+
 **Deployed 2026-12-20 (CoPOS D1 split + bridge parity/scope):** latest Worker version `60977ef0-738c-4045-a4c3-3cb780b1aec1` adds the dedicated `COPOS_DB` binding (`copos-tracker-db`, ID `52a96d31-d9df-4a65-be2d-f93a523d2019`, 18,511 items copied before switch); migration `0012_drop_copos_from_main.sql` dropped legacy `copos_*` tables from `spoilage-tracker-db`; `src/copos_sim.js` uses `env.COPOS_DB` for every simulator query while `env.DB` remains inventory/spoilage. Web bridge adds shared Export/Import database scope (`db_slugs`), staged ITMCAT category reference (`categories_by_code`), browser sale/movement/TLOG summary parsers, selected-scope target choices and scoped count apply; desktop parity adds shared database scope, XLSX/XLSM import, counts Compare/Apply GUI, Save ZIP, mapping reset and editable target. Live checks: `/`, `/co-pos/`, `/co-pos/sim/`, `/co-pos/bridge/`, `/co-pos/lib/format.js`, `/co-pos/bridge/app.js` 200 with new markers (`importDbPicker`, `parseTlogText`, `tlogSummary`, `db_slugs`, `categories_by_code`); unauth `/api/copos/sim/state` and `/api/copos/bridge/catalog` 401; `spoilage-tracker-db` has no `copos_*` tables; `copos-tracker-db` has 18,511 items. Local wrangler + disposable D1 API verified single-database scope only updates dairy (default untouched), empty/unknown scopes 400, sequential price → vendor/cost keeps all values, scoped counts update only dairy, category reference resolves "Snack Zone". Tests: web **60/60**, `copos-bridge` **42 + 1 integration**, `copos-sim` **42**, spoilage **35/35**, inventory **124/124**.
 **Deployed 2026-12-20 (CoPOS vendor/cost field imports; superseded by 60977ef0):** Worker version `3b384025-dce2-45b6-90c5-e33518e2fb25` (supersedes `c8922f61-c1fc-4129-a0d1-e90e0ca4c65e`; shell cache remains `spoiled-rotten-shell-v19`). Web bridge adds Vendor and Cost field checkboxes with `Vendors only` / `Costs only` presets; `FIELD_SPECS` maps `Vendor Code`/`Vendor`/`Vendor Name` → `vendor` and `Unit Cost`/`Cost` → `cost`; matched rows fill empty or conflict and `overwrite` amends selected fields only, new items carry only selected fields, and `Do not create new items` restricts to existing products. Server applies vendor/cost through `changedUpdateFields`/`mergeFieldMeta` for existing rows and inserts/revives target rows with vendor/cost. Live checks: `/co-pos/bridge/` 200 with 8 field checkboxes + vendor/cost preset buttons and hints; `/co-pos/lib/plan.js` 200 with `Vendor (Vendor Code)` / `Cost (Unit Cost)`; `/co-pos/bridge/app.js` 200 with `fieldsVendorsBtn`/`fieldsCostsBtn`; unauthenticated `/api/copos/bridge/import` 401. Local D1 API verified vendor-only fill/overwrite, cost-only overwrite, vendor/cost new target row, unknown code skipped with `apply_new:false`, and untouched price/vendor/cost fields. Tests at that stage: `npm test` 57/57 (now 60/60).
 **Deployed 2026-12-20 (Move to: category UI):** latest Worker version `c8922f61-c1fc-4129-a0d1-e90e0ca4c65e` (shell cache `spoiled-rotten-shell-v19`; supersedes `9973760b-a583-49fa-8e9c-af8df3bca6d3`). Renames the selected-products category action to the requested **Move to:** wording on desktop and web (web button `#bulkCatBtn` shows `Move to:` / `Move to: (N)`; modal heading “Move to category”, label “Destination category for selected products”, apply button “Move selected”; optional discontinued status stays clearly optional; web notices read `Moved N of M selected product(s) to "…"`). No backend or D1 changes. Live checks: `/api/health` 200 with security headers, `/inventory/` 200 with `Move to:` / `Move to category` / `Move selected`, `/inventory/app.js` 200 with `Move to:` notices, `/sw.js` shell v19, unauth `/api/inventory/state` 401. Desktop Xvfb verified button text + Move selected dialog action; local browser verified selecting all 4 rows, opening the Move to modal, moving them to `Chips & Crisps` with selection preserved and notice. Tests: web **55/55**, `test_inventory` **124/124**, `test_spoilage` **35/35**.
@@ -722,7 +738,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `viewport-fit=cover` meta tags. On mobile the auto-focus of `#scanInput` is
   skipped so the keyboard does not pop over the camera CTA; manual field still
   works via tap/scan. Desktop CSS is untouched.
-- **Service worker:** shell cache `spoiled-rotten-shell-v19` pre-caches
+- **Service worker:** shell cache `spoiled-rotten-shell-v21` pre-caches
   `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js` and
   `/vendor/zxing_reader.wasm` (network-first; cache fallback offline), so the
   camera scanner and WASM fallback work offline after the shell installs.
@@ -740,7 +756,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 ## Local device copies, offline & backups
 
 - **Offline-capable web apps:** `/sw.js` caches the app shell (`/`,
-  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v19`
+  `/spoilage/`, `/inventory/` and the `/co-pos/` portal, CSS/JS; shell cache `spoiled-rotten-shell-v21`
   with **network-first** fetch so online devices always pick up new shell
   assets immediately after a deploy, cache as offline fallback; also caches
   the shared camera scanner script/styles + self-hosted barcode decoder/WASM).
@@ -796,7 +812,7 @@ sync uses `cloud_sync.py` with the same additive endpoints.
 | `src/copos_bridge.js` | CoPOS bridge API: cloud inventory catalog (`GET /api/copos/bridge/catalog`), field-selective safe item import (batch re-plan, field metadata, new-target creation permission), counts apply preserving shelf/back split |
 | `src/copos_app_source.js` | Read-only derived CoPOS view over cloud `inventory_products` / `inventory_databases` for simulator SOURCE=app |
 | `public/co-pos/` | Portal (`index.html`, `style.css`, `auth.js`), simulator (`sim/`), bridge (`bridge/`), shared stdlib browser codecs (`lib/format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v19`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
+| `public/sw.js` | service worker shell cache (`spoiled-rotten-shell-v21`, network-first + offline fallback; skips `/api/` and `/cdn-cgi/`; includes `/outbox.js`, `/camera-scan.js`, `/camera-scan.css`, `/vendor/barcode-detector.js`, `/vendor/zxing_reader.wasm`, `/co-pos/`, `/co-pos/style.css`; simulator/bridge pages require network login) |
 | `public/_headers` | static-asset hardening headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses; never served itself |
 | `public/outbox.js` | shared offline outbox queue + device-label helper (classic script loaded before each app.js) |
 | `public/camera-scan.js`, `public/camera-scan.css` | shared mobile-only camera scanner overlay (getUserMedia, viewfinder, native BarcodeDetector + ZXing WASM fallback, permission recovery) + `body.is-mobile` layout redesign |
@@ -876,7 +892,7 @@ stock/red-flag/report quantities, and `mapEntry` sync/parity fields —
 Android/iPadOS/desktop cases, EAN-13→UPC-A normalization, permission error
 copy, API surface, single-tone Web Audio beep/context unlock — `camera.test.mjs`),
 and per-user undo history helpers (`history.test.mjs`: username scoping,
-record/prune, last-4 listing, app/scope validation, snapshot parsing).
+record/prune, last-10 listing, app/scope validation, snapshot parsing).
 `copos.test.mjs` covers the shared CoPOS codecs: reciprocal ITMCAT/ITEMS/IPTMP
 export + duplicate GTIN merge, auto category code length/uniqueness, heading
 field selection, import plan matches/conflicts/new fills/duplicate CoPOS rows,
@@ -890,7 +906,7 @@ sale with sale price + tax, reports, pricing editor, constants, counts, CoPOS
 export download, TXT/ITMCAT/XLSX import, and the bridge export generation/ZIP,
 import plan, prices-only overwrite, counts preview/apply and downloads.
 Python desktop suites live in the sibling repos (`python3 -m unittest
-test_spoilage` → 35 tests incl. cloud sync push/pull/conflict/tombstone/guard
+test_spoilage` → 36 tests incl. cloud sync push/pull/conflict/tombstone/guard
 and undo history + restore payload/pending; `barcode-inventory`
 `python3 -m unittest test_inventory` → 115 tests incl. undo history and
 cloud restore outbox).

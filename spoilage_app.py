@@ -867,7 +867,7 @@ class ReportDialog(tk.Toplevel):
 
 
 class UndoHistoryDialog(tk.Toplevel):
-    """Query window listing the last four edits for this desktop user."""
+    """Query window listing the last ten edits for this desktop user."""
 
     def __init__(self, parent, store, on_undone=None):
         super().__init__(parent)
@@ -890,8 +890,8 @@ class UndoHistoryDialog(tk.Toplevel):
         actor = store.history_actor()
         tk.Label(
             wrap,
-            text=f"Showing the last 4 edits by {actor} in this store. "
-                 "Select one change to undo.",
+            text=f"Showing the last 10 edits by {actor} in this store. "
+                 "Select one or more changes (Ctrl/Shift-click) to undo.",
             font=(fam, 11), fg=MAC["secondary"], bg=MAC["bg"],
             justify="left", wraplength=760,
         ).pack(anchor="w", pady=(3, 10))
@@ -900,7 +900,7 @@ class UndoHistoryDialog(tk.Toplevel):
         table.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(
             table, columns=("when", "change"), show="headings",
-            height=6, selectmode="browse",
+            height=6, selectmode="extended",
         )
         self.tree.heading("when", text="When", anchor="w")
         self.tree.heading("change", text="Change", anchor="w")
@@ -922,7 +922,7 @@ class UndoHistoryDialog(tk.Toplevel):
         buttons = tk.Frame(wrap, bg=MAC["bg"])
         buttons.pack(fill="x")
         self.undo_btn = ExpiryDialog._mac_button(
-            buttons, "Undo selected change", self._undo_selected, primary=True)
+            buttons, "Undo selected change(s)", self._undo_selected, primary=True)
         self.undo_btn.configure(state="disabled")
         self.undo_btn.pack(side="left")
         ExpiryDialog._mac_button(buttons, "Close", self.destroy).pack(side="right")
@@ -949,7 +949,7 @@ class UndoHistoryDialog(tk.Toplevel):
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         self._by_iid.clear()
-        entries = self.store.recent_edits(limit=4)
+        entries = self.store.recent_edits(limit=10)
         if not entries:
             self.status_var.set(
                 f"No recent edits by {self.store.history_actor()} in this store."
@@ -964,7 +964,8 @@ class UndoHistoryDialog(tk.Toplevel):
             self.tree.insert("", "end", iid=iid, values=(when, summary))
             self._by_iid[iid] = int(entry["id"])
         self.status_var.set(
-            f"{len(entries)} recent edit(s). Select one and press Undo selected change."
+            f"{len(entries)} recent edit(s). Select one or more (Ctrl/Shift-click) "
+            "and press Undo selected change(s)."
         )
         self.status_label.configure(fg=MAC["secondary"])
         self.undo_btn.configure(state="disabled")
@@ -977,11 +978,11 @@ class UndoHistoryDialog(tk.Toplevel):
         selection = self.tree.selection()
         if not selection:
             return
-        history_id = self._by_iid.get(selection[0])
-        if history_id is None:
+        ids = [self._by_iid[iid] for iid in selection if iid in self._by_iid]
+        if not ids:
             return
         self.undo_btn.configure(state="disabled")
-        ok, message = self.store.undo_history_entry(history_id)
+        ok, message = self.store.undo_history_entries(ids)
         self.status_var.set(message)
         self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
         if self.on_undone is not None:
@@ -989,10 +990,10 @@ class UndoHistoryDialog(tk.Toplevel):
                 self.on_undone(ok, message)
             except Exception:
                 pass
-        if ok:
+        if ids:
             self.refresh()
             self.status_var.set(message)
-            self.status_label.configure(fg=MAC["green"])
+            self.status_label.configure(fg=(MAC["green"] if ok else MAC["red"]))
 
 
 # ── Main application ─────────────────────────────────────────────────

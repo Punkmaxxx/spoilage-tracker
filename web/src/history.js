@@ -1,8 +1,8 @@
-// Per-user recent edit history (last 4 shown) + shared query helpers.
+// Per-user recent edit history (last 10 shown) + shared query helpers.
 import { json, apiError, nowIso } from "./util.js";
 import { actorLabel } from "./users.js";
 
-export const HISTORY_LIMIT_VISIBLE = 4;
+export const HISTORY_LIMIT_VISIBLE = 10;
 export const HISTORY_KEEP_PER_USER = 20;
 
 export function historyUsername(auth) {
