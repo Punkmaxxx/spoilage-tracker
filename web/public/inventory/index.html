@@ -70,8 +70,11 @@
       </div>
       <div class="toolbar-actions">
         <button id="editBtn" class="btn" type="button" disabled>Edit product…</button>
+        <button id="qtyPlusBtn" class="btn" type="button" disabled title="Add 1 to quantity on hand for all selected products">+1 Qty</button>
+        <button id="qtyMinusBtn" class="btn" type="button" disabled title="Subtract 1 from quantity on hand for all selected products">−1 Qty</button>
         <button id="deleteBtn" class="btn" type="button" disabled>Delete</button>
         <button id="relookupBtn" class="btn" type="button" disabled title="Re-lookup all selected products">↻ Re-lookup selected</button>
+        <button id="manageCatBtn" class="btn" type="button" title="Rename or delete product categories">Manage categories…</button>
         <button id="addCatBtn" class="btn" type="button">+ Add category</button>
         <button id="refreshBtn" class="btn" type="button">↻ Refresh</button>
         <div class="export-group">
@@ -87,6 +90,7 @@
         <button id="inventoryAuditBtn" class="btn audit-inventory-btn" type="button" aria-pressed="false" title="Audit inventory mode: scanning an item in the current database opens a units-on-hand popup; Enter saves, or it auto-saves and closes after 5 seconds; scanning the next UPC saves and advances">Audit inventory</button>
         <button id="anomaliesBtn" class="btn anomalies-btn" type="button" title="Show only catalog audit anomalies: new items added during Audit catalog and existing items not scanned">Anomalies</button>
         <button id="undoBtn" class="btn undo-btn" type="button" title="List your last 4 edits in this database and selectively undo one">Undo changes…</button>
+        <button id="bulkCatBtn" class="btn" type="button" disabled title="Change category (and optionally discontinued status) for all selected products">Bulk category…</button>
         <span class="hint">Audit catalog: green = new, orange = unscanned · Anomalies lists both</span>
       </div>
     </div>
@@ -315,6 +319,41 @@
       <div class="modal-buttons">
         <button id="syncDataCancel" type="button" class="btn">Close</button>
         <button id="syncDataRun" type="button" class="btn primary">Run Sync</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bulk category modal -->
+  <div id="bulkCatModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bulkCatTitle">
+    <div class="modal-card card">
+      <h2 id="bulkCatTitle">Bulk category change</h2>
+      <p id="bulkCatInfo" class="hint"></p>
+      <label for="bulkCatSelect">Category for selected products</label>
+      <select id="bulkCatSelect"></select>
+      <label for="bulkCatDiscSelect">Discontinued status</label>
+      <select id="bulkCatDiscSelect">
+        <option value="keep">Leave unchanged</option>
+        <option value="1">Mark discontinued (keep in database)</option>
+        <option value="0">Mark active again</option>
+      </select>
+      <div id="bulkCatError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="bulkCatCancel" type="button" class="btn">Cancel</button>
+        <button id="bulkCatApply" type="button" class="btn primary">Apply to selected</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manage categories modal -->
+  <div id="manageCatModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="manageCatTitle">
+    <div class="modal-card card inventory-modal">
+      <h2 id="manageCatTitle">Manage categories</h2>
+      <p class="hint">Rename a category across every product/database, or delete an unused category. Assign products to another category first before deleting one that is still in use.</p>
+      <div class="rule"></div>
+      <div id="manageCatList" class="manage-list"></div>
+      <div id="manageCatError" class="error" role="alert"></div>
+      <div class="modal-buttons">
+        <button id="manageCatClose" type="button" class="btn primary">Close</button>
       </div>
     </div>
   </div>

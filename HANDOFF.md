@@ -21,6 +21,41 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Bulk actions, bulk category change & category management (2026-12-20)** —
+  desktop `barcode-inventory` multi-select now applies every row command to all
+  selected rows (`+1`/`−1` quantity, quick category dropdown, discontinued
+  checkbox, delete, re-lookup); a **Bulk category…** button on the audit row
+  opens a category picker for the whole selection, and a **Manage categories…**
+  dialog (with cross-database product counts) renames or deletes categories
+  across all local DBs. Web `/inventory/` got **+1 Qty** / **−1 Qty**,
+  **Bulk category…** (also optional discontinued status, leave-category-
+  unchanged default for mixed selections) and **Manage categories…** using
+  new admin endpoints `PATCH /api/inventory/categories` (rename all matching
+  active products with CAS retries/batched field metadata + tombstone old/active
+  new category rows; duplicate/unchanged 400/409) and
+  `DELETE /api/inventory/categories` (409 while products still use it; else
+  tombstone unused row). `ensure:true` from desktop ops lets unused preset
+  defaults rename/delete cleanly and propagate through cloud category
+  tombstones/active rows to other desktops' registries on pull.
+  `CategoryRegistry` now treats `categories.json` as authoritative (built-in
+  defaults can be renamed/removed) with `rename()`/`remove()`;
+  `InventoryDB.products_in_category()`/`category_counts()` added; `CloudAgent`
+  gained `enqueue_category_rename()`/`enqueue_category_delete()` and pull-side
+  category removal. Shell cache bumped to `spoiled-rotten-shell-v17`. No D1
+  migration required. Deployed Worker
+  **`cb997a8b-381a-4049-b4a8-06a4913b7352`** (supersedes
+  `dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e`); live checks verified `/api/health`
+  200 with security headers, `/inventory/` + `/inventory/app.js` markers
+  (`bulkCatModal`, `manageCatModal`, `qtyPlusBtn`, `bulkCatBtn`,
+  `manageCatBtn`, `adjustSelectedQty`, `openBulkCatModal`,
+  `openManageCatModal`), `/sw.js` shell v17, unauth `/api/inventory/state` and
+  `PATCH /api/inventory/categories` 401. Local wrangler-dev API verified
+  create/rename/delete/409-in-use/403-staff/replay/ensure and cross-DB
+  rename; browser verified bulk +1, bulk category + discontinued, keep-category
+  default, Manage categories rename/delete/in-use refusal; desktop Xvfb
+  verified bulk qty/categories, manage dialog, cross-DB rename/delete, audit
+  row fit 928px ≤ 1060px. Tests: **web 55/55**, **inventory 124/124**,
+  **spoilage 35/35**.
 - **Field feedback fixes (2026-12-19)** — mobile camera scanner overlay fixed
   for phones (`playsinline`/`webkit-playsinline`/`x5-playsinline` +
   `disablePictureInPicture`, no native controls, video `z-index:0`/no
@@ -833,7 +868,7 @@ anomaly/mobile-table controls and shell cache v13.
 | `web/public/index.html` | landing (includes CoPOS Area card) |
 | `web/public/spoilage/`, `web/public/inventory/` | app UIs (nav links include CoPOS area) |
 | `web/public/co-pos/` | portal + simulator + bridge pages, shared auth and stdlib codecs (`format.js`, `plan.js`, `xlsx.js`, `zip.js`) |
-| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v16`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
+| `web/public/sw.js` | service-worker shell cache (`spoiled-rotten-shell-v17`, network-first online + cached offline fallback; skips `/api/` + `/cdn-cgi/`; pre-caches camera + vendor decoder/WASM + `/co-pos/` portal/CSS) |
 | `web/public/_headers` | static-asset security headers (HSTS, CSP, XCTO, XFO, Referrer/Permissions-Policy) for Workers Assets responses |
 | `web/public/camera-scan.js`, `web/public/camera-scan.css` | shared mobile camera scanner overlay + `body.is-mobile` mobile UI redesign |
 | `web/public/vendor/` | self-hosted `barcode-detector.js` ponyfill + `zxing_reader.wasm` (+ third-party licenses) |

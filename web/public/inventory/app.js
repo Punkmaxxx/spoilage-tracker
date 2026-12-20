@@ -46,6 +46,7 @@
     selectionAnchor: null,
     visibleRows: [],
     relookupBusy: false,
+    bulkBusy: false,
     modal: null,
     editing: null,
     scanQueue: [],
@@ -154,6 +155,12 @@
     if (el.newDbBtn) el.newDbBtn.disabled = !p.canManageDatabases;
     if (el.manageDbBtn) el.manageDbBtn.disabled = !p.canManageDatabases;
     if (el.addCatBtn) el.addCatBtn.disabled = !p.canAddCategory;
+    if (el.manageCatBtn) {
+      el.manageCatBtn.disabled = !p.canAddCategory;
+      el.manageCatBtn.title = p.canAddCategory
+        ? "Rename or delete product categories"
+        : "Admin permission required to manage categories";
+    }
     if (el.syncDataBtn) {
       el.syncDataBtn.disabled = !p.canSyncWrite;
       el.syncDataBtn.title = p.canSyncWrite ? "Sync local catalog copy with the cloud catalog" : "Admin permission required";
@@ -582,6 +589,27 @@
     el.deleteBtn.title = p.canDeleteInventory
       ? (count > 1 ? "Delete all selected products" : "")
       : "Admin permission required to delete";
+    const canQty = !!p.canAmendInventory;
+    if (el.qtyPlusBtn) {
+      el.qtyPlusBtn.disabled = count === 0 || !canQty || state.bulkBusy;
+      el.qtyPlusBtn.title = !canQty ? "Your permission level cannot amend inventory quantities"
+        : (count > 1 ? `Add 1 to quantity on hand for all ${count} selected products`
+          : "Add 1 to quantity on hand for the selected product");
+    }
+    if (el.qtyMinusBtn) {
+      el.qtyMinusBtn.disabled = count === 0 || !canQty || state.bulkBusy;
+      el.qtyMinusBtn.title = !canQty ? "Your permission level cannot amend inventory quantities"
+        : (count > 1 ? `Subtract 1 from quantity on hand for all ${count} selected products`
+          : "Subtract 1 from quantity on hand for the selected product");
+    }
+    if (el.bulkCatBtn) {
+      const canMeta = !!p.canEditProductMetadata;
+      el.bulkCatBtn.disabled = count === 0 || !canMeta || state.bulkBusy;
+      el.bulkCatBtn.textContent = count > 1 ? `Bulk category (${count})…` : "Bulk category…";
+      el.bulkCatBtn.title = !canMeta ? "Admin permission required to edit product categories"
+        : (count ? "Change category (and optionally discontinued status) for all selected products"
+          : "Select one or more products first");
+    }
     if (el.relookupBtn) {
       const show = !!p.canRelookup;
       el.relookupBtn.classList.toggle("hidden", !show);
@@ -1093,7 +1121,7 @@
       inventoryAudit = null;
     }
     resetAuditKeyRun();
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.inventoryAuditModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
       if (m) m.classList.add("hidden");
     }
     undoBusy = false;
@@ -1326,11 +1354,16 @@
     editProduct(selected[0].upc);
   }
 
-  function replaceProduct(updated) {
+  function replaceProductInState(updated) {
     if (!updated) return;
     const idx = state.products.findIndex((p) => p.upc === updated.upc);
     if (idx >= 0) state.products[idx] = updated;
     else if (updated.db_slug === state.dbSlug) state.products.unshift(updated);
+  }
+
+  function replaceProduct(updated) {
+    if (!updated) return;
+    replaceProductInState(updated);
     recomputeStats();
     render();
   }
@@ -1700,6 +1733,392 @@
       notice(`Deleted ${deleted} offline — remaining selected products were not deleted because the connection dropped.`, true);
     } else {
       notice(`Deleted ${deleted} of ${products.length} selected products${failed ? ` (${failed} failed)` : ""}.`);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Bulk quantity / category / discontinued operations
+  // -----------------------------------------------------------------------
+  async function adjustSelectedQty(delta) {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canAmendInventory) {
+      notice("Your permission level cannot amend inventory quantities.", true);
+      return;
+    }
+    if (state.bulkBusy) return;
+    const products = selectedProducts();
+    if (!products.length) {
+      notice("Select at least one product first.", true);
+      return;
+    }
+    state.bulkBusy = true;
+    updateActionButtons();
+    let updated = 0, skipped = 0, failed = 0, offlineQueued = 0;
+    const label = delta > 0 ? "+1" : "−1";
+    try {
+      for (let i = 0; i < products.length; i += 1) {
+        const p = products[i];
+        const oldQty = Math.max(0, Number(p.quantity_on_hand || 0));
+        const oldShelf = Math.max(0, Number(p.shelf_stock || 0));
+        const oldBack = Math.max(0, Number(p.back_stock || 0));
+        const newQty = Math.max(0, oldQty + delta);
+        const newBack = Math.min(oldBack, newQty);
+        const newShelf = newQty - newBack;
+        if (newQty === oldQty && newShelf === oldShelf && newBack === oldBack) {
+          skipped += 1;
+          continue;
+        }
+        const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(p.db_slug || state.dbSlug)}`;
+        const body = {
+          quantity_on_hand: newQty, shelf_stock: newShelf, back_stock: newBack,
+          op_id: opId(), base_rev: Number(p.rev || 0),
+          base_fields: {
+            quantity_on_hand: oldQty, shelf_stock: oldShelf, back_stock: oldBack,
+          },
+        };
+        try {
+          const data = await api(path, { method: "PATCH", body });
+          replaceProductInState(data.product);
+          updated += 1;
+        } catch (err) {
+          if (err && err.offline) {
+            queueOp("PATCH", path, {
+              quantity_on_hand: newQty, shelf_stock: newShelf, back_stock: newBack,
+              op_id: opId(),
+            });
+            replaceProductInState({
+              ...p, quantity_on_hand: newQty, shelf_stock: newShelf,
+              back_stock: newBack, updated_at: new Date().toISOString(),
+            });
+            updated += 1;
+            offlineQueued += 1;
+            continue;
+          }
+          if (err && err.status === 409 && err.conflict) {
+            notice(`Bulk quantity change stopped at ${p.upc}: ${err.message || "changed elsewhere"}.`, true);
+            failed += 1;
+            break;
+          }
+          notice(`Quantity update failed for ${p.upc}: ${err.message}`, true);
+          failed += 1;
+        }
+        if ((updated + failed) > 0 && (updated + failed) % 10 === 0) {
+          notice(`Updating quantities… ${updated + failed}/${products.length}`);
+        }
+      }
+    } finally {
+      state.bulkBusy = false;
+    }
+    recomputeStats();
+    render();
+    cacheState(state.dbSlug);
+    updateActionButtons();
+    if (updated) {
+      let msg = `Updated quantity (${label}) for ${updated} selected product(s)`;
+      if (failed) msg += ` (${failed} failed)`;
+      msg += ".";
+      notice(msg);
+    } else if (!failed && skipped) {
+      notice(`No quantity changes (${skipped} already at 0).`);
+    }
+    if (offlineQueued) {
+      notice(`Updated ${offlineQueued} product(s) offline — queued for sync.`);
+    }
+  }
+
+  function bulkCategoryOptions() {
+    const cats = state.categories.slice();
+    for (const p of state.products) {
+      if (p.category && !cats.includes(p.category)) cats.push(p.category);
+    }
+    return cats.sort((a, b) => a.localeCompare(b));
+  }
+
+  function openBulkCatModal() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canEditProductMetadata) {
+      notice("Admin permission is required to edit product categories.", true);
+      return;
+    }
+    if (state.bulkBusy) return;
+    const products = selectedProducts();
+    if (!products.length) {
+      notice("Select at least one product first.", true);
+      return;
+    }
+    const cats = bulkCategoryOptions();
+    el.bulkCatSelect.textContent = "";
+    const keep = document.createElement("option");
+    keep.value = "__keep__";
+    keep.textContent = "— Leave category unchanged —";
+    el.bulkCatSelect.appendChild(keep);
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = "— (no category)";
+    el.bulkCatSelect.appendChild(none);
+    for (const c of cats) {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = c;
+      el.bulkCatSelect.appendChild(opt);
+    }
+    const firstCat = products[0].category || "";
+    const allSame = products.every((p) => (p.category || "") === firstCat);
+    el.bulkCatSelect.value = (allSame && firstCat && cats.includes(firstCat)) ? firstCat : "__keep__";
+    el.bulkCatDiscSelect.value = "keep";
+    const preview = products.slice(0, 6).map((p) => `${p.title || p.upc} (qty ${p.quantity_on_hand})`)
+      .join(", ") + (products.length > 6 ? ` …and ${products.length - 6} more` : "");
+    el.bulkCatInfo.textContent = `Apply to ${products.length} selected product(s): ${preview}`;
+    el.bulkCatError.textContent = "";
+    state.modal = "bulkCat";
+    showModal(el.bulkCatModal);
+  }
+
+  async function applyBulkCategory() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canEditProductMetadata) {
+      el.bulkCatError.textContent = "Admin permission is required to edit product categories.";
+      return;
+    }
+    if (state.bulkBusy) return;
+    const products = selectedProducts();
+    if (!products.length) {
+      el.bulkCatError.textContent = "Select at least one product first.";
+      return;
+    }
+    const catSelection = el.bulkCatSelect.value;
+    const category = catSelection === "__keep__" ? null
+      : (catSelection || "");
+    if (category !== null && category && !bulkCategoryOptions().includes(category)) {
+      el.bulkCatError.textContent = "Choose a category from the list.";
+      return;
+    }
+    const discMode = el.bulkCatDiscSelect.value;
+    const discValue = discMode === "keep" ? null : Number(discMode);
+    const changes = products.filter((p) =>
+      (category !== null && (p.category || "") !== category) ||
+      (discValue !== null && Number(p.discontinued || 0) !== discValue));
+    if (!changes.length) {
+      closeModal();
+      notice("No changes to apply.");
+      return;
+    }
+    el.bulkCatError.textContent = "";
+    closeModal();
+    state.bulkBusy = true;
+    updateActionButtons();
+    let updated = 0, failed = 0, offlineQueued = 0;
+    try {
+      for (let i = 0; i < changes.length; i += 1) {
+        const p = changes[i];
+        const body = { op_id: opId(), base_rev: Number(p.rev || 0), base_fields: {} };
+        if (category !== null && (p.category || "") !== category) {
+          body.category = category;
+          body.base_fields.category = p.category || "";
+        }
+        if (discValue !== null && Number(p.discontinued || 0) !== discValue) {
+          body.discontinued = discValue;
+          body.base_fields.discontinued = Number(p.discontinued || 0);
+        }
+        const path = `/api/inventory/products/${encodeURIComponent(p.upc)}?db=${encodeURIComponent(p.db_slug || state.dbSlug)}`;
+        try {
+          const data = await api(path, { method: "PATCH", body });
+          replaceProductInState(data.product);
+          updated += 1;
+        } catch (err) {
+          if (err && err.offline) {
+            const offlineBody = { ...body, op_id: opId() };
+            delete offlineBody.base_rev;
+            delete offlineBody.base_fields;
+            queueOp("PATCH", path, offlineBody);
+            const next = { ...p, updated_at: new Date().toISOString() };
+            if ("category" in body) next.category = category || "";
+            if ("discontinued" in body) next.discontinued = discValue;
+            replaceProductInState(next);
+            updated += 1;
+            offlineQueued += 1;
+            continue;
+          }
+          if (err && err.status === 409 && err.conflict) {
+            notice(`Bulk category change stopped at ${p.upc}: ${err.message || "changed elsewhere"}.`, true);
+            failed += 1;
+            break;
+          }
+          notice(`Bulk category update failed for ${p.upc}: ${err.message}`, true);
+          failed += 1;
+        }
+        if ((updated + failed) > 0 && (updated + failed) % 10 === 0) {
+          notice(`Updating selected products… ${updated + failed}/${changes.length}`);
+        }
+      }
+    } finally {
+      state.bulkBusy = false;
+    }
+    recomputeStats();
+    render();
+    cacheState(state.dbSlug);
+    updateActionButtons();
+    if (updated) {
+      const bits = [];
+      if (category !== null && changes.some((p) => (p.category || "") !== category)) {
+        bits.push(`category → ${category || "(none)"}`);
+      }
+      if (discValue !== null) bits.push(discValue ? "discontinued" : "active");
+      let msg = `Updated ${updated} of ${products.length} selected product(s)` +
+        (bits.length ? ` (${bits.join(", ")})` : "");
+      if (failed) msg += `; ${failed} failed`;
+      notice(msg + ".");
+    }
+    if (offlineQueued) {
+      notice(`Updated ${offlineQueued} product(s) offline — queued for sync.`);
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Category management
+  // -----------------------------------------------------------------------
+  function normalizeCategoryNameForCompare(value) {
+    return String(value || "").trim().toLowerCase();
+  }
+
+  function updateCachedCategoryRename(oldName, newName) {
+    const oldLower = normalizeCategoryNameForCompare(oldName);
+    const map = readLocal(CACHE_KEY, {});
+    for (const key of Object.keys(map)) {
+      const snap = map[key];
+      if (!snap || typeof snap !== "object") continue;
+      snap.categories = Array.from(new Set((snap.categories || []).map((c) =>
+        normalizeCategoryNameForCompare(c) === oldLower ? newName : c)))
+        .sort((a, b) => a.localeCompare(b));
+      for (const p of snap.products || []) {
+        if (normalizeCategoryNameForCompare(p.category) === oldLower) p.category = newName;
+      }
+    }
+    writeLocal(CACHE_KEY, map);
+    state.categories = Array.from(new Set((state.categories || []).map((c) =>
+      normalizeCategoryNameForCompare(c) === oldLower ? newName : c)))
+      .sort((a, b) => a.localeCompare(b));
+    for (const p of state.products) {
+      if (normalizeCategoryNameForCompare(p.category) === oldLower) p.category = newName;
+    }
+  }
+
+  function updateCachedCategoryDelete(name) {
+    const lower = normalizeCategoryNameForCompare(name);
+    const map = readLocal(CACHE_KEY, {});
+    for (const key of Object.keys(map)) {
+      const snap = map[key];
+      if (!snap || typeof snap !== "object") continue;
+      snap.categories = (snap.categories || []).filter((c) =>
+        normalizeCategoryNameForCompare(c) !== lower);
+    }
+    writeLocal(CACHE_KEY, map);
+    state.categories = (state.categories || []).filter((c) =>
+      normalizeCategoryNameForCompare(c) !== lower);
+  }
+
+  function renderManageCatList() {
+    if (!el.manageCatList) return;
+    el.manageCatList.textContent = "";
+    const cats = (state.categories || []).slice().sort((a, b) => a.localeCompare(b));
+    if (!cats.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "No categories yet. Add one with + Add category or assign one in a product.";
+      el.manageCatList.appendChild(empty);
+      return;
+    }
+    for (const name of cats) {
+      const lower = normalizeCategoryNameForCompare(name);
+      const count = state.products.filter((p) =>
+        normalizeCategoryNameForCompare(p.category) === lower).length;
+      const row = document.createElement("div");
+      row.className = "db-row";
+      const info = document.createElement("div");
+      info.className = "db-info";
+      const strong = document.createElement("strong");
+      strong.textContent = name;
+      const meta = document.createElement("span");
+      meta.className = "hint";
+      meta.textContent = `${count} product${count === 1 ? "" : "s"} in this database`;
+      info.append(strong, meta);
+      row.appendChild(info);
+      const actions = document.createElement("div");
+      actions.className = "db-actions";
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "btn";
+      renameBtn.textContent = "Rename";
+      renameBtn.addEventListener("click", () => categoryAction("rename", name));
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn";
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", () => categoryAction("delete", name));
+      actions.append(renameBtn, delBtn);
+      row.appendChild(actions);
+      el.manageCatList.appendChild(row);
+    }
+  }
+
+  function openManageCatModal() {
+    const perms = state.permissions || defaultPermissions(state.role);
+    if (!perms.canAddCategory) {
+      notice("Admin permission is required to manage categories.", true);
+      return;
+    }
+    state.modal = "manageCat";
+    el.manageCatError.textContent = "";
+    renderManageCatList();
+    showModal(el.manageCatModal);
+  }
+
+  async function categoryAction(action, name) {
+    el.manageCatError.textContent = "";
+    if (action === "rename") {
+      const entered = window.prompt(`Rename category "${name}" to:`, name);
+      if (entered === null) return;
+      const next = entered.trim();
+      if (!next || next === name) return;
+      try {
+        const res = await api("/api/inventory/categories", {
+          method: "PATCH",
+          body: { name, new_name: next, op_id: opId() },
+        });
+        updateCachedCategoryRename(res.old_name || name, res.name);
+        await loadState(state.dbSlug);
+        renderManageCatList();
+        notice(`Renamed category "${res.old_name || name}" to "${res.name}"` +
+          (res.updated ? ` (${res.updated} product(s) updated)` : "") + ".");
+        scheduleActivityRefresh();
+      } catch (err) {
+        el.manageCatError.textContent = (err && err.offline)
+          ? "Managing categories needs a connection."
+          : (err.message || "Could not rename category.");
+      }
+      return;
+    }
+    if (action === "delete") {
+      if (!window.confirm(
+        `Delete category "${name}"?\n\n` +
+        "Products must be reassigned to another category first; deletion is refused while any product still uses it.")) {
+        return;
+      }
+      try {
+        const res = await api("/api/inventory/categories", {
+          method: "DELETE",
+          body: { name, op_id: opId() },
+        });
+        updateCachedCategoryDelete(res.deleted || name);
+        await loadState(state.dbSlug);
+        renderManageCatList();
+        notice(`Deleted category "${res.deleted || name}".`);
+        scheduleActivityRefresh();
+      } catch (err) {
+        el.manageCatError.textContent = (err && err.offline)
+          ? "Managing categories needs a connection."
+          : (err.message || "Could not delete category.");
+      }
     }
   }
 
@@ -2925,6 +3344,13 @@
       });
     }
 
+    if (el.qtyPlusBtn) el.qtyPlusBtn.addEventListener("click", () => adjustSelectedQty(1));
+    if (el.qtyMinusBtn) el.qtyMinusBtn.addEventListener("click", () => adjustSelectedQty(-1));
+    if (el.bulkCatBtn) el.bulkCatBtn.addEventListener("click", openBulkCatModal);
+    if (el.manageCatBtn) el.manageCatBtn.addEventListener("click", openManageCatModal);
+    if (el.bulkCatCancel) el.bulkCatCancel.addEventListener("click", closeModal);
+    if (el.bulkCatApply) el.bulkCatApply.addEventListener("click", applyBulkCategory);
+    if (el.manageCatClose) el.manageCatClose.addEventListener("click", closeModal);
     el.editBtn.addEventListener("click", editSelected);
     el.deleteBtn.addEventListener("click", deleteSelected);
     el.relookupBtn.addEventListener("click", relookupSelected);
@@ -2992,7 +3418,7 @@
     el.pfRelookupBtn.addEventListener("click", relookupCurrent);
     el.manageDbClose.addEventListener("click", closeModal);
 
-    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
+    for (const m of [el.productModal, el.newDbModal, el.manageDbModal, el.catModal, el.manageCatModal, el.bulkCatModal, el.syncDataModal, el.passwordModal, el.anomaliesModal, el.undoModal]) {
       if (m) m.addEventListener("click", (ev) => { if (ev.target === m) closeModal(); });
     }
 
@@ -3132,7 +3558,10 @@
       "userBadge", "changePwBtn", "activityPanel", "activityList",
       "passwordModal", "passwordWho", "pmNewPassword", "pmConfirmPassword", "pmError", "pmCancel", "pmSave",
       "conflictModal", "conflictMessage", "conflictMeta", "conflictFields", "conflictError", "conflictKeepBtn", "conflictForceBtn",
-      "auditBtn", "inventoryAuditBtn", "anomaliesBtn", "undoBtn", "editBtn", "deleteBtn", "relookupBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "auditBtn", "inventoryAuditBtn", "anomaliesBtn", "undoBtn", "editBtn", "qtyPlusBtn", "qtyMinusBtn",
+      "deleteBtn", "relookupBtn", "bulkCatBtn", "manageCatBtn", "addCatBtn", "refreshBtn", "exportCsvBtn", "exportJsonBtn",
+      "bulkCatModal", "bulkCatInfo", "bulkCatSelect", "bulkCatDiscSelect", "bulkCatError", "bulkCatCancel", "bulkCatApply",
+      "manageCatModal", "manageCatList", "manageCatError", "manageCatClose",
       "undoModal", "undoWho", "undoList", "undoEmpty", "undoError", "undoCancelBtn", "undoApplyBtn",
       "auditLegend", "auditLegendCounts", "anomaliesModal", "anomaliesSummary", "anomaliesBody", "anomaliesTable", "anomaliesEmpty", "anomaliesResetBtn", "anomaliesCloseBtn",
       "cameraScanBtn", "mobileSortSelect", "mobileSortDirBtn", "mobileViewToggle", "mobileCardsBtn", "mobileTableBtn",

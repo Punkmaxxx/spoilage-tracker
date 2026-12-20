@@ -5,7 +5,7 @@ import {
   opIdFrom, findCachedOp, rememberOp,
 } from "./util.js";
 import { lookupProduct, normalizeBrand } from "./lookup.js";
-import { parseFieldMeta } from "./fields.js";
+import { parseFieldMeta, changedUpdateFields, mergeFieldMeta } from "./fields.js";
 import { logActivity, actorLabel } from "./users.js";
 
 const TEXT_FIELDS = [
@@ -307,4 +307,159 @@ export async function handleAddCategory(request, env, auth = null) {
   await logActivity(env, auth, "add-category", { target: name, detail: `added category "${name}"` });
   await rememberOp(env, opId, resp);
   return json(resp, 201);
+}
+
+async function updateCategoryProducts(env, oldName, newName, actor) {
+  const oldLower = String(oldName || "").toLowerCase();
+  const res = await env.DB.prepare(
+    "SELECT * FROM inventory_products WHERE deleted = 0 AND lower(category) = lower(?)"
+  ).bind(oldLower).all();
+  let pending = res.results || [];
+  let updated = 0;
+  for (let attempt = 0; attempt < 4 && pending.length; attempt += 1) {
+    const rev = await nextRev(env);
+    const now = nowIso();
+    const retry = [];
+    for (let i = 0; i < pending.length; i += 80) {
+      const chunk = pending.slice(i, i + 80);
+      const stmts = chunk.map((row) => {
+        const meta = mergeFieldMeta(row.field_updates, ["category"], actor, now, rev);
+        return env.DB.prepare(
+          `UPDATE inventory_products
+              SET category = ?, field_updates = ?, updated_at = ?,
+                  updated_by = ?, rev = ?
+            WHERE db_slug = ? AND upc = ? AND deleted = 0 AND rev = ?`
+        ).bind(newName, meta, now, actor, rev, row.db_slug, row.upc, Number(row.rev || 0));
+      });
+      const results = await env.DB.batch(stmts);
+      for (let j = 0; j < chunk.length; j += 1) {
+        if (Number(results[j]?.meta?.changes || 0) > 0) {
+          updated += 1;
+          continue;
+        }
+        const fresh = await env.DB.prepare(
+          "SELECT * FROM inventory_products WHERE db_slug = ? AND upc = ? AND deleted = 0"
+        ).bind(chunk[j].db_slug, chunk[j].upc).first();
+        if (fresh && String(fresh.category || "").toLowerCase() === oldLower) retry.push(fresh);
+      }
+    }
+    pending = retry;
+  }
+  return updated;
+}
+
+export async function handleRenameCategory(request, env, auth = null) {
+  const body = await readJson(request);
+  if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const oldRaw = String(body.name || "").replace(/\s+/g, " ").trim();
+  if (!oldRaw) return apiError("bad_input", "Choose a category to rename.", 400);
+  const newName = normalizeBrand(String(body.new_name ?? body.newName ?? "")
+    .replace(/\s+/g, " ").trim());
+  if (!newName) return apiError("bad_input", "Enter a category name.", 400);
+  if (newName.length > 80) return apiError("bad_input", "Category name is too long.", 400);
+  const names = await loadCategories(env);
+  let oldName = names.find((n) => n.toLowerCase() === oldRaw.toLowerCase());
+  if (!oldName) {
+    if (!body.ensure) return apiError("not_found", "Category not found.", 404);
+    // Desktop preset defaults don't exist in the cloud category table until
+    // used; accept an ensure-flagged rename so other clients see the change.
+    oldName = oldRaw;
+  }
+  if (newName.toLowerCase() === oldName.toLowerCase()) {
+    return apiError("bad_input", "That is already the category name.", 400);
+  }
+  if (names.some((n) => n.toLowerCase() === newName.toLowerCase()
+      && n.toLowerCase() !== oldName.toLowerCase())) {
+    return apiError("duplicate", "That category already exists.", 409);
+  }
+  const actor = actorLabel(auth);
+  const updated = await updateCategoryProducts(env, oldName, newName, actor);
+  const now = nowIso();
+  const catRev = await nextRev(env);
+  const oldRow = await env.DB.prepare(
+    "SELECT * FROM inventory_categories WHERE lower(name) = lower(?) AND deleted = 0 LIMIT 1"
+  ).bind(oldName).first();
+  const newRow = await env.DB.prepare(
+    "SELECT * FROM inventory_categories WHERE lower(name) = lower(?) LIMIT 1"
+  ).bind(newName).first();
+  if (oldRow) {
+    await env.DB.prepare(
+      "UPDATE inventory_categories SET deleted = 1, rev = ? WHERE name = ?"
+    ).bind(catRev, oldRow.name).run();
+  } else {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO inventory_categories (name, created_at, rev, deleted) VALUES (?, ?, ?, 1)"
+    ).bind(oldName, now, catRev).run();
+  }
+  if (newRow) {
+    await env.DB.prepare(
+      "UPDATE inventory_categories SET name = ?, deleted = 0, rev = ? WHERE name = ?"
+    ).bind(newName, catRev, newRow.name).run();
+  } else {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO inventory_categories (name, created_at, rev, deleted) VALUES (?, ?, ?, 0)"
+    ).bind(newName, now, catRev).run();
+  }
+  const resp = { ok: true, old_name: oldName, name: newName, updated };
+  await logActivity(env, auth, "rename-category", {
+    target: newName,
+    detail: `renamed category "${oldName}" to "${newName}" (${updated} product(s))`,
+  });
+  await rememberOp(env, opId, resp);
+  return json(resp);
+}
+
+export async function handleDeleteCategory(request, env, auth = null) {
+  const body = (await readJson(request)) || {};
+  const opId = opIdFrom(request, body);
+  const cached = await findCachedOp(env, opId);
+  if (cached) return json(cached, 200);
+  const oldRaw = String(body.name || "").replace(/\s+/g, " ").trim();
+  if (!oldRaw) return apiError("bad_input", "Choose a category to delete.", 400);
+  const row = await env.DB.prepare(
+    "SELECT * FROM inventory_categories WHERE lower(name) = lower(?) AND deleted = 0 LIMIT 1"
+  ).bind(oldRaw).first();
+  const used = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM inventory_products WHERE deleted = 0 AND lower(category) = lower(?)"
+  ).bind(oldRaw).first();
+  const usedCount = Number(used?.count || 0);
+  if (usedCount > 0) {
+    return apiError("in_use",
+      `${usedCount} product(s) still use "${oldRaw}". Reassign them to another category first.`,
+      409);
+  }
+  if (!row) {
+    if (!body.ensure || usedCount > 0) {
+      return apiError("not_found", "Category not found.", 404);
+    }
+    // Desktop-only unused default: write a tombstone so other desktop
+    // clients remove it from their shared category registry on sync.
+    const rev = await nextRev(env);
+    const now = nowIso();
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO inventory_categories (name, created_at, rev, deleted) VALUES (?, ?, ?, 1)"
+    ).bind(oldRaw, now, rev).run();
+    await env.DB.prepare(
+      "UPDATE inventory_categories SET deleted = 1, rev = ? WHERE name = ?"
+    ).bind(rev, oldRaw).run();
+    const resp = { ok: true, deleted: oldRaw };
+    await logActivity(env, auth, "delete-category", {
+      target: oldRaw, detail: `deleted category "${oldRaw}"`,
+    });
+    await rememberOp(env, opId, resp);
+    return json(resp);
+  }
+  const rev = await nextRev(env);
+  await env.DB.prepare(
+    "UPDATE inventory_categories SET deleted = 1, rev = ? WHERE name = ?"
+  ).bind(rev, row.name).run();
+  const resp = { ok: true, deleted: row.name };
+  await logActivity(env, auth, "delete-category", {
+    target: row.name, detail: `deleted category "${row.name}"`,
+  });
+  await rememberOp(env, opId, resp);
+  return json(resp);
 }

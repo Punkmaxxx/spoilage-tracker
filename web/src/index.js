@@ -163,9 +163,20 @@ async function handleApi(request, env, url, ctx) {
     if (!auth.permissions.canManageDatabases) return forbid();
     return inv.handleCreateDatabase(request, env, auth);
   }
-  if (path === "/api/inventory/categories" && method === "POST") {
-    if (!auth.permissions.canAddCategory) return forbid();
-    return inv.handleAddCategory(request, env, auth);
+  if (path === "/api/inventory/categories") {
+    if (method === "POST") {
+      if (!auth.permissions.canAddCategory) return forbid();
+      return inv.handleAddCategory(request, env, auth);
+    }
+    if (method === "PATCH") {
+      if (!auth.permissions.canAddCategory) return forbid();
+      return inv.handleRenameCategory(request, env, auth);
+    }
+    if (method === "DELETE") {
+      if (!auth.permissions.canAddCategory) return forbid();
+      return inv.handleDeleteCategory(request, env, auth);
+    }
+    return apiError("method_not_allowed", "Method not allowed.", 405);
   }
   if (path === "/api/inventory/scan" && method === "POST") {
     const resp = await invprod.handleScan(request, env, auth);
