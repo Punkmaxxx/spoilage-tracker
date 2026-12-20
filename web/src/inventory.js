@@ -311,10 +311,27 @@ export async function handleAddCategory(request, env, auth = null) {
 
 async function updateCategoryProducts(env, oldName, newName, actor) {
   const oldLower = String(oldName || "").toLowerCase();
-  const res = await env.DB.prepare(
-    "SELECT * FROM inventory_products WHERE deleted = 0 AND lower(category) = lower(?)"
-  ).bind(oldLower).all();
-  let pending = res.results || [];
+  // Keyset-paginate so categories with >1 D1 result-page rows still rename
+  // completely (rows leave the predicate as they move, so OFFSET would skip).
+  const allRows = [];
+  let cursorSlug = "";
+  let cursorUpc = "";
+  for (;;) {
+    const page = await env.DB.prepare(
+      `SELECT * FROM inventory_products
+        WHERE deleted = 0 AND lower(category) = lower(?)
+          AND (db_slug > ? OR (db_slug = ? AND upc > ?))
+        ORDER BY db_slug, upc LIMIT 200`
+    ).bind(oldLower, cursorSlug, cursorSlug, cursorUpc).all();
+    const batch = page.results || [];
+    if (!batch.length) break;
+    allRows.push(...batch);
+    const lastRow = batch[batch.length - 1];
+    cursorSlug = lastRow.db_slug;
+    cursorUpc = lastRow.upc;
+    if (batch.length < 200) break;
+  }
+  let pending = allRows;
   let updated = 0;
   for (let attempt = 0; attempt < 4 && pending.length; attempt += 1) {
     const rev = await nextRev(env);

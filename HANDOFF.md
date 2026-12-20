@@ -34,7 +34,9 @@
   active products with CAS retries/batched field metadata + tombstone old/active
   new category rows; duplicate/unchanged 400/409) and
   `DELETE /api/inventory/categories` (409 while products still use it; else
-  tombstone unused row). `ensure:true` from desktop ops lets unused preset
+  tombstone unused row). Rename fetches matching products in keyset-paginated
+  200-row pages so categories larger than one D1 result page update completely.
+  `ensure:true` from desktop ops lets unused preset
   defaults rename/delete cleanly and propagate through cloud category
   tombstones/active rows to other desktops' registries on pull.
   `CategoryRegistry` now treats `categories.json` as authoritative (built-in
@@ -43,8 +45,10 @@
   gained `enqueue_category_rename()`/`enqueue_category_delete()` and pull-side
   category removal. Shell cache bumped to `spoiled-rotten-shell-v17`. No D1
   migration required. Deployed Worker
-  **`cb997a8b-381a-4049-b4a8-06a4913b7352`** (supersedes
-  `dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e`); live checks verified `/api/health`
+  **`6ed9b6ae-98f0-4895-ad72-fda797a4502e`** (keyset-paginated category
+  rename fetch; supersedes `cb997a8b-381a-4049-b4a8-06a4913b7352`, which
+  superseded `dcd3e0a3-5b04-4321-b99a-fc2db4e12b6e`); live checks verified
+  `/api/health`
   200 with security headers, `/inventory/` + `/inventory/app.js` markers
   (`bulkCatModal`, `manageCatModal`, `qtyPlusBtn`, `bulkCatBtn`,
   `manageCatBtn`, `adjustSelectedQty`, `openBulkCatModal`,
