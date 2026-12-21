@@ -339,8 +339,12 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
   const selectedFields = resolveFieldSelection(options.fields);
   const mapping = options.mapping || {};
   const targetLabel = options.target_label || mapping.target_label || "copos-import";
+  const multiTarget = Boolean(options.multi_target);
+  const newTargetSlugs = multiTarget
+    ? [...new Set((options.new_target_slugs || options.db_slugs || []).map((x) => cleanText(x)).filter(Boolean))]
+    : [cleanText(options.target_slug || "")].filter(Boolean);
   let catalogNorm = filterCatalogByDbs(normalizeCatalog(catalog), options.db_slugs);
-  if (options.target_only) {
+  if (options.target_only && !multiTarget) {
     // Single-target item import: match/write only the chosen target database.
     const tSlug = cleanText(options.target_slug || "");
     const tLabel = cleanText(targetLabel);
@@ -406,23 +410,37 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
         for (let i = 0; i < sa.length; i += 1) if (sa[i] !== sb[i]) return sb[i] - sa[i];
         return 0;
       });
-      const entry = planMatched(best, matches[0], revCats, selectedFields, matchMethod, categoriesByCode);
-      entry.status = "matched";
-      entry.other_local_matches = matches.slice(1).map((m) => ({ upc: m.upc, db: m.source_db || m.db_slug, title: m.title || "" }));
-      entries.push(entry);
+      // Multi-target "Write selected databases" produces one matched entry per
+      // database containing the UPC (same CoPOS row, each local target updated).
+      const matchTargets = multiTarget ? matches : [matches[0]];
+      for (const match of matchTargets) {
+        const entry = planMatched(best, match, revCats, selectedFields, matchMethod, categoriesByCode);
+        entry.status = "matched";
+        entry.write_mode = multiTarget ? "selected" : "single";
+        entry.target_slugs = multiTarget ? [cleanText(match.db_slug || match.source_slug)] : newTargetSlugs;
+        entry.other_local_matches = matches.filter((m) => m !== match).map((m) => ({
+          upc: m.upc, db: m.source_db || m.db_slug, title: m.title || "",
+        }));
+        entry.duplicates_copos = duplicates.map((d) => ({
+          item_code: d.item_code, description: d.description || "", active: d.active || "",
+          qty_on_hand: d.qty_on_hand || 0, alt_code: d.alt_code || "",
+        }));
+        entry.copos = best;
+        entries.push(entry);
+      }
     } else {
       const entry = planNew(best, revCats, mapping, selectedFields, categoriesByCode);
       entry.status = "new";
       entry.other_local_matches = [];
-      entries.push(entry);
-    }
-    if (duplicates.length) {
-      entries[entries.length - 1].duplicates_copos = duplicates.map((d) => ({
+      entry.write_mode = multiTarget ? "selected" : "single";
+      entry.target_slugs = newTargetSlugs;
+      entry.duplicates_copos = duplicates.map((d) => ({
         item_code: d.item_code, description: d.description || "", active: d.active || "",
         qty_on_hand: d.qty_on_hand || 0, alt_code: d.alt_code || "",
       }));
+      entry.copos = best;
+      entries.push(entry);
     }
-    entries[entries.length - 1].copos = best;
   }
   const counts = { matched: 0, new: 0, conflicts: 0, duplicate_copos: 0, skipped: 0 };
   for (const e of entries) {
@@ -432,7 +450,8 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
   }
   return {
     entries, counts, local_rows: catalogNorm.products.length,
-    local_categories: catalogNorm.categories, selected_fields: selectedFields, target_label: targetLabel,
+    local_categories: catalogNorm.categories, selected_fields: selectedFields,
+    target_label: targetLabel, multi_target: multiTarget, new_target_slugs: newTargetSlugs,
   };
 }
 

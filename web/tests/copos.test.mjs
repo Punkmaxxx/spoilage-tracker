@@ -446,3 +446,23 @@ test("item imports with target_only match/write only the single target database 
   assert.equal(nPlan.local_rows, 0);
   assert.equal(nPlan.entries[0].status, "new");
 });
+
+test("write selected databases (multi_target) plans matched rows for every selected DB and new items for each", () => {
+  const catalog = makeCatalog();
+  // Both A and B contain the same UPC 012000161001; C is unrelated.
+  const items = plan.parseCoposItemsFromRows([
+    { code: "012000161001", description: "Cheerios", unit_srp: "6.49", qty_on_hand: "9" },
+    { code: "099999999999", description: "Brand New", unit_srp: "2.99" },
+  ]);
+  const multi = plan.buildImportPlan(items, catalog, {
+    fields: ["price"], target_label: "Write selected (2): A, B", multi_target: true,
+    db_slugs: ["a", "b"], new_target_slugs: ["a", "b"],
+  });
+  const matched = multi.entries.filter((e) => e.status === "matched");
+  assert.equal(matched.length, 2);
+  assert.deepEqual(matched.map((e) => e.local.db_slug).sort(), ["a", "b"]);
+  assert.equal(matched.every((e) => e.write_mode === "selected"), true);
+  const newEntry = multi.entries.find((e) => e.status === "new" && e.fill?.upc === "099999999999");
+  assert.deepEqual([...newEntry.target_slugs].sort(), ["a", "b"]);
+  assert.deepEqual([...multi.new_target_slugs].sort(), ["a", "b"]);
+});

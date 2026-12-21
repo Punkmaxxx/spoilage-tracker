@@ -257,28 +257,39 @@ function renderTargetSelect() {
   if (!state.catalog || !$("targetSelect")) return;
   const sel = $("targetSelect");
   const prev = sel.value;
-  // All inventory databases are available as a single import target (not just
-  // the checkbox scope above, which remains for Export/counts scope).
-  const dbs = state.catalog.databases || [];
+  // Dropdown options follow the databases checked in Scope above. Pick one DB
+  // for a single-target import, or Write selected databases for multi-write.
+  const dbs = (state.catalog.databases || []).filter((d) => state.selectedDbs.has(d.slug));
+  const multiOpt = dbs.length > 1
+    ? `<option value="__selected__">Write selected databases (${dbs.length}) — update all checked DBs</option>`
+    : "";
   const existing = dbs.map((d) => `<option value="${esc(d.slug)}">${esc(d.label)} (${d.count})</option>`).join("");
-  sel.innerHTML = `${existing}<option value="__new__">+ New database label…</option>`;
+  sel.innerHTML = `${multiOpt}${existing}<option value="__new__">+ New database label…</option>`;
   if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
   else if (state.selectedDbs.size === 1) sel.value = [...state.selectedDbs][0];
-  else if (dbs.some((d) => d.slug === "copos-import")) sel.value = "copos-import";
   else if (dbs.length) sel.value = dbs[0].slug;
   else sel.value = "__new__";
+  if (sel.value === "__selected__" && dbs.length < 2) sel.value = dbs.length ? dbs[0].slug : "__new__";
   updateNewTargetVisibility();
   sel.onchange = () => { updateNewTargetVisibility(); clearPlan(); };
 }
 function chosenTarget() {
   const sel = $("targetSelect");
-  if (!sel) return { slug: "", label: "copos-import", isNew: true };
+  if (!sel) return { slug: "", label: "copos-import", isNew: true, mode: "single", slugs: [] };
+  if (sel.value === "__selected__") {
+    const dbs = (state.catalog?.databases || []).filter((d) => state.selectedDbs.has(d.slug));
+    return {
+      slug: "__selected__", label: `Write selected (${dbs.length}): ${dbs.map((d) => d.label).join(", ")}`,
+      isNew: false, mode: "selected", slugs: dbs.map((d) => d.slug),
+    };
+  }
   if (sel.value === "__new__") {
     const label = ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
-    return { slug: slugifyLabel(label), label, isNew: true };
+    return { slug: slugifyLabel(label), label, isNew: true, mode: "single", slugs: [] };
   }
   const db = (state.catalog?.databases || []).find((d) => d.slug === sel.value);
-  return { slug: sel.value, label: db ? db.label : sel.value, isNew: false };
+  const label = db ? db.label : sel.value;
+  return { slug: sel.value, label, isNew: false, mode: "single", slugs: [sel.value] };
 }
 function updateNewTargetVisibility() {
   const wrap = $("newTargetWrap");
@@ -437,7 +448,7 @@ function renderImportFileSummary() {
     $("itemsImportOptions").classList.remove("hidden");
     renderTargetSelect();
     updateNewTargetVisibility();
-    $("planMeta").textContent = `${d.rows.length} row(s) parsed — item imports match and write only the single Target database selected below.`;
+    $("planMeta").textContent = `${d.rows.length} row(s) parsed — Target dropdown follows checked databases; choose a single DB or Write selected databases for multi-write.`;
     logLine(`Rows ready for bridge import: ${d.rows.length}.`);
   } else if (d.kind === "counts") {
     $("countsImportOptions").classList.remove("hidden");
@@ -471,16 +482,21 @@ function previewPlan() {
   try { fields = selectedFieldsFromUi(); } catch (err) { notice(err.message, true); return; }
   const target = chosenTarget();
   if (target.isNew && !target.label) { notice("Enter a new target database label.", true); return; }
+  const multi = target.mode === "selected";
+  if (multi && !target.slugs.length) { notice("Check at least one database in Databases to update / scope for Write selected databases.", true); return; }
   const options = {
     fields,
     overwrite: Boolean($("optOverwrite").checked),
     overwrite_qty: Boolean($("optOverwriteQty").checked),
     apply_new: !Boolean($("optNoNew").checked),
     target_label: target.label,
-    target_slug: target.slug,
-    target_only: true,
+    target_slug: multi ? "" : target.slug,
+    target_only: !multi,
+    multi_target: multi,
+    write_mode: multi ? "selected" : "single",
+    new_target_slugs: multi ? target.slugs : [target.slug],
     mapping: effectiveCategoryMapping(state.catalog, state.mapping),
-    db_slugs: target.isNew ? null : [target.slug],
+    db_slugs: multi ? target.slugs : (target.isNew ? null : [target.slug]),
     categories_by_code: state.categoryReference || {},
   };
   try {
@@ -546,6 +562,7 @@ async function applyPlan() {
           rows: chunk, fields: options.fields, overwrite: options.overwrite,
           overwrite_qty: options.overwrite_qty, apply_new: options.apply_new,
           target_label: options.target_label, mapping: options.mapping,
+          write_mode: options.write_mode || "single",
           db_slugs: options.db_slugs, categories_by_code: options.categories_by_code || {},
         },
       });
