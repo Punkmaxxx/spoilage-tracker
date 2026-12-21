@@ -8,7 +8,7 @@
   const STATUS_LABELS = { draft: "Draft", approved: "Approved — ready", scheduled: "Scheduled", applied: "Applied", rolled_back: "Rolled back", applying: "Applying…" };
   const RESULT_LABELS = { pending: "Pending", applied: "Applied", noop: "No change", missing: "Missing", conflict: "Skipped (conflict)", rolled_back: "Rolled back" };
   const money = (v) => v === null || v === undefined || v === "" ? "—" : `$${Number(v).toFixed(2)}`;
-  const state = { session: null, batches: [], status: "all", detail: null, notice: "", noticeErr: false, loading: false, creating: false, refreshTimer: null };
+  const state = { session: null, batches: [], status: "all", detail: null, notice: "", noticeErr: false, loading: false, creating: false, lineDraft: null, refreshTimer: null };
   let attached = null;
 
   async function api(path, opts = {}) {
@@ -130,7 +130,7 @@
     state.loading = false;
   }
   async function loadDetail(id) {
-    state.loading = true; state.creating = false;
+    state.loading = true; state.creating = false; state.lineDraft = null;
     try {
       const data = await api(`/api/price-batches/${Number(id)}`);
       state.detail = data.batch;
@@ -168,10 +168,25 @@
   }
   async function addLine(form) {
     const v = Object.fromEntries(new FormData(form).entries());
-    const line = { db_slug: (v.db_slug || "").trim(), upc: (v.upc || "").trim(), note: (v.note || "").trim() };
+    const dbSlug = (v.db_slug || "").trim();
+    const upc = (v.upc || "").trim();
+    // Preserve the entered values on error (including wrong-aisle messages) so they can be corrected without re-typing.
+    state.lineDraft = { db_slug: dbSlug, upc, new_srp: v.new_srp || "", new_cost: v.new_cost || "", note: v.note || "" };
+    const line = { db_slug: dbSlug, upc, note: state.lineDraft.note.trim() };
     line.new_srp = v.new_srp === "" ? null : Number(v.new_srp);
     line.new_cost = v.new_cost === "" ? null : Number(v.new_cost);
-    await patchDetail({ add_lines: [line] });
+    if (!upc) { setNotice("Enter a UPC.", true); render(); return; }
+    try {
+      state.loading = true; setNotice(""); render();
+      const data = await api(`/api/price-batches/${state.detail.id}`, { method: "PATCH", body: { base_rev: state.detail.rev, add_lines: [line] } });
+      state.detail = data.batch;
+      state.lineDraft = null;
+      setNotice(`Line added${line.db_slug ? "" : " (aisle auto-detected)"}.`);
+    } catch (err) {
+      setNotice(err.message, true);
+      if (err.status === 409 && state.detail) await loadDetail(state.detail.id);
+    }
+    state.loading = false; render();
   }
   async function runAction(action) {
     if (!state.detail) return;
@@ -236,6 +251,7 @@
     const editable = b.status === "draft";
     const admin = sessionRole() === "admin";
     const aisles = (state.session?.aisles || []).filter((a) => ["write", "manage"].includes(aisleAccess(a.slug || a.db_slug)) || sessionRole() === "admin");
+    const draft = state.lineDraft || {};
     const actions = [];
     if (b.status === "draft") actions.push(`<button type="button" class="btn primary wf-btn" data-pb-action="approve" ${admin ? "" : "disabled title=\"Admin approval required\""}>Approve</button>`);
     if (b.status === "approved" || (b.status === "scheduled" && b.effective_date && b.effective_date <= new Date().toISOString().slice(0, 10))) actions.push(`<button type="button" class="btn primary wf-btn" data-pb-action="apply" ${admin ? "" : "disabled"}>Apply now</button>`);
@@ -253,13 +269,18 @@
       <tbody>${(b.lines || []).map((l) => lineRow(b, l, editable)).join("") || `<tr><td colspan="${editable ? 6 : 5}" class="hint">No lines yet. Add a product below.</td></tr>`}</tbody></table></div>
       ${editable ? `<form id="pbAddLineForm" class="pb-form pb-add-line">
         <h3>Add price line</h3>
-        <div class="pb-grid"><label>Aisle <select name="db_slug">${aisles.map((a) => `<option value="${esc(a.slug || a.db_slug)}">${esc(a.label || a.slug)} [${esc(a.slug || a.db_slug)}]</option>`).join("")}</select></label>
-        <label>UPC <input name="upc" required placeholder="e.g. 012000161001"></label>
-        <label>New SRP <input name="new_srp" inputmode="decimal" placeholder="leave blank = unchanged"></label>
-        <label>New Cost <input name="new_cost" inputmode="decimal" placeholder="leave blank = unchanged"></label></div>
-        <label>Line note <input name="note" maxlength="500"></label>
+        <div class="pb-grid">
+          <label>Aisle <select name="db_slug">
+            <option value="" ${draft.db_slug === undefined || draft.db_slug === "" ? "selected" : ""}>Auto-detect aisle (by UPC)</option>
+            ${aisles.map((a) => `<option value="${esc(a.slug || a.db_slug)}" ${draft.db_slug === (a.slug || a.db_slug) ? "selected" : ""}>${esc(a.label || a.slug)} [${esc(a.slug || a.db_slug)}]</option>`).join("")}
+          </select></label>
+          <label>UPC <input name="upc" required value="${esc(draft.upc || "")}" placeholder="e.g. 012000161001"></label>
+          <label>New SRP <input name="new_srp" inputmode="decimal" value="${esc(draft.new_srp || "")}" placeholder="leave blank = unchanged"></label>
+          <label>New Cost <input name="new_cost" inputmode="decimal" value="${esc(draft.new_cost || "")}" placeholder="leave blank = unchanged"></label>
+        </div>
+        <label>Line note <input name="note" maxlength="500" value="${esc(draft.note || "")}"></label>
         <div class="wf-actions-row"><button type="submit" class="btn primary">Add line</button></div>
-        <div class="hint">Only entered price fields are changed; the other price and all inventory fields are preserved. Product must exist in the selected aisle.</div>
+        <div class="hint">Product is looked up by UPC in the selected aisle — leave Aisle on Auto-detect to find it automatically. Only entered price fields are changed; all other product fields are preserved. Failed entries stay in the form so you can correct them.</div>
       </form>` : ""}`;
   }
   function render() {

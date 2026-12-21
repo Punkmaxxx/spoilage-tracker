@@ -199,3 +199,30 @@ test("price batches: due scheduled batches auto-apply on list and via cron helpe
   const listed = out.data.batches.find((b) => b.id === id2);
   assert.equal(listed.status, "applied");
 });
+
+test("price batches: auto-detect aisle by UPC and helpful wrong-aisle errors", async () => {
+  const d1 = makeD1(); schema(d1); const env = { DB: d1 };
+  // Auto-detect (blank db_slug) finds the product in Dairy for a manager with dairy write.
+  let out = await call("POST", "/api/price-batches", {
+    title: "Auto aisle line", lines: [{ db_slug: "", upc: "012000161001", new_srp: 4.09 }],
+  }, env, M);
+  assert.equal(out.status, 201);
+  assert.equal(out.data.batch.lines[0].db_slug, "dairy");
+  assert.equal(out.data.batch.lines[0].title, "Milk 1L");
+  assert.equal(out.data.batch.lines[0].new_srp, 4.09);
+  // Auto-detect does not leak/select an aisle the manager cannot edit (frozen is not assigned).
+  out = await call("POST", "/api/price-batches", {
+    title: "Auto hidden aisle", lines: [{ db_slug: "", upc: "012000161003", new_srp: 3.29 }],
+  }, env, M);
+  assert.equal(out.status, 400); assert.match(out.data.message, /aisle you can edit/);
+  // Explicit wrong aisle explains where the active UPC actually is (admin can edit chips).
+  out = await call("POST", "/api/price-batches", {
+    title: "Wrong aisle", lines: [{ db_slug: "chips", upc: "012000161001", new_srp: 4.29 }],
+  }, env, A);
+  assert.equal(out.status, 400); assert.match(out.data.message, /found in dairy/);
+  // Admin can auto-detect any aisle.
+  out = await call("POST", "/api/price-batches", {
+    title: "Admin auto", lines: [{ db_slug: "auto", upc: "012000161003", new_cost: 1.99 }],
+  }, env, A);
+  assert.equal(out.status, 201); assert.equal(out.data.batch.lines[0].db_slug, "frozen");
+});

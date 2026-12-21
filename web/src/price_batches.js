@@ -122,12 +122,40 @@ async function canViewBatch(auth, batch) {
 }
 async function validateLine(env, auth, raw) {
   if (!raw || typeof raw !== "object") return { error: "Line must be an object." };
-  const dbSlug = clean(raw.db_slug, 120);
+  let dbSlug = clean(raw.db_slug, 120);
   const upc = clean(raw.upc, 80);
-  if (!dbSlug || !upc) return { error: "Each line needs an aisle database and UPC." };
-  if (!canManageAisle(auth, dbSlug)) return { error: `You do not have write access to aisle ${dbSlug}.` };
-  const product = await loadProduct(env, dbSlug, upc);
-  if (!product) return { error: `No active product ${upc} in aisle ${dbSlug}.` };
+  if (!upc) return { error: "Each line needs a UPC." };
+  const autoDetect = !dbSlug || ["__auto__", "auto", "auto-detect"].includes(dbSlug.toLowerCase());
+  if (autoDetect) {
+    const res = await env.DB.prepare(
+      `SELECT p.db_slug, p.upc, p.title, p.srp, p.cost
+         FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug AND d.deleted = 0
+        WHERE p.upc = ? AND p.deleted = 0
+        ORDER BY d.sort_order, d.slug, p.upc`
+    ).bind(upc).all();
+    const candidates = (res.results || []).filter((p) => canManageAisle(auth, p.db_slug));
+    if (!candidates.length) {
+      return { error: `No active product with UPC ${upc} was found in an aisle you can edit.` };
+    }
+    const picked = candidates[0];
+    dbSlug = String(picked.db_slug || "");
+  } else if (!canManageAisle(auth, dbSlug)) {
+    return { error: `You do not have write access to aisle ${dbSlug}.` };
+  }
+  let product = await loadProduct(env, dbSlug, upc);
+  if (!product) {
+    if (autoDetect) return { error: `No active product with UPC ${upc} was found in an aisle you can edit.` };
+    const alt = await env.DB.prepare(
+      `SELECT DISTINCT p.db_slug FROM inventory_products p JOIN inventory_databases d ON d.slug = p.db_slug AND d.deleted = 0
+        WHERE p.upc = ? AND p.deleted = 0 ORDER BY d.sort_order, p.db_slug`
+    ).bind(upc).all();
+    const where = (alt.results || []).map((r) => r.db_slug).filter((slug) => canManageAisle(auth, slug));
+    return {
+      error: where.length
+        ? `No active product ${upc} in aisle ${dbSlug} — found in ${where.join(", ")}. Choose that aisle, or use Auto-detect aisle.`
+        : `No active product ${upc} in aisle ${dbSlug}.`,
+    };
+  }
   const newSrp = numOrNull(raw.new_srp);
   const newCost = numOrNull(raw.new_cost);
   if (Number.isNaN(newSrp) || Number.isNaN(newCost)) return { error: "New SRP and Cost must be numbers." };

@@ -3,7 +3,7 @@
   "use strict";
   const $ = (s, r = document) => r.querySelector(s);
   const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const state = { session: null, requests: [], audit: null, preview: null, notice: "", err: false, loading: false };
+  const state = { session: null, requests: [], audit: null, preview: null, notice: "", err: false, loading: false, form: { old: "", new: "", note: "" } };
   async function api(path, opts = {}) {
     const init = { credentials: "same-origin", ...opts, headers: { ...(opts.headers || {}) } };
     if (init.body && typeof init.body !== "string") { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(init.body); }
@@ -35,6 +35,11 @@
       <button class="btn" type="button" data-cc-close>Close</button></div>
       <div id="ccNotice" class="wf-notice"></div><div class="wf-body" id="ccBody"></div></div>`;
     document.body.appendChild(m);
+    m.addEventListener("input", (ev) => {
+      if (ev.target.id === "ccOld") state.form.old = ev.target.value;
+      if (ev.target.id === "ccNew") state.form.new = ev.target.value;
+      if (ev.target.id === "ccNote") state.form.note = ev.target.value;
+    });
     m.addEventListener("click", async (ev) => {
       if (ev.target === m || ev.target.closest("[data-cc-close]")) { closeModal(); return; }
       if (ev.target.closest("[data-cc-refresh]")) { await load(); render(); return; }
@@ -57,10 +62,12 @@
   }
   async function openModal() {
     ensureModal(); $("#ccModal").classList.remove("hidden"); state.preview = null; setNotice("");
+    if (!state.form.old && state.audit) state.form.old = state.audit.categories?.[0]?.name || "";
     await load(); render();
   }
   async function doPreview() {
-    const oldName = $("#ccOld")?.value || "", newName = ($("#ccNew")?.value || "").trim();
+    state.form.old = $("#ccOld")?.value || state.form.old; state.form.new = ($("#ccNew")?.value || "").trim(); state.form.note = ($("#ccNote")?.value || "").trim();
+    const oldName = state.form.old || "", newName = state.form.new;
     if (!oldName || !newName) { setNotice("Choose a source category and enter a target category.", true); render(); return; }
     try {
       state.loading = true; setNotice(""); render();
@@ -75,8 +82,8 @@
     try {
       state.loading = true; render();
       const data = await api("/api/category-changes", { method: "POST", body: { old_name: oldName, new_name: newName, note } });
-      state.preview = data.request?.preview || state.preview;
-      state.pendingForm = false;
+      state.preview = null;
+      state.form = { old: "", new: "", note: "" };
       setNotice(`Request #${data.request.id} submitted for admin approval.`);
       await load();
     } catch (err) { setNotice(err.message, true); }
@@ -99,39 +106,53 @@
   }
   function previewHtml() {
     const p = state.preview; if (!p) return "";
-    return `<div class="wf-item" id="ccPreview"><div class="wf-title">Preview: ${esc(p.old_name)} → ${esc(p.new_name)}</div>
-      <div class="wf-meta">${p.product_count} product(s) across ${p.by_db.length} aisle(s) · old registry: ${p.old_registry_exists ? "yes" : "no"} · target registry: ${p.new_registry_exists ? "yes" : "no"}</div>
-      ${(p.by_db || []).map((d) => `<span class="wf-pill">${esc(d.label)}: ${d.count}</span> `).join("")}
-      ${(p.warnings || []).map((w) => `<div class="wf-meta">⚠ ${esc(w)}</div>`).join("")}
-      <div class="wf-meta">${(p.sample || []).map((s) => `${esc(s.db_slug)}/${esc(s.upc)} ${esc(s.title)}`).join(" · ")}${p.product_count > (p.sample || []).length ? " · …" : ""}</div>
-      <div class="wf-actions-row" style="margin-top:6px"><button type="button" class="btn primary wf-btn" data-cc-create>Submit for approval</button></div></div>`;
+    return `<section class="cc-panel cc-preview" id="ccPreview">
+      <div class="cc-section-title">Preview: ${esc(p.old_name)} → ${esc(p.new_name)} <span class="wf-pill task_assigned">Nothing changed yet</span></div>
+      <div class="cc-kv"><strong>${p.product_count}</strong> product(s) across <strong>${p.by_db.length}</strong> aisle(s)</div>
+      <div class="wf-meta">Registry: old ${p.old_registry_exists ? "exists" : "missing"}${p.old_registry_deleted ? " (deleted)" : ""} · target ${p.new_registry_exists ? "exists" : "will be created"}${p.new_registry_deleted ? " (deleted, will restore)" : ""}</div>
+      <div class="cc-pill-grid">${(p.by_db || []).map((d) => `<span class="wf-pill">${esc(d.label)} <strong>${d.count}</strong></span>`).join("")}</div>
+      ${(p.warnings || []).map((w) => `<div class="cc-warning">⚠ ${esc(w)}</div>`).join("")}
+      ${(p.sample || []).length ? `<div class="cc-sample"><div class="wf-meta"><strong>Sample:</strong></div>${(p.sample || []).map((s) => `<div class="cc-sample-row"><span class="mono">${esc(s.db_slug)}/${esc(s.upc)}</span> ${esc(s.title)}</div>`).join("")}${p.product_count > (p.sample || []).length ? `<div class="wf-meta">…and ${p.product_count - (p.sample || []).length} more</div>` : ""}</div>` : ""}
+      <div class="wf-actions-row cc-preview-actions"><button type="button" class="btn primary wf-btn" data-cc-create>Submit for approval</button></div>
+    </section>`;
   }
   function render() {
     const modal = $("#ccModal"); if (!modal) return;
-    const n = $("#ccNotice"); if (n) { n.textContent = state.loading ? "Working…" : state.notice; n.className = "wf-notice" + (state.err ? " error" : "") + (state.notice ? " show" : ""); }
+    const n = $("#ccNotice"); if (n) { n.textContent = state.notice; n.className = "wf-notice" + (state.err ? " error" : "") + (state.notice ? " show" : ""); }
     const a = state.audit;
     if (!a) { if ($("#ccBody")) $("#ccBody").innerHTML = `<div class="wf-empty">${state.loading ? "Loading category audit…" : "No category audit loaded."}</div>`; return; }
     const cats = a.categories || [];
-    const rows = cats.map((c) => `<tr><td>${esc(c.name)} ${c.in_registry ? "" : `<span class="wf-pill blocked">Not in registry</span>`}</td><td>${c.count}</td><td>${(c.dbs || []).map((d) => `${esc(d.label)} (${d.count})`).join(", ")}</td></tr>`).join("");
-    const reqs = state.requests.map((r) => `<div class="wf-item"><div class="wf-item-head"><div>
+    if (!state.form.old && cats.length) state.form.old = cats[0].name;
+    const rows = cats.map((c) => `<tr>
+      <td><div class="cc-cat-name">${esc(c.name)}</div>${c.in_registry ? "" : `<span class="wf-pill blocked">Not in registry</span>`}</td>
+      <td class="cc-num">${c.count}</td>
+      <td><div class="cc-aisles">${(c.dbs || []).map((d) => `<span class="cc-aisle-chip">${esc(d.label)} <strong>${d.count}</strong></span>`).join("")}</div></td>
+    </tr>`).join("");
+    const reqs = state.requests.map((r) => `<div class="wf-item cc-request"><div class="wf-item-head"><div>
       <div class="wf-title">#${r.id} · ${esc(r.old_name)} → ${esc(r.new_name)} <span class="wf-pill ${r.status === "pending" ? "task_assigned" : r.status === "applied" ? "open" : "blocked"}">${esc(r.status)}</span></div>
       <div class="wf-meta">Requested by ${esc(r.requested_by_name || r.requested_by_username || "—")}${r.note ? ` · ${esc(r.note)}` : ""}${r.preview ? ` · ${r.preview.product_count || 0} product(s)` : ""}${r.result ? ` · updated ${r.result.updated || 0}` : ""}${r.approved_by ? ` · approved by ${esc(r.approved_by)}` : ""}</div>
       </div>${r.status === "pending" && isAdmin() ? `<div class="wf-actions-row"><button type="button" class="btn primary wf-btn" data-cc-approve="${r.id}">Approve &amp; apply</button><button type="button" class="btn wf-btn" data-cc-reject="${r.id}">Reject</button></div>` : ""}</div></div>`).join("");
-    $("#ccBody").innerHTML = `
-      <div class="wf-toolbar"><button type="button" class="btn wf-btn" data-cc-refresh>Refresh</button>
-        <span class="hint wf-grow">${a.pending_requests || 0} pending request(s) · ${a.missing_registry.length} category used but not in registry · ${a.unused_registry.length} unused registry label(s)</span></div>
-      <div class="wf-item"><div class="wf-title">Propose category merge / rename</div>
-        <div class="pb-grid">
-          <label>Source category (old)<select id="ccOld">${cats.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${c.count} product${c.count === 1 ? "" : "s"})</option>`).join("")}</select></label>
-          <label>Target category (existing or new)<input id="ccNew" placeholder="e.g. Bread or Deserts"></label>
-          <label>Note (why)<input id="ccNote" maxlength="1000" placeholder="Align desktop rename with cloud"></label>
+    const variants = (a.near_variants || []).slice(0, 12);
+    const variantsHtml = variants.length ? `<section class="cc-panel"><div class="cc-section-title">Similar category names <span class="hint">(manual review — real spelling variants, not automatic)</span></div>
+      <div class="cc-variant-list">${variants.map((v) => `<div class="cc-variant"><span>${esc(v.a)}</span><span class="cc-variant-arrow">↔</span><span>${esc(v.b)}</span><span class="wf-pill blocked">${esc(v.reason)}</span></div>`).join("")}</div></section>` : "";
+    $("#ccBody").innerHTML = `<div class="cc-stack">
+      <div class="wf-toolbar cc-toolbar"><button type="button" class="btn wf-btn" data-cc-refresh>Refresh</button>
+        <span class="cc-summary"><span class="cc-stat"><strong>${a.pending_requests || 0}</strong> pending</span><span class="cc-stat"><strong>${a.missing_registry.length}</strong> missing from registry</span><span class="cc-stat"><strong>${a.unused_registry.length}</strong> unused registry labels</span></span></div>
+      <section class="cc-panel"><div class="cc-section-title">Propose category merge / rename</div>
+        <div class="cc-form-grid">
+          <label class="cc-field"><span>Source category (old)</span><select id="ccOld">${cats.map((c) => `<option value="${esc(c.name)}" ${state.form.old === c.name ? "selected" : ""}>${esc(c.name)} (${c.count} product${c.count === 1 ? "" : "s"})</option>`).join("")}</select></label>
+          <label class="cc-field"><span>Target category (existing or new)</span><input id="ccNew" value="${esc(state.form.new)}" placeholder="e.g. Bread or Desserts"></label>
+          <label class="cc-field cc-field-wide"><span>Note (why)</span><input id="ccNote" maxlength="1000" value="${esc(state.form.note)}" placeholder="Explain why this change is needed"></label>
         </div>
-        <div class="wf-actions-row"><button type="button" class="btn wf-btn" data-cc-preview-btn>Preview change</button></div>
-        <div id="ccFormErr" class="hint"></div></div>
+        <div class="wf-actions-row"><button type="button" class="btn primary wf-btn" data-cc-preview-btn>Preview change</button><span class="hint">Manager/admin can submit; an admin must approve before products change.</span></div>
+        <div id="ccFormErr" class="hint"></div></section>
       ${previewHtml()}
-      ${(a.near_variants || []).length ? `<div class="wf-item"><div class="wf-title">Similar category names (manual review)</div><div class="wf-meta">${a.near_variants.map((v) => `${esc(v.a)} ↔ ${esc(v.b)} (${esc(v.reason)})`).join(" · ")}</div></div>` : ""}
-      <div class="pb-table-wrap"><table class="wf-assign-table"><thead><tr><th>Category</th><th>Products</th><th>Aisles</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="hint">No categories.</td></tr>`}</tbody></table></div>
-      <h3>Approval requests</h3><div class="wf-list">${reqs || `<div class="wf-empty">No category change requests yet.</div>`}</div>`;
+      ${variantsHtml}
+      <section class="cc-panel"><div class="cc-section-title">Categories in active products <span class="hint">(${cats.length})</span></div>
+        <div class="cc-table-wrap"><table class="wf-assign-table cc-table"><thead><tr><th>Category</th><th class="cc-num">Products</th><th>Aisles &amp; counts</th></tr></thead><tbody>${rows || `<tr><td colspan="3" class="hint">No categories.</td></tr>`}</tbody></table></div></section>
+      <section class="cc-panel"><div class="cc-section-title">Approval requests <span class="hint">(${state.requests.length})</span></div>
+        <div class="wf-list">${reqs || `<div class="wf-empty">No category change requests yet.</div>`}</div></section>
+    </div>`;
   }
   async function syncSession() {
     try { const s = await api("/api/session"); state.session = s && s.authenticated && !s.must_change_password ? s : null; } catch (_) { state.session = null; }

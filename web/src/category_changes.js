@@ -55,12 +55,26 @@ export async function categoryAudit(env) {
   const unused_registry = registry.filter((n) => !used.has(n.toLowerCase()));
   const near = [];
   const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const editDist = (a, b) => {
+    if (Math.abs(a.length - b.length) > 2) return 99;
+    const dp = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i += 1) {
+      let prev = dp[0]; dp[0] = i;
+      for (let j = 1; j <= b.length; j += 1) {
+        const temp = dp[j];
+        dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = temp;
+      }
+    }
+    return dp[b.length];
+  };
   for (let i = 0; i < categories.length; i += 1) {
     for (let j = i + 1; j < categories.length; j += 1) {
       const a = categories[i].name, b = categories[j].name;
       const na = norm(a), nb = norm(b);
-      if (na === nb || (na.length > 3 && nb.length > 3 && (na.includes(nb) || nb.includes(na)))) {
-        near.push({ a, b, reason: na === nb ? "Same letters/punctuation" : "One name contains the other" });
+      if (na === nb) near.push({ a, b, reason: "Same letters/punctuation" });
+      else if (Math.min(na.length, nb.length) >= 5 && editDist(na, nb) <= 1) {
+        near.push({ a, b, reason: "Possible spelling variant (1 letter)" });
       }
     }
   }
