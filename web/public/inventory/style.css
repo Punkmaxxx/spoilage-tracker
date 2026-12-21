@@ -126,7 +126,7 @@ label { font-size: 13px; color: var(--text); }
 .login-card .sub { margin-bottom: 12px; }
 
 /* ---------- app shell ---------- */
-.app { max-width: 1200px; margin: 0 auto; padding: 18px 18px 40px; }
+.app { max-width: 1600px; margin: 0 auto; padding: 18px 18px 40px; }
 
 .header {
   display: flex;
@@ -197,7 +197,7 @@ label { font-size: 13px; color: var(--text); }
   border-radius: 12px;
   position: relative;
 }
-table { width: 100%; border-collapse: collapse; min-width: 940px; }
+table { width: 100%; border-collapse: collapse; min-width: 1120px; }
 thead th {
   position: sticky;
   top: 0;
@@ -207,7 +207,7 @@ thead th {
   font-size: 12px;
   font-weight: 600;
   text-align: left;
-  padding: 10px 12px;
+  padding: 9px 8px;
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
@@ -223,7 +223,7 @@ thead th .row-select-all { margin-right: 6px; vertical-align: middle; }
   accent-color: var(--accent); cursor: pointer;
 }
 tbody td {
-  padding: 10px 12px;
+  padding: 8px 8px;
   border-top: 1px solid #f0f0f3;
   font-size: 14px;
   white-space: nowrap;
@@ -243,6 +243,31 @@ tbody tr.level-soon td { background: #fff8e1 !important; color: #5c4a00; }
 tbody tr.selected td { outline: 1px solid var(--accent); }
 
 td.stock, th.stock { text-align: right; }
+
+/* Right-side compact price/cost/vendor columns (desktop table) */
+#headRow th[data-col="srp"],
+#headRow th[data-col="cost"],
+#headRow th[data-col="vendor"],
+#headRow th[data-col="stock"] {
+  padding-left: 7px;
+  padding-right: 7px;
+}
+#headRow th[data-col="srp"],
+#headRow th[data-col="cost"],
+#headRow th[data-col="stock"] { width: 58px; }
+#headRow th[data-col="vendor"] { width: 88px; }
+tbody td.vendor-col {
+  max-width: 90px;
+  padding-left: 7px;
+  padding-right: 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--secondary);
+  font-size: 13px;
+}
+tbody td.stock { font-variant-numeric: tabular-nums; padding-left: 7px; padding-right: 7px; }
+
 td.status-cell { font-weight: 600; }
 td.empty-title { color: #999; }
 

@@ -10,6 +10,7 @@
     { key: "size", label: "Size" },
     { key: "srp", label: "SRP", numeric: true },
     { key: "cost", label: "Cost", numeric: true },
+    { key: "vendor", label: "Vendor" },
     { key: "stock", label: "Qty", numeric: true },
     { key: "last_scanned", label: "Last scanned" },
     { key: "database", label: "Database" },
@@ -527,6 +528,7 @@ function effectivePermissions() {
     size: (p) => (p.size || "").toLowerCase(),
     srp: (p) => Number(p.srp || 0),
     cost: (p) => Number(p.cost || 0),
+    vendor: (p) => (p.vendor || "").toLowerCase(),
     stock: (p) => Number(p.quantity_on_hand || 0),
     last_scanned: (p) => p.last_scanned_at || "",
     database: (p) => dbLabel(p.db_slug).toLowerCase(),
@@ -1204,6 +1206,12 @@ function effectivePermissions() {
       costTd.className = "stock";
       costTd.textContent = formatPrice(p.cost);
       tr.appendChild(costTd);
+
+      const vendorTd = document.createElement("td");
+      vendorTd.className = "vendor-col";
+      vendorTd.textContent = p.vendor || "";
+      if (p.vendor) vendorTd.title = p.vendor;
+      tr.appendChild(vendorTd);
 
       const qtyTd = document.createElement("td");
       qtyTd.className = "stock";
