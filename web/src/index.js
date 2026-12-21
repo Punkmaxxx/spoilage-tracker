@@ -114,6 +114,9 @@ async function handleApi(request, env, url, ctx) {
   if (/^\/api\/workflow\/notes\/\d+$/.test(path)) {
     return workflow.handleWorkflowNotes(request, env, auth, url);
   }
+  if (path === "/api/workflow/inbox/read" && method === "POST") {
+    return workflow.handleWorkflowInbox(request, env, auth, url);
+  }
   if (path === "/api/workflow/inbox" && (method === "GET" || method === "POST")) {
     return workflow.handleWorkflowInbox(request, env, auth, url);
   }

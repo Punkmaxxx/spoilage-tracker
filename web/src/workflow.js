@@ -627,6 +627,7 @@ export async function handleWorkflowTasks(request, env, auth, url) {
     if (!isAdminOrManager(auth)) return apiError("forbidden", "Manager or admin permission is required.", 403);
     const now = nowIso();
     await env.DB.prepare("UPDATE workflow_tasks SET deleted = 1, updated_at = ?, rev = rev + 1 WHERE id = ?").bind(now, taskId).run();
+    await env.DB.prepare("UPDATE workflow_notifications SET read_at = ? WHERE task_id = ? AND read_at = ''").bind(now, taskId).run();
     await logActivity(env, auth, "task-delete", { db_slug: existing.db_slug, target: String(taskId), detail: `deleted task "${existing.title}"` });
     return json({ ok: true, id: taskId });
   }
@@ -774,6 +775,10 @@ export async function handleWorkflowTasks(request, env, auth, url) {
       taskId, dbSlug: task?.db_slug || "", upc: task?.upc || "", actorName,
       sendEmail: true, dedupeKey: `task-update:${taskId}:${task?.rev || existing.rev + 1}:${uid}`,
     });
+  }
+  if (finalStatus === "done" && existing.status !== "done") {
+    // Finishing a task clears its actionable Inbox notifications (including any update notice just queued).
+    await env.DB.prepare("UPDATE workflow_notifications SET read_at = ? WHERE task_id = ? AND read_at = ''").bind(now, taskId).run();
   }
   await logActivity(env, auth, "task-update", { db_slug: task?.db_slug || existing.db_slug, target: String(taskId), detail });
   return json({ ok: true, task });
@@ -923,12 +928,15 @@ async function _inboxImpl(request, env, auth, url, me) {
   if (method === "GET") {
     const limit = Math.max(1, Math.min(200, Number.parseInt(url.searchParams.get("limit") || "100", 10) || 100));
     const unreadOnly = ["1", "true"].includes(String(url.searchParams.get("unread_only") || ""));
+    // Finished/deleted task notifications are cleared from the Inbox: hide rows linked to
+    // tasks that are done or soft-deleted, and exclude them from the unread badge.
+    const liveTask = "(n.task_id = 0 OR EXISTS (SELECT 1 FROM workflow_tasks wt WHERE wt.id = n.task_id AND wt.deleted = 0 AND wt.status != 'done'))";
     const notifRes = await env.DB.prepare(
-      `SELECT * FROM workflow_notifications WHERE user_id = ?
-         ${unreadOnly ? "AND read_at = ''" : ""} ORDER BY id DESC LIMIT ?`
+      `SELECT n.* FROM workflow_notifications n WHERE n.user_id = ? AND ${liveTask}
+         ${unreadOnly ? "AND n.read_at = ''" : ""} ORDER BY n.id DESC LIMIT ?`
     ).bind(Number(me.id), limit).all();
     const unreadRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS n FROM workflow_notifications WHERE user_id = ? AND read_at = ''"
+      `SELECT COUNT(*) AS n FROM workflow_notifications n WHERE n.user_id = ? AND n.read_at = '' AND ${liveTask}`
     ).bind(Number(me.id)).first();
     const actRes = await env.DB.prepare(
       `SELECT id, at, actor, actor_role, device, action, db_slug, target, detail
@@ -967,8 +975,9 @@ async function _inboxImpl(request, env, auth, url, me) {
     } else {
       return apiError("bad_input", "Provide ids or all:true.", 400);
     }
+    const liveTask = "(n.task_id = 0 OR EXISTS (SELECT 1 FROM workflow_tasks wt WHERE wt.id = n.task_id AND wt.deleted = 0 AND wt.status != 'done'))";
     const unreadRow = await env.DB.prepare(
-      "SELECT COUNT(*) AS n FROM workflow_notifications WHERE user_id = ? AND read_at = ''"
+      `SELECT COUNT(*) AS n FROM workflow_notifications n WHERE n.user_id = ? AND n.read_at = '' AND ${liveTask}`
     ).bind(Number(me.id)).first();
     return json({ ok: true, unread_count: Number(unreadRow?.n || 0) });
   }

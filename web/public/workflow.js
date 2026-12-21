@@ -9,6 +9,7 @@
     notice: "",
     noticeIsError: false,
     inbox: null,
+    inboxShowRead: false,
     tasks: [],
     filters: { status: "active", task_type: "", db_slug: "", assignee: "" },
     directory: [],
@@ -276,7 +277,8 @@
   // Inbox + Activity
   // ---------------------------------------------------------------------------
   async function loadInbox() {
-    state.inbox = await api("/api/workflow/inbox?limit=100");
+    const suffix = state.inboxShowRead ? "" : "&unread_only=1";
+    state.inbox = await api(`/api/workflow/inbox?limit=100${suffix}`);
     updateBadge();
   }
   async function refreshUnread() {
@@ -309,10 +311,11 @@
     const notifs = data.notifications || [];
     return `<div class="wf-toolbar">
         <button type="button" class="btn wf-btn" data-wf-mark-all ${data.unread_count ? "" : "disabled"}>Mark all read</button>
+        <button type="button" class="btn wf-btn" data-wf-toggle-read>${state.inboxShowRead ? "Show unread only" : "Show read"}</button>
         <button type="button" class="btn wf-btn" data-wf-refresh>Refresh</button>
-        <span class="hint wf-grow">${esc(data.unread_count || 0)} unread · task assignments, @mentions, task notes and edit conflicts</span>
+        <span class="hint wf-grow">${esc(data.unread_count || 0)} unread · ${state.inboxShowRead ? "all notifications" : "unread notifications"} · finished-task notifications clear automatically</span>
       </div>
-      <div class="wf-list">${notifs.length ? notifs.map(notificationHtml).join("") : `<div class="wf-empty">Inbox is clear. Assignments, @mentions, task notes and edit conflicts will appear here.</div>`}</div>`;
+      <div class="wf-list">${notifs.length ? notifs.map(notificationHtml).join("") : `<div class="wf-empty">${state.inboxShowRead ? "No notifications yet." : "Inbox is clear — unread assignments, @mentions, task notes and edit conflicts will appear here."}</div>`}</div>`;
   }
 
   async function loadActivity() {
@@ -718,6 +721,11 @@
     if (t.closest("[data-wf-mark-all]")) {
       try { await api("/api/workflow/inbox/read", { method: "POST", body: { all: true } }); await loadInbox(); setNotice("All notifications marked read."); }
       catch (err) { setNotice(err.message, true); }
+      render(); return;
+    }
+    if (t.closest("[data-wf-toggle-read]")) {
+      state.inboxShowRead = !state.inboxShowRead;
+      try { await loadInbox(); } catch (err) { setNotice(err.message, true); }
       render(); return;
     }
     if (t.closest("[data-wf-new-user]")) {

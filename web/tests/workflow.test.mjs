@@ -185,6 +185,13 @@ test("tasks: manager creates/assigns, staff claims/completes, notes with @mentio
   assert.equal(finished.tasks.every((t) => t.status === "done"), true);
   const all = await jbody(await handleWorkflowTasks(req("GET", "/api/workflow/tasks?include_done=1"), env, S, new URL("https://example.test/api/workflow/tasks?include_done=1")));
   assert.equal(all.tasks.some((t) => t.id === created.id && t.status === "done"), true);
+  // Finishing a task clears its inbox entries and unread badge for assignee + mention recipients.
+  inbox = await jbody(await handleWorkflowInbox(req("GET", "/api/workflow/inbox"), env, S, new URL("https://example.test/api/workflow/inbox")));
+  assert.equal(inbox.unread_count, 0);
+  assert.equal(inbox.notifications.some((n) => n.task_id === created.id), false);
+  const mgrInbox = await jbody(await handleWorkflowInbox(req("GET", "/api/workflow/inbox?unread_only=1"), env, M, new URL("https://example.test/api/workflow/inbox?unread_only=1")));
+  assert.equal(mgrInbox.unread_count, 0);
+  assert.equal(mgrInbox.notifications.some((n) => n.task_id === created.id), false);
   res = await handleWorkflowNotes(req("POST", "/api/workflow/notes", { db_slug: "dairy", body: "no" }), env, R, new URL("https://example.test/api/workflow/notes"));
   assert.equal(res.status, 403);
   res = await handleWorkflowNotes(req("POST", "/api/workflow/notes", { db_slug: "chips", body: "read aisle write" }), env, S, new URL("https://example.test/api/workflow/notes"));

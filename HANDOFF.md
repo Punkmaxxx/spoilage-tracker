@@ -58,10 +58,15 @@
   Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
   WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
   login/list/restore/logout against local Worker. Latest deployed Worker
-  **`59ed5381-54b5-4239-980d-ae588ae8f13b`** (shell `spoiled-rotten-shell-v25`); finished-task visibility
+  **`63e5883f-1cfe-4998-a6e0-ad6f1a131ee3`** (shell `spoiled-rotten-shell-v26`); finished-task visibility
   added: web/desktop task filters expose **Finished tasks** (status done) and
-  **All tasks**, and task type `planogram_reset` displays as **Aisle reset** (corrected
-  spelling of the request);, plus a one-click Finished/Back-to-active button, and the
+  **All tasks**, task type `planogram_reset` displays as **Aisle reset** (corrected
+  spelling of the request), and Inbox fixes: missing `POST /api/workflow/inbox/read`
+  route wired in `src/index.js`; GET inbox/POST read count now exclude rows tied
+  to done/deleted tasks and finishing/deleting a task auto-marks its notifications
+  read; web Inbox defaults to `unread_only=1` with a Show read/Show unread only
+  toggle and desktop adds a Show read checkbox; production stale unread rows for
+  the finished test task were cleared (2 rows marked read; Zack inbox unread 0);, plus a one-click Finished/Back-to-active button, and the
   completion UI label is `Finished`; notices point to Finished tasks after
   completing a task. Production read-only check confirmed the finished task
   created on the store account rendered under Finished tasks with completed-by
