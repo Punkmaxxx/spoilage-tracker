@@ -10,6 +10,7 @@ import {
   parseFieldMeta, valuesEqual, fieldLabel,
 } from "./fields.js";
 import { recordEdit, getHistoryRow, deleteHistoryRow } from "./history.js";
+import { notifyEditConflict } from "./workflow.js";
 
 export const DEFAULT_REPORT_DAYS = 6; // today + next 6 = 7-day coming week
 export const RED_FLAG_DAYS = [3, 4];
@@ -505,9 +506,11 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
             `${c.label} (yours ${JSON.stringify(c.base_value)}, now ${JSON.stringify(c.current_value)}` +
             `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
           const first = conflicts[0];
+          const msg = `Entry #${id}: ${conflicts.length} field(s) changed on another device — ${labels}.`;
+          await notifyEditConflict(env, { auth, other: first.updated_by || existing.updated_by || "", upc: existing.upc || "", message: msg });
           return json({
             error: "conflict",
-            message: `Entry #${id}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+            message: msg,
             entry: existing,
             conflicts,
             conflict: { id: Number(id), expected_rev: hasBaseRev ? baseRev : currentRev, current_rev: currentRev,
@@ -517,9 +520,11 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
         }
       } else if (hasBaseRev && currentRev !== baseRev) {
         const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+        const msg = `Entry #${id} was edited${who} on another device.`;
+        await notifyEditConflict(env, { auth, other: existing.updated_by || "", upc: existing.upc || "", message: msg });
         return json({
           error: "conflict",
-          message: `Entry #${id} was edited${who} on another device.`,
+          message: msg,
           entry: existing,
           conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
                       updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
@@ -553,9 +558,11 @@ export async function handleUpdateEntry(request, env, id, auth = null) {
   if (!applied || !entry) {
     const latest = await getEntry(env, id);
     if (!latest) return apiError("not_found", "Entry not found.", 404);
+    const saveMsg = `Entry #${id} changed on another device while saving — reload and try again.`;
+    await notifyEditConflict(env, { auth, other: latest.updated_by || "", upc: latest.upc || "", message: saveMsg });
     return json({
       error: "conflict",
-      message: `Entry #${id} changed on another device while saving — reload and try again.`,
+      message: saveMsg,
       entry: latest,
       conflict: { id: Number(id), expected_rev: baseRev,
                   current_rev: Number(latest.rev || 0),
@@ -613,9 +620,11 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
     const currentRev = Number(existing.rev || 0);
     if (currentRev !== baseRev) {
       const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      const delMsg = `Entry #${id} was edited${who} on another device.`;
+      await notifyEditConflict(env, { auth, other: existing.updated_by || "", upc: existing.upc || "", message: delMsg });
       return json({
         error: "conflict",
-        message: `Entry #${id} was edited${who} on another device.`,
+        message: delMsg,
         entry: existing,
         conflict: { id: Number(id), expected_rev: baseRev, current_rev: currentRev,
                     updated_by: existing.updated_by || "", updated_at: existing.updated_at || "" },
@@ -636,9 +645,11 @@ export async function handleDeleteEntry(request, env, id, auth = null) {
   if (Number(delRes.meta?.changes || 0) === 0) {
     const latest = await getEntry(env, id);
     if (!latest) return apiError("not_found", "Entry not found.", 404);
+    const delSaveMsg = `Entry #${id} changed on another device while deleting — reload and try again.`;
+    await notifyEditConflict(env, { auth, other: latest.updated_by || "", upc: latest.upc || "", message: delSaveMsg });
     return json({
       error: "conflict",
-      message: `Entry #${id} changed on another device while deleting — reload and try again.`,
+      message: delSaveMsg,
       entry: latest,
       conflict: { id: Number(id), expected_rev: Number(body.base_rev || 0),
                   current_rev: Number(latest.rev || 0),

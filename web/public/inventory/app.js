@@ -149,21 +149,24 @@
   }
 
   function defaultPermissions(role) {
-    const r = role || "readonly";
+    const r = ["admin", "manager", "staff", "readonly"].includes(role) ? role : "readonly";
+    const w = r === "admin" || r === "manager" || r === "staff";
     return {
       role: r, canRead: true, canExport: true,
       canManageDatabases: r === "admin", canAddCategory: r === "admin",
-      canEditProductMetadata: r === "admin", canDeleteInventory: r === "admin",
-      canRelookup: r === "admin", canSyncWrite: r === "admin", canManageUsers: r === "admin",
-      canWriteInventory: r === "admin" || r === "staff",
-      canAmendInventory: r === "admin" || r === "staff",
-      canAuditCatalog: true, canAuditInventory: r === "admin" || r === "staff",
-      canWriteSpoilage: r === "admin" || r === "staff", canDeleteSpoilage: r === "admin",
+      canEditProductMetadata: r === "admin" || r === "manager",
+      canDeleteInventory: r === "admin" || r === "manager",
+      canRelookup: r === "admin" || r === "manager", canSyncWrite: r === "admin",
+      canManageUsers: r === "admin", canManageAisles: r === "admin",
+      canWriteInventory: w, canAmendInventory: w,
+      canAuditCatalog: true, canAuditInventory: w,
+      canWriteSpoilage: w, canDeleteSpoilage: r === "admin" || r === "manager",
+      canManageTasks: r === "admin" || r === "manager", canUseWorkflow: true,
     };
   }
 
   function roleLabel(role) {
-    return role === "admin" ? "Admin (read/write)" : (role === "staff" ? "Staff (stock)" : "Read-only");
+    return role === "admin" ? "Admin (read/write)" : (role === "manager" ? "Manager" : (role === "staff" ? "Staff (stock)" : "Read-only"));
   }
 
   function applyIdentity(data) {
@@ -180,8 +183,26 @@
     applyPermissions();
   }
 
+function effectivePermissions() {
+    const base = state.permissions || defaultPermissions(state.role);
+    if (!state.role || state.role === "admin") return base;
+    const wf = window.StoreWorkflow;
+    const s = wf && wf.getSession ? wf.getSession() : null;
+    if (!s || !s.aisles_restricted) return base;
+    const slug = state.dbSlug;
+    if (!slug || slug === (typeof ALL_DB_SLUG !== "undefined" ? ALL_DB_SLUG : "__all__")) return base;
+    const found = (s.aisles || []).find((a) => a.slug === slug);
+    const access = found ? found.access : "none";
+    if (access === "read" || access === "none") {
+      return { ...base, canWriteInventory: false, canAmendInventory: false, canEditProductMetadata: false,
+        canDeleteInventory: false, canRelookup: false, canAuditInventory: false,
+        canWriteSpoilage: false, canDeleteSpoilage: false };
+    }
+    return base;
+  }
+
   function applyPermissions() {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     const allView = isAllDatabasesView();
     if (el.newDbBtn) el.newDbBtn.disabled = !p.canManageDatabases || allView;
     if (el.manageDbBtn) el.manageDbBtn.disabled = !p.canManageDatabases || allView;
@@ -668,7 +689,7 @@
       }
       if (el.relookupBtn) {
         el.relookupBtn.disabled = true;
-        el.relookupBtn.classList.toggle("hidden", !(state.permissions || defaultPermissions(state.role)).canRelookup);
+        el.relookupBtn.classList.toggle("hidden", !(effectivePermissions()).canRelookup);
         el.relookupBtn.textContent = "↻ Re-lookup selected";
         el.relookupBtn.title = "All databases view is read-only — choose one database to re-lookup";
       }
@@ -676,7 +697,7 @@
     }
     const selected = selectedProducts();
     const count = selected.length;
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     const canEdit = p.canEditProductMetadata || p.canAmendInventory;
     el.editBtn.disabled = count !== 1 || !canEdit;
     el.editBtn.title = !canEdit ? "Your permission level cannot edit products"
@@ -726,7 +747,7 @@
   }
 
   async function applyInlineCategory(product, selectEl) {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     const newCategory = selectEl.value;
     const oldCategory = product.category || "";
     if (newCategory === oldCategory) return;
@@ -1156,7 +1177,7 @@
           sel.appendChild(opt);
         }
         sel.value = p.category || "";
-        const perms = state.permissions || defaultPermissions(state.role);
+        const perms = effectivePermissions();
         sel.disabled = !perms.canEditProductMetadata;
         if (sel.disabled) sel.title = "Admin permission required to edit categories";
         sel.addEventListener("click", (ev) => ev.stopPropagation());
@@ -1243,6 +1264,10 @@
       setOffline(false);
       return true;
     } catch (err) {
+      if (err && err.status === 403 && requested && requested !== ALL_DB_SLUG) {
+        try { localStorage.removeItem("inv_db_slug"); } catch (_) {}
+        return loadState("");
+      }
       if (err && err.offline) {
         if (requested === ALL_DB_SLUG) {
           setOffline(true);
@@ -1376,7 +1401,7 @@
       notice("Choose one database to use Undo changes.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteInventory) {
       notice("Your permission level cannot undo inventory changes.", true);
       return;
@@ -1603,7 +1628,7 @@
 
   function renderDqDuplicates() {
     const q = (el.dqSearch && el.dqSearch.value ? el.dqSearch.value : "").trim().toLowerCase();
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     const canMeta = Boolean(perms.canEditProductMetadata);
     const groups = (dqReport.duplicates || []).filter((g) => {
       if (!q) return true;
@@ -1746,7 +1771,7 @@
   }
 
   function renderDqMissing() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     const canMeta = Boolean(perms.canEditProductMetadata);
     const top = dqEl("div", "dq-toolbar dq-missing-toolbar");
     const label = dqEl("label", "", "Missing field: ");
@@ -1882,7 +1907,7 @@
     if (btn.dataset.dqFillGroup) {
       const group = (dqReport.duplicates || []).find((g) => g.upc === btn.dataset.dqFillGroup);
       if (!group) return;
-      const perms = state.permissions || defaultPermissions(state.role);
+      const perms = effectivePermissions();
       if (!perms.canEditProductMetadata) {
         showDqNotice("Admin permission is required for bulk enrichment.", true);
         return;
@@ -1930,7 +1955,7 @@
       return;
     }
     if (btn.dataset.dqRemove) {
-      const perms = state.permissions || defaultPermissions(state.role);
+      const perms = effectivePermissions();
       if (!perms.canDeleteInventory) {
         showDqNotice("Admin permission is required to remove duplicate products.", true);
         return;
@@ -1958,7 +1983,7 @@
       return;
     }
     if (btn.dataset.dqMissingBulk) {
-      const perms = state.permissions || defaultPermissions(state.role);
+      const perms = effectivePermissions();
       if (!perms.canEditProductMetadata) {
         showDqNotice("Admin permission is required for bulk enrichment.", true);
         return;
@@ -2039,7 +2064,7 @@
   }
 
   function openDqPreview(opts = {}) {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canEditProductMetadata) {
       showDqNotice("Admin permission is required for bulk enrichment.", true);
       return;
@@ -2098,7 +2123,7 @@
   }
 
   async function runDqPreview() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canEditProductMetadata) {
       el.dqPreviewNotice.textContent = "Admin permission is required for bulk enrichment.";
       return;
@@ -2202,7 +2227,7 @@
   }
 
   async function applyDqPreview() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canEditProductMetadata) {
       el.dqPreviewNotice.textContent = "Admin permission is required for bulk enrichment.";
       return;
@@ -2273,7 +2298,7 @@
       notice("All databases view is read-only — choose one database to edit this product.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
       notice("Your permission level cannot edit products.", true);
       return;
@@ -2378,7 +2403,7 @@
     if (isAllDatabasesView()) { notice("All databases view is read-only.", true); return; }
     const product = state.editing;
     if (!product) return;
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!(perms.canEditProductMetadata || perms.canAmendInventory)) {
       el.pfError.textContent = "Your permission level cannot edit products.";
       return;
@@ -2541,7 +2566,7 @@
   async function relookupCurrent() {
     const product = state.editing;
     if (!product) return;
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canRelookup) {
       el.pfError.textContent = "Admin permission required for re-lookup.";
       return;
@@ -2581,7 +2606,7 @@
       notice("All databases view is read-only — choose one database to re-lookup.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canRelookup) {
       notice("Admin permission required for re-lookup.", true);
       return;
@@ -2627,7 +2652,7 @@
       notice("All databases view is read-only — choose one database to delete products.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canDeleteInventory) {
       notice("Admin permission is required to delete products.", true);
       return;
@@ -2738,7 +2763,7 @@
       notice("All databases view is read-only — choose one database to amend quantities.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canAmendInventory) {
       notice("Your permission level cannot amend inventory quantities.", true);
       return;
@@ -2836,7 +2861,7 @@
       notice("All databases view is read-only — choose one database to move products.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canEditProductMetadata) {
       notice("Admin permission is required to move products between aisle databases.", true);
       return;
@@ -2873,7 +2898,7 @@
   }
 
   async function applyBulkCategory() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canEditProductMetadata) {
       el.bulkCatError.textContent = "Admin permission is required to move products between aisle databases.";
       return;
@@ -3061,7 +3086,7 @@
   }
 
   function openManageCatModal() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canAddCategory) {
       notice("Admin permission is required to manage categories.", true);
       return;
@@ -3250,7 +3275,7 @@
     if (!state.authed || state.offlineMode || !navigator.onLine || queuePollBusy) return;
     queuePollBusy = true;
     const prev = state.serverQueue;
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     try {
       try {
         if (perms.canWriteInventory) {
@@ -3506,7 +3531,7 @@
       notice("Create or select a database first.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (state.role === "readonly" && !state.auditMode) {
       notice("Read-only accounts can only scan in Audit catalog mode (shelf audit).", true);
       return;
@@ -4581,7 +4606,7 @@
       notice("Camera scanning is not available in this browser.", true);
       return;
     }
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (state.inventoryAuditMode && !perms.canAuditInventory) {
       notice("Your permission level cannot use Audit inventory mode.", true);
       return;
@@ -4694,6 +4719,7 @@
         el.loginError.textContent = err.message || "Could not reach the server.";
       }
     }
+    window.addEventListener("wf-session", () => applyPermissions());
     window.addEventListener("online", () => {
       setOffline(false);
       flushOutbox().then(() => loadState(state.dbSlug)).catch(() => {});

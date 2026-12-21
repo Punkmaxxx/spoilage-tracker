@@ -2,7 +2,7 @@
 import {
   json, apiError, readJson, nowIso, issueSession, getCookie,
   SESSION_COOKIE, SESSION_TTL_SECONDS, sessionCookieHeader,
-  timingSafeEqual, getAuth, permissionsFor,
+  timingSafeEqual, getAuth, permissionsFor, aisleAccessFor,
 } from "./util.js";
 
 const PBKDF2_ITERATIONS = 100000;
@@ -47,19 +47,75 @@ export function publicUser(row) {
     must_change_password: Number(row.must_change_password || 0) === 1,
     active: Number(row.active ?? 1) === 1,
     legacy: Number(row.legacy || 0) === 1,
+    email: row.email || "",
+    aisles_restricted: Number(row.aisles_restricted || 0) === 1,
+    notify_email: Number(row.notify_email ?? 1) === 1,
     created_at: row.created_at || "",
     last_login_at: row.last_login_at || "",
   };
 }
 
-function sessionPayload(env, auth) {
+export async function loadAisleAccesses(env, userId) {
+  const accesses = {};
+  if (!env || !env.DB || !userId) return accesses;
+  try {
+    const res = await env.DB.prepare(
+      "SELECT db_slug, access FROM user_aisles WHERE user_id = ?"
+    ).bind(userId).all();
+    for (const row of (res.results || [])) {
+      if (row && row.db_slug) accesses[String(row.db_slug)] = String(row.access || "read");
+    }
+  } catch (_) { /* migration not applied / test double */ }
+  return accesses;
+}
+
+export async function loadSessionAisles(env, auth) {
+  const out = { restricted: false, aisles: [] };
+  if (!auth) return out;
+  out.restricted = Boolean(auth.aisles_restricted);
+  if (!env || !env.DB) return out;
+  try {
+    const res = await env.DB.prepare(
+      `SELECT slug, label FROM inventory_databases
+        WHERE deleted = 0 ORDER BY sort_order, label COLLATE NOCASE`
+    ).all();
+    for (const row of (res.results || [])) {
+      const slug = String(row.slug || "");
+      if (!slug) continue;
+      const access = aisleAccessFor(auth, slug);
+      if (access === "none") continue;
+      out.aisles.push({ slug, label: row.label || slug, access });
+    }
+  } catch (_) { /* no inventory tables yet */ }
+  return out;
+}
+
+function authFromUserRow(row, env) {
+  const role = ["admin", "manager", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
+  return {
+    id: row.id, username: row.username, display_name: row.display_name || row.username,
+    role, email: row.email || "",
+    aisles_restricted: Number(row.aisles_restricted || 0) === 1,
+    notify_email: Number(row.notify_email ?? 1) === 1,
+    aisle_accesses: {}, must_change_password: Number(row.must_change_password || 0) === 1,
+    via: "session", device: "",
+    permissions: permissionsFor(role),
+  };
+}
+
+async function sessionPayload(env, auth) {
+  const aisleInfo = await loadSessionAisles(env, auth);
   return {
     username: auth.username,
     display_name: auth.display_name || auth.username,
     role: auth.role,
+    email: auth.email || "",
+    aisles_restricted: Boolean(auth.aisles_restricted),
+    notify_email: auth.notify_email !== false,
     must_change_password: Boolean(auth.must_change_password),
     via_token: auth.via === "token",
     permissions: permissionsFor(auth.role),
+    aisles: aisleInfo.aisles,
   };
 }
 
@@ -102,11 +158,16 @@ export async function handleLogin(request, env) {
     .bind(now, user.id).run();
   const token = await issueSession(env, user);
   const updated = { ...user, last_login_at: now };
+  const auth = authFromUserRow(updated, env);
+  auth.aisle_accesses = await loadAisleAccesses(env, user.id);
+  const aisleInfo = await loadSessionAisles(env, auth);
   return json({
     ok: true,
     must_change_password: Number(user.must_change_password || 0) === 1,
     user: publicUser(updated),
     permissions: permissionsFor(user.role),
+    aisles_restricted: Boolean(auth.aisles_restricted),
+    aisles: aisleInfo.aisles,
   }, 200, {
     "Set-Cookie": sessionCookieHeader(request, token, SESSION_TTL_SECONDS),
   });
@@ -115,6 +176,7 @@ export async function handleLogin(request, env) {
 export async function handleSession(request, env) {
   const auth = await getAuth(request, env);
   if (!auth) return json({ authenticated: false });
+  const payload = await sessionPayload(env, auth);
   return json({
     authenticated: true,
     must_change_password: Boolean(auth.must_change_password),
@@ -122,10 +184,15 @@ export async function handleSession(request, env) {
       username: auth.username,
       display_name: auth.display_name || auth.username,
       role: auth.role,
+      email: auth.email || "",
+      aisles_restricted: Boolean(auth.aisles_restricted),
+      notify_email: auth.notify_email !== false,
       must_change_password: Boolean(auth.must_change_password),
       via_token: auth.via === "token",
     },
     permissions: permissionsFor(auth.role),
+    aisles_restricted: payload.aisles_restricted,
+    aisles: payload.aisles,
   });
 }
 
@@ -170,20 +237,29 @@ export async function handleChangePassword(request, env, auth) {
 export async function handleListUsers(env) {
   const res = await env.DB.prepare(
     `SELECT id, username, display_name, role, must_change_password, active, legacy,
-            created_at, updated_at, last_login_at
+            email, aisles_restricted, notify_email, created_at, updated_at, last_login_at
        FROM users ORDER BY id ASC`
   ).all();
   return json({ users: (res.results || []).map(publicUser) });
 }
 
-export async function handleActivityList(env, url) {
+export async function handleActivityList(env, url, auth = null) {
   const raw = Number.parseInt(url.searchParams.get("limit") || "100", 10);
   const limit = Math.max(1, Math.min(500, Number.isFinite(raw) ? raw : 100));
   const res = await env.DB.prepare(
     `SELECT id, at, actor, actor_role, device, action, db_slug, target, detail
        FROM activity_log ORDER BY id DESC LIMIT ?`
   ).bind(limit).all();
-  return json({ entries: res.results || [] });
+  const rows = [];
+  for (const entry of (res.results || [])) {
+    if (auth && auth.role !== "admin" && auth.via !== "token") {
+      const slug = String(entry.db_slug || "");
+      if (slug && aisleAccessFor(auth, slug) === "none") continue;
+    }
+    rows.push(entry);
+    if (rows.length >= limit) break;
+  }
+  return json({ entries: rows });
 }
 
 export async function logActivity(env, auth, action, opts = {}) {

@@ -1299,5 +1299,112 @@ class TestUndoHistory(TempDirCase):
         self.assertEqual(self.store.get_entry(eid)["cloud_restore_pending"], 0)
 
 
+class _FakeWorkflowClient:
+    def __init__(self, identity=None):
+        self.identity = identity
+        self.signed_in = bool(identity)
+        self.offline = False
+        self.last_error = ""
+        self.calls = []
+    def login(self, u, p):
+        return self.identity
+    def logout(self): pass
+    def directory(self): return []
+    def inbox(self, limit=100, unread_only=False): return {"notifications": [], "unread_count": 0, "activity": []}
+    def mark_all_read(self): return {"ok": True}
+    def mark_read(self, ids): return {"ok": True}
+    def activity(self, limit=100): return []
+    def list_tasks(self, **kwargs): return {"tasks": []}
+    def task_notes(self, task_id): return []
+    def list_users(self): return {"users": [], "databases": []}
+
+
+class TestDesktopWorkflow(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("GUI test needs a display")
+        import tkinter as tk
+        import spoilage_app
+        self.tk = tk
+        self.spoilage_app = spoilage_app
+        self.root = tk.Tk()
+        self.ref_dir = os.path.join(self.tmp, "refs")
+        os.makedirs(self.ref_dir, exist_ok=True)
+        self.app = spoilage_app.SpoilageApp(self.root, store_path=os.path.join(self.tmp, "spoilage.db"),
+                                            reference_dir=self.ref_dir)
+        self.root.update()
+
+    def tearDown(self):
+        try:
+            self.app._shutting_down = True
+            if getattr(self.app, "_tick_after_id", None):
+                self.root.after_cancel(self.app._tick_after_id)
+            if getattr(self.app, "workflow_window", None) is not None:
+                self.app.workflow_window.destroy()
+            self.root.destroy()
+        except Exception:
+            pass
+        super().tearDown()
+
+    def test_workflow_button_opens_shared_window(self):
+        self.assertTrue(hasattr(self.app, "workflow_btn"))
+        self.app.workflow_window = None
+        self.app._open_workflow_ui()
+        self.root.update()
+        self.assertIsNotNone(self.app.workflow_window)
+        self.assertTrue(self.app.workflow_window.winfo_exists())
+        self.assertTrue(self.app.workflow_window.login_container.winfo_manager())
+        self.app.workflow_window.destroy()
+
+    def test_readonly_identity_disables_spoilage_writes(self):
+        self.app.workflow_identity = {
+            "user": {"id": 4, "username": "read1", "display_name": "Read Only", "role": "readonly"},
+            "permissions": {"canWriteSpoilage": False, "canDeleteSpoilage": False, "canManageRecipients": False,
+                            "canSendReportEmail": False, "canSyncWrite": False},
+            "aisles_restricted": True, "aisles": [], "must_change_password": False,
+        }
+        self.app._apply_workflow_permissions()
+        self.root.update()
+        self.assertEqual(str(self.app.scan_entry.cget("state")), "disabled")
+        self.assertEqual(str(self.app.edit_btn.cget("state")), "disabled")
+        self.assertEqual(str(self.app.delete_btn.cget("state")), "disabled")
+        self.assertEqual(str(self.app.undo_btn.cget("state")), "disabled")
+        self.assertEqual(str(self.app.sync_btn.cget("state")), "disabled")
+        self.assertFalse(self.app._workflow_write_ok("scan entries"))
+        logs = []
+        self.app._log = logs.append
+        self.app.process_scan("012000161001")
+        self.assertTrue(any("read-only" in m for m in logs))
+        # Staff identity re-enables write controls.
+        self.app.workflow_identity = {
+            "user": {"id": 3, "username": "staff1", "display_name": "Staff One", "role": "staff"},
+            "permissions": {"canWriteSpoilage": True, "canDeleteSpoilage": False, "canManageRecipients": False,
+                            "canSendReportEmail": False, "canSyncWrite": False},
+            "aisles_restricted": False, "aisles": [], "must_change_password": False,
+        }
+        self.app._apply_workflow_permissions()
+        self.root.update()
+        self.assertEqual(str(self.app.scan_entry.cget("state")), "normal")
+        self.assertEqual(str(self.app.edit_btn.cget("state")), "normal")
+        self.assertEqual(str(self.app.delete_btn.cget("state")), "disabled")
+        self.assertTrue(self.app._workflow_write_ok("scan entries"))
+
+    def test_workflow_identity_callback_refreshes_badge_and_controls(self):
+        ident = {
+            "user": {"id": 2, "username": "mgr1", "display_name": "Manager One", "role": "manager"},
+            "permissions": {"canWriteSpoilage": True, "canDeleteSpoilage": True, "canManageRecipients": False,
+                            "canSendReportEmail": False, "canSyncWrite": False},
+            "aisles_restricted": True, "aisles": [{"slug": "dairy", "label": "Dairy", "access": "write"}],
+            "must_change_password": False,
+        }
+        self.app._on_workflow_identity(ident)
+        self.root.update()
+        self.assertIn("Manager One", self.app.workflow_badge_var.get())
+        self.assertIn("Manager", self.app.workflow_badge_var.get())
+        self.assertEqual(str(self.app.edit_btn.cget("state")), "normal")
+        self.assertEqual(str(self.app.recipients_btn.cget("state")), "disabled")
+
+
 if __name__ == "__main__":
     unittest.main()

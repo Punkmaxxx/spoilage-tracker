@@ -48,6 +48,8 @@ from spoilage_db import (APP_NAME, EXPORT_FIELDS, REPORT_DAYS,
 from spoilage_mail import (DEFAULT_MAIL_CONFIG, daily_email_due,
                            load_mail_config, save_mail_recipients,
                            send_report_email)
+import workflow_client
+import workflow_ui
 from spoilage_sync import (SyncError, cloud_configured, cloud_sync_now,
                          load_sync_config, resolve_cloud, sync_now)
 
@@ -1040,10 +1042,19 @@ class SpoilageApp:
         self._sync_fail_logged = False
         self._ui_queue: queue.Queue = queue.Queue()
         self._tick_after_id = None
+        self.workflow_client = workflow_client.WorkflowClient(
+            repo_dir=Path(__file__).resolve().parent)
+        self.workflow_window = None
+        try:
+            self.workflow_client._load_state()
+            self.workflow_identity = self.workflow_client.identity
+        except Exception:
+            self.workflow_identity = None
 
         self._build_ui()
         self.root.bind_all("<Key>", self._on_global_key)
         self._refresh_source_choices()
+        self._apply_workflow_permissions()
         self._update_heading_indicators()
         self.refresh_list()
 
@@ -1061,6 +1072,88 @@ class SpoilageApp:
             self._tick_after_id = self.root.after(3000, self._background_tick)
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Multi-user workflow identity / role permissions
+    # ------------------------------------------------------------------
+    def _workflow_perm(self, key: str, default: bool = True) -> bool:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return default
+        perms = ident.get("permissions") or {}
+        if key in perms:
+            return bool(perms.get(key))
+        role = str((ident.get("user") or {}).get("role") or "readonly")
+        if key in ("canManageDatabases", "canAddCategory", "canSyncWrite", "canManageUsers",
+                   "canManageRecipients", "canSendReportEmail"):
+            return role == "admin"
+        if key in ("canDeleteSpoilage",):
+            return role in ("admin", "manager")
+        if key in ("canWriteSpoilage", "canAmendInventory", "canWriteInventory"):
+            return role in ("admin", "manager", "staff")
+        if key in ("canRead", "canExport", "canAuditCatalog"):
+            return True
+        return default
+
+    def _workflow_write_ok(self, action: str = "") -> bool:
+        if not getattr(self, "workflow_identity", None):
+            return True
+        if self._workflow_perm("canWriteSpoilage", True):
+            return True
+        who = workflow_client.display_name_from_identity(self.workflow_identity) or "Workflow user"
+        self._log(f"Workflow: {who} is read-only on this account — {action or 'this action'} is disabled.")
+        return False
+
+    def _apply_workflow_permissions(self) -> None:
+        ident = getattr(self, "workflow_identity", None)
+        can_write = bool(not ident or self._workflow_perm("canWriteSpoilage", True))
+        state_write = "normal" if can_write else "disabled"
+        for attr, key in (("scan_entry", "canWriteSpoilage"), ("scan_enter_btn", "canWriteSpoilage"),
+                          ("edit_btn", "canWriteSpoilage"), ("throw_btn", "canWriteSpoilage"),
+                          ("undo_btn", "canWriteSpoilage"), ("delete_btn", "canDeleteSpoilage"),
+                          ("email_btn", "canSendReportEmail"), ("recipients_btn", "canManageRecipients"),
+                          ("sync_btn", "canSyncWrite")):
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            try:
+                widget.configure(state="normal" if (not ident or self._workflow_perm(key, True)) and (can_write or key in ("canSendReportEmail", "canManageRecipients", "canSyncWrite", "canDeleteSpoilage")) else "disabled")
+            except tk.TclError:
+                pass
+        if hasattr(self, "mode_combo"):
+            try:
+                if not can_write:
+                    self.mode_combo.configure(state="disabled")
+                else:
+                    self.mode_combo.configure(state="readonly")
+            except tk.TclError:
+                pass
+        if ident:
+            user = ident.get("user") or {}
+            name = workflow_client.display_name_from_identity(ident) or workflow_client.username_from_identity(ident) or "User"
+            role = workflow_client.ROLE_LABELS.get(str(user.get("role") or "readonly"), str(user.get("role") or ""))
+            suffix = "" if self.workflow_client.signed_in else " · last-known identity"
+            self.workflow_badge_var.set(f"Workflow: {name} ({role}){suffix}")
+            self._refresh_source_choices()
+        else:
+            self.workflow_badge_var.set("")
+
+    def _open_workflow_ui(self) -> None:
+        try:
+            if self.workflow_window is not None and self.workflow_window.winfo_exists():
+                self.workflow_window.lift()
+                self.workflow_window.refresh_all()
+                return
+        except tk.TclError:
+            pass
+        self.workflow_window = workflow_ui.open_workflow_window(
+            self.root, client=self.workflow_client, on_identity=self._on_workflow_identity,
+            app_name="Spoilage Tracker")
+
+    def _on_workflow_identity(self, identity) -> None:
+        self.workflow_identity = identity
+        self._apply_workflow_permissions()
+        self.refresh_list()
 
     # ------------------------------------------------------------------
     # UI construction (mirrors the barcode-inventory scanner app)
@@ -1087,6 +1180,11 @@ class SpoilageApp:
         self.red_flag_var = tk.StringVar(value="")
         tk.Label(right, textvariable=self.red_flag_var, font=(fam, 11, "bold"),
                  fg="#991B1B", bg=MAC["bg"], justify="right").pack(anchor="e")
+        self.workflow_badge_var = tk.StringVar(value="")
+        tk.Label(right, textvariable=self.workflow_badge_var, font=(fam, 10),
+                 fg=MAC["secondary"], bg=MAC["bg"], justify="right").pack(anchor="e")
+        self.workflow_btn = self._mac_button(right, "Workflow…", self._open_workflow_ui)
+        self.workflow_btn.pack(anchor="e", pady=(4, 0))
 
         # Toolbar: reference-database filter + actions
         toolbar = tk.Frame(root, bg=MAC["bg"])
@@ -1099,10 +1197,10 @@ class SpoilageApp:
         self.source_combo.pack(side="left", padx=(8, 14))
         self.source_combo.bind("<<ComboboxSelected>>",
                                lambda e: self.refresh_list())
-        self._mac_button(toolbar, "Edit entry…", self._edit_selected).pack(
-            side="left", padx=(0, 4))
-        self._mac_button(toolbar, "Delete", self._delete_selected).pack(
-            side="left", padx=(0, 4))
+        self.edit_btn = self._mac_button(toolbar, "Edit entry…", self._edit_selected)
+        self.edit_btn.pack(side="left", padx=(0, 4))
+        self.delete_btn = self._mac_button(toolbar, "Delete", self._delete_selected)
+        self.delete_btn.pack(side="left", padx=(0, 4))
         self._mac_button(toolbar, "Expiring report…", self._show_report).pack(
             side="left", padx=(0, 4))
         self.email_btn = self._mac_button(toolbar, "Send email",
@@ -1114,16 +1212,17 @@ class SpoilageApp:
         # Second action row keeps every button visible at the 980px min width.
         toolbar2 = tk.Frame(root, bg=MAC["bg"])
         toolbar2.pack(fill="x", padx=24, pady=(0, 8))
-        self._mac_button(toolbar2, "Email recipients…",
-                         self._edit_recipients).pack(side="left", padx=(0, 4))
+        self.recipients_btn = self._mac_button(toolbar2, "Email recipients…",
+                         self._edit_recipients)
+        self.recipients_btn.pack(side="left", padx=(0, 4))
         self.sync_btn = self._mac_button(toolbar2, "Sync now",
                                          self._sync_now)
         self.sync_btn.pack(side="left", padx=(0, 4))
         self._mac_button(toolbar2, "↻ Reload",
                          self._reload_reference).pack(side="left", padx=(0, 4))
-        self._mac_button(toolbar2, "Thrown away…",
-                         self._throw_away_selected).pack(side="left",
-                                                          padx=(0, 4))
+        self.throw_btn = self._mac_button(toolbar2, "Thrown away…",
+                         self._throw_away_selected)
+        self.throw_btn.pack(side="left", padx=(0, 4))
         self.undo_btn = self._mac_button(toolbar2, "Undo changes…",
                                          self._show_undo_history)
         self.undo_btn.pack(side="left", padx=(0, 4))
@@ -1148,8 +1247,9 @@ class SpoilageApp:
         self.scan_entry.pack(side="left", padx=(8, 8))
         self.scan_entry.bind("<Return>", self._manual_add)
         self.scan_entry.bind("<KP_Enter>", self._manual_add)
-        self._mac_button(scan_row, "Enter", self._manual_add,
-                         primary=True).pack(side="left")
+        self.scan_enter_btn = self._mac_button(scan_row, "Enter", self._manual_add,
+                         primary=True)
+        self.scan_enter_btn.pack(side="left")
         self.scan_hint_var = tk.StringVar(
             value="Delivery: date + units (adds to stock)")
         tk.Label(scan_row, textvariable=self.scan_hint_var, font=(fam, 10),
@@ -1274,7 +1374,15 @@ class SpoilageApp:
             f"{s['expired']} expired")
 
     def _refresh_source_choices(self) -> None:
-        values = ["All databases"] + list(self.catalog.labels)
+        labels = list(self.catalog.labels)
+        ident = getattr(self, "workflow_identity", None)
+        if ident:
+            allowed = [lbl for lbl in labels if workflow_client.access_for_label(ident, lbl) != "none"]
+            if ident.get("aisles_restricted") or (ident.get("user") or {}).get("role") == "readonly":
+                labels = allowed + [lbl for lbl in labels if lbl not in allowed and not ident.get("aisles_restricted")]
+            elif allowed:
+                labels = allowed
+        values = ["All databases"] + labels
         self.source_combo.configure(values=values)
         if self.source_var.get() not in values:
             self.source_var.set("All databases")
@@ -1295,6 +1403,11 @@ class SpoilageApp:
         source_filter = None if source in ("", "All databases") else source
         rows = build_entries(self.store, self.catalog, today=date.today(),
                              source_db=source_filter)
+        ident = getattr(self, "workflow_identity", None)
+        if ident and ident.get("aisles_restricted") and source_filter is None:
+            allowed_set = {lbl for lbl in self.catalog.labels
+                           if workflow_client.access_for_label(ident, lbl) != "none"}
+            rows = [r for r in rows if not r.get("source_db") or r.get("source_db") in allowed_set]
         query = self.search_var.get() if hasattr(self, "search_var") else ""
         rows = filter_entries(rows, query)
         if sorted_for_display:
@@ -1431,6 +1544,8 @@ class SpoilageApp:
         code that isn't in any reference database logs a warning and logs
         nothing.
         """
+        if not self._workflow_write_ok("scan entries"):
+            return
         code = normalize_code(code)
         if not code:
             return
@@ -1600,6 +1715,8 @@ class SpoilageApp:
             pass
 
     def _show_undo_history(self) -> None:
+        if not self._workflow_write_ok("undo changes"):
+            return
         self._modal_open = True
         dlg = UndoHistoryDialog(self.root, self.store,
                                 on_undone=self._after_undo_history)
@@ -1622,6 +1739,8 @@ class SpoilageApp:
             self.refresh_list()
 
     def _throw_away_selected(self):
+        if not self._workflow_write_ok("throw away units"):
+            return
         entry_id = self._selected_id()
         if entry_id is None:
             self._log("Select an expiration entry first, then mark it thrown away.")
@@ -1677,6 +1796,8 @@ class SpoilageApp:
             pass
 
     def _edit_selected(self, event=None):
+        if not self._workflow_write_ok("edit entries"):
+            return "break"
         entry_id = self._selected_id()
         if entry_id is None:
             self._log("Select an expiration entry first (or double-click a row).")
@@ -1695,6 +1816,8 @@ class SpoilageApp:
         return "break"
 
     def _delete_selected(self, event=None):
+        if not self._workflow_write_ok("delete entries") or not self._workflow_perm("canDeleteSpoilage", True):
+            return "break"
         entry_id = self._selected_id()
         if entry_id is None:
             self._log("Select an expiration entry to delete.")
@@ -1733,6 +1856,8 @@ class SpoilageApp:
 
     def _edit_recipients(self) -> None:
         """Edit the desktop SMTP report recipient list (to_addrs)."""
+        if not self._workflow_perm("canManageRecipients", True):
+            return
         try:
             cfg = load_mail_config()
             current = list(cfg.to_addrs)
@@ -1921,6 +2046,8 @@ class SpoilageApp:
                          name="spoilage-email").start()
 
     def _send_email_now(self) -> None:
+        if not self._workflow_perm("canSendReportEmail", True):
+            return
         self._start_email_worker(trigger="manual")
 
     def _check_scheduled_email(self) -> None:
@@ -2107,6 +2234,8 @@ class SpoilageApp:
                          name="spoilage-sync").start()
 
     def _sync_now(self) -> None:
+        if not self._workflow_perm("canSyncWrite", True):
+            return
         self._start_sync_worker(trigger="manual")
 
     def shutdown(self) -> None:

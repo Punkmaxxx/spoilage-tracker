@@ -16,3 +16,6 @@ __pycache__/
 # local credential files for Brevo/Cloudflare setup scripts
 .brevo-api-key
 .cloudflare-dns-token
+
+# cached desktop workflow sign-in session (never commit)
+workflow-session.json

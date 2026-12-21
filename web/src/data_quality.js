@@ -1,6 +1,6 @@
 // Inventory data-quality reports + non-destructive enrichment previews.
 // Mirrors barcode-inventory/data_quality.py rules (Node tests share the cases).
-import { json, apiError, readJson, getSyncRev } from "./util.js";
+import { json, apiError, readJson, getSyncRev, canAccessAisle } from "./util.js";
 import { lookupProduct } from "./lookup.js";
 import { mapProduct, loadCategories } from "./inventory.js";
 
@@ -279,9 +279,9 @@ async function loadAllRows(env) {
   return ((res.results || []).map(mapProduct)).map((p) => ({ ...p, db_label: p.db_label || labels[p.db_slug] || p.db_slug }));
 }
 
-export async function handleDataQuality(env) {
-  const rows = await loadAllRows(env);
-  const dbs = [...new Set(rows.map((r) => r.db_slug))];
+export async function handleDataQuality(env, auth = null) {
+  let rows = await loadAllRows(env);
+  if (auth) rows = rows.filter((r) => canAccessAisle(auth, r.db_slug, "read"));
   const labels = {};
   for (const r of rows) labels[r.db_slug] = r.db_label;
   const report = analyzeProducts(rows, labels);
@@ -290,7 +290,7 @@ export async function handleDataQuality(env) {
   return json(report);
 }
 
-export async function handleEnrichPreview(request, env) {
+export async function handleEnrichPreview(request, env, auth = null) {
   const body = await readJson(request);
   if (!body) return apiError("bad_request", "Invalid JSON body.", 400);
   const source = String(body.source || "").trim();
@@ -301,12 +301,14 @@ export async function handleEnrichPreview(request, env) {
     ? body.fields.map((f) => String(f).trim()).filter((f) => ENRICH_FIELDS.includes(f))
     : [...ENRICH_FIELDS];
   if (!requestedFields.length) return apiError("bad_input", "Choose at least one supported field.", 400);
-  const rows = await loadAllRows(env);
+  let rows = await loadAllRows(env);
+  if (auth) rows = rows.filter((r) => canAccessAisle(auth, r.db_slug, "read"));
   const labels = {};
   const dbsRes = await env.DB.prepare(
     "SELECT slug, label FROM inventory_databases WHERE deleted = 0 ORDER BY sort_order, label COLLATE NOCASE"
   ).all();
-  const allDbs = (dbsRes.results || []).map((d) => ({ slug: d.slug, label: d.label || d.slug }));
+  let allDbs = (dbsRes.results || []).map((d) => ({ slug: d.slug, label: d.label || d.slug }));
+  if (auth) allDbs = allDbs.filter((d) => canAccessAisle(auth, d.slug, "read"));
   for (const d of allDbs) labels[d.slug] = d.label;
   for (const r of rows) {
     if (!labels[r.db_slug]) {
@@ -318,7 +320,7 @@ export async function handleEnrichPreview(request, env) {
     ? new Set(body.db_slugs.map((s) => String(s).trim()))
     : null;
   const unknown = scope ? [...scope].filter((s) => !allDbs.some((d) => d.slug === s)) : [];
-  if (unknown.length) return apiError("bad_input", `Unknown database(s): ${unknown.join(", ")}`, 400);
+  if (unknown.length) return apiError("bad_input", `Unknown or inaccessible database(s): ${unknown.join(", ")}`, 400);
   const scopedRows = scope ? rows.filter((r) => scope.has(r.db_slug)) : rows;
   let targetKeys = null;
   if (Array.isArray(body.targets) && body.targets.length) {

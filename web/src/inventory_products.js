@@ -2,7 +2,7 @@
 
 import {
   json, apiError, readJson, nowIso, nextRev, ensureSyncRev, opIdFrom,
-  findCachedOp, rememberOp,
+  findCachedOp, rememberOp, canAccessAisle,
 } from "./util.js";
 import { lookupProduct } from "./lookup.js";
 import { mapProduct, loadCategories } from "./inventory.js";
@@ -12,6 +12,7 @@ import {
 } from "./fields.js";
 import { logActivity, actorLabel } from "./users.js";
 import { recordEdit, getHistoryRow, deleteHistoryRow } from "./history.js";
+import { notifyEditConflict } from "./workflow.js";
 
 const TEXT_FIELDS = [
   "title", "brand", "vendor", "description", "category", "gpc_category",
@@ -225,6 +226,9 @@ export async function handleScan(request, env, auth = null) {
   const upc = String(body.upc || "").trim();
   const db = await getDatabase(env, dbSlug);
   if (!db) return apiError("not_found", "Database not found.", 404);
+  if (!canAccessAisle(auth, dbSlug, auditMode ? "read" : "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   if (!/^\d{4,24}$/.test(upc)) {
     return apiError("bad_upc", "UPC/EAN must be 4-24 digits.", 400);
   }
@@ -256,9 +260,9 @@ export async function handleScan(request, env, auth = null) {
     const currentRev = Number(existing.rev || 0);
     if (currentRev !== baseRev) {
       const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
-      return scanConflict(
-        `${upc} was already added/edited${who} on another device.`, existing,
-        dbSlug, upc, baseRev);
+      const msg = `${upc} was already added/edited${who} on another device.`;
+      await notifyEditConflict(env, { auth, other: existing.updated_by || "", dbSlug, upc, message: msg });
+      return scanConflict(msg, existing, dbSlug, upc, baseRev);
     }
   }
   if (auditMode && !force && existing && Number(existing.deleted || 0) === 0) {
@@ -382,6 +386,9 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
     return apiError("forbidden", "Staff can amend inventory quantities only (quantity on hand, shelf stock, back stock), not product metadata.", 403);
   }
   const dbSlug = url.searchParams.get("db") || body.db || "";
+  if (!canAccessAisle(auth, dbSlug, "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   let existing = await getProductRow(env, dbSlug, upc);
   if (!existing) return apiError("not_found", "Product not found.", 404);
   const opId = opIdFrom(request, body);
@@ -487,9 +494,11 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
             `${c.updated_by ? ` by ${c.updated_by}` : ""})`).join("; ");
           const first = conflicts[0];
           const who = first.updated_by || existing.updated_by || "";
+          const conflictMessage = `${upc}: ${conflicts.length} field(s) changed on another device — ${labels}.`;
+          await notifyEditConflict(env, { auth, other: who, dbSlug, upc, message: conflictMessage });
           return json({
             error: "conflict",
-            message: `${upc}: ${conflicts.length} field(s) changed on another device — ${labels}.`,
+            message: conflictMessage,
             product: mapProduct(existing),
             conflicts,
             conflict: {
@@ -504,9 +513,11 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
       } else if (hasBaseRev && currentRev !== baseRev) {
         // Legacy whole-row revision check (older clients that omit base_fields).
         const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+        const legacyMsg = `${upc} was edited${who} on another device.`;
+        await notifyEditConflict(env, { auth, other: existing.updated_by || "", dbSlug, upc, message: legacyMsg });
         return json({
           error: "conflict",
-          message: `${upc} was edited${who} on another device.`,
+          message: legacyMsg,
           product: mapProduct(existing),
           conflict: {
             db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
@@ -542,9 +553,11 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
   if (!applied || !finalRow) {
     const latest = await getProductRow(env, dbSlug, upc);
     if (!latest) return apiError("not_found", "Product not found.", 404);
+    const saveMsg = `${upc} changed on another device while saving — reload and try again.`;
+    await notifyEditConflict(env, { auth, other: latest.updated_by || "", dbSlug, upc, message: saveMsg });
     return json({
       error: "conflict",
-      message: `${upc} changed on another device while saving — reload and try again.`,
+      message: saveMsg,
       product: mapProduct(latest),
       conflict: {
         db_slug: dbSlug, upc, expected_rev: baseRev,
@@ -584,6 +597,9 @@ export async function handleUpdateProduct(request, env, upc, url, auth = null) {
 export async function handleDeleteProduct(request, env, upc, url, auth = null) {
   const body = (await readJson(request)) || {};
   const dbSlug = url.searchParams.get("db") || body.db || "";
+  if (!canAccessAisle(auth, dbSlug, "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   const existing = await getProductRow(env, dbSlug, upc);
   if (!existing) return apiError("not_found", "Product not found.", 404);
   const opId = opIdFrom(request, body);
@@ -599,9 +615,11 @@ export async function handleDeleteProduct(request, env, upc, url, auth = null) {
     const currentRev = Number(existing.rev || 0);
     if (currentRev !== baseRev) {
       const who = existing.updated_by ? ` by ${existing.updated_by}` : "";
+      const delMsg = `${upc} was edited${who} on another device.`;
+      await notifyEditConflict(env, { auth, other: existing.updated_by || "", dbSlug, upc, message: delMsg });
       return json({
         error: "conflict",
-        message: `${upc} was edited${who} on another device.`,
+        message: delMsg,
         product: mapProduct(existing),
         conflict: {
           db_slug: dbSlug, upc, expected_rev: baseRev, current_rev: currentRev,
@@ -622,9 +640,11 @@ export async function handleDeleteProduct(request, env, upc, url, auth = null) {
   if (Number(delRes.meta?.changes || 0) === 0) {
     const latest = await getProductRow(env, dbSlug, upc);
     if (!latest) return apiError("not_found", "Product not found.", 404);
+    const delSaveMsg = `${upc} changed on another device while deleting — reload and try again.`;
+    await notifyEditConflict(env, { auth, other: latest.updated_by || "", dbSlug, upc, message: delSaveMsg });
     return json({
       error: "conflict",
-      message: `${upc} changed on another device while deleting — reload and try again.`,
+      message: delSaveMsg,
       product: mapProduct(latest),
       conflict: {
         db_slug: dbSlug, upc, expected_rev: Number(body.base_rev || 0),
@@ -656,6 +676,9 @@ export async function handleRelookup(request, env, auth = null) {
   if (cached) return json(cached, 200);
   const dbSlug = String(body.db || "").trim();
   const upc = String(body.upc || "").trim();
+  if (!canAccessAisle(auth, dbSlug, "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   const existing = await getProductRow(env, dbSlug, upc);
   if (!existing) return apiError("not_found", "Product not found.", 404);
   const cats = await loadCategories(env);
@@ -688,7 +711,7 @@ export async function handleRelookup(request, env, auth = null) {
 // Per-database persistent lookup queue (async scan enrichment)
 // ---------------------------------------------------------------------------
 
-export async function handleQueueStatus(env) {
+export async function handleQueueStatus(env, auth = null) {
   const res = await env.DB.prepare(
     `SELECT q.db_slug AS db_slug,
             COALESCE(d.label, q.db_slug) AS label,
@@ -705,7 +728,7 @@ export async function handleQueueStatus(env) {
     db_slug: r.db_slug,
     label: r.label || r.db_slug,
     count: Number(r.count || 0),
-  }));
+  })).filter((p) => !auth || canAccessAisle(auth, p.db_slug, "read"));
   const counts = {};
   for (const p of pending) counts[p.db_slug] = p.count;
   return json({
@@ -715,14 +738,23 @@ export async function handleQueueStatus(env) {
   });
 }
 
-export async function handleDrainQueue(request, env, url) {
+export async function handleDrainQueue(request, env, url, auth = null) {
   let limit = Number(url.searchParams.get("limit") || 1);
   if (request.method === "POST") {
     const body = (await readJson(request)) || {};
     if (body.limit !== undefined) limit = Number(body.limit);
   }
   limit = Math.max(1, Math.min(Number.isFinite(limit) ? limit : 1, 3));
-  const result = await drainLookupQueue(env, { limit });
+  let allowedSlugs = null;
+  if (auth && auth.role !== "admin" && auth.via !== "token") {
+    const set = new Set();
+    try {
+      const dbs = await env.DB.prepare("SELECT slug FROM inventory_databases WHERE deleted = 0").all();
+      for (const d of (dbs.results || [])) if (canAccessAisle(auth, d.slug, "read")) set.add(d.slug);
+    } catch (_) { /* ignore */ }
+    allowedSlugs = [...set];
+  }
+  const result = await drainLookupQueue(env, { limit, allowedSlugs });
   return json({ ok: true, ...result });
 }
 
@@ -755,15 +787,28 @@ export async function drainLookupQueue(env, opts = {}) {
         )`
     ).run();
 
+    const allowedSlugs = Array.isArray(opts.allowedSlugs) ? [...new Set(opts.allowedSlugs.map(String))] : null;
     for (let i = 0; i < limit; i++) {
-      // Strict global FIFO: only the oldest queued job is eligible if no
-      // earlier job is still queued or running (matches desktop worker).
-      const job = await env.DB.prepare(
-        `SELECT j.* FROM inventory_lookup_queue j
-          WHERE j.state = 'queued'
-            AND NOT EXISTS (SELECT 1 FROM inventory_lookup_queue b WHERE b.id < j.id)
-          ORDER BY j.id LIMIT 1`
-      ).first();
+      if (allowedSlugs && !allowedSlugs.length) break;
+      // Strict global FIFO among accessible aisles: only the oldest queued job
+      // is eligible if no earlier job is still queued or running.
+      let job;
+      if (allowedSlugs) {
+        const ph = allowedSlugs.map(() => "?").join(",");
+        job = await env.DB.prepare(
+          `SELECT j.* FROM inventory_lookup_queue j
+            WHERE j.state = 'queued' AND j.db_slug IN (${ph})
+              AND NOT EXISTS (SELECT 1 FROM inventory_lookup_queue b WHERE b.id < j.id AND b.db_slug IN (${ph}))
+            ORDER BY j.id LIMIT 1`
+        ).bind(...allowedSlugs, ...allowedSlugs).first();
+      } else {
+        job = await env.DB.prepare(
+          `SELECT j.* FROM inventory_lookup_queue j
+            WHERE j.state = 'queued'
+              AND NOT EXISTS (SELECT 1 FROM inventory_lookup_queue b WHERE b.id < j.id)
+            ORDER BY j.id LIMIT 1`
+        ).first();
+      }
       if (!job) break;
 
       const claim = await env.DB.prepare(
@@ -1018,6 +1063,9 @@ export async function handleMoveProduct(request, env, upc, url, auth = null) {
     if (discontinued === null) return apiError("bad_input", "Discontinued must be yes or no.", 400);
   }
   const force = body.force === true;
+  if (!canAccessAisle(auth, fromSlug, "write") || !canAccessAisle(auth, toSlug, "write")) {
+    return apiError("forbidden", "You need write access to both the source and destination aisle databases.", 403);
+  }
   const actor = actorLabel(auth);
   const moved = await performProductMove(env, {
     fromSlug, toSlug, upc: normalizedUpc, actor, baseRev, force, discontinued,
@@ -1026,6 +1074,12 @@ export async function handleMoveProduct(request, env, upc, url, auth = null) {
     const payload = { error: moved.error || "conflict", message: moved.message || "Could not move product." };
     if (moved.product) payload.product = moved.product;
     if (moved.conflict) payload.conflict = moved.conflict;
+    if (moved.error === "conflict" || moved.conflict) {
+      await notifyEditConflict(env, {
+        auth, other: moved.conflict?.updated_by || moved.product?.updated_by || "",
+        dbSlug: fromSlug, upc: normalizedUpc, message: payload.message,
+      });
+    }
     return json(payload, moved.status || 409);
   }
   const fromLabel = moved.fromDb.label || fromSlug;
@@ -1068,6 +1122,9 @@ export async function handleRestoreProduct(request, env, upc, url, auth = null) 
   if (!body || typeof body !== "object") return apiError("bad_request", "Invalid JSON body.", 400);
   const dbSlug = String(url.searchParams.get("db") || body.db || "").trim();
   if (!dbSlug) return apiError("bad_input", "Database slug is required.", 400);
+  if (!canAccessAisle(auth, dbSlug, "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   if (!/^\d{4,24}$/.test(String(upc || ""))) return apiError("bad_upc", "UPC/EAN must be 4-24 digits.", 400);
   const db = await env.DB.prepare(
     "SELECT 1 FROM inventory_databases WHERE slug = ? AND deleted = 0"
@@ -1103,6 +1160,9 @@ export async function handleUndoInventory(request, env, url, auth = null) {
   if (cached) return json(cached, 200);
   const dbSlug = String(body.db || url.searchParams.get("db") || "").trim();
   if (!dbSlug) return apiError("bad_input", "Database slug is required.", 400);
+  if (!canAccessAisle(auth, dbSlug, "write")) {
+    return apiError("forbidden", "You do not have write access to this aisle database.", 403);
+  }
   const db = await env.DB.prepare(
     "SELECT 1 FROM inventory_databases WHERE slug = ? AND deleted = 0"
   ).bind(dbSlug).first();

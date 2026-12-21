@@ -33,6 +33,7 @@ plain text + color-coded HTML.
 - **Undo changes…** — per-user query window listing the last 10 spoilage edits with multi-select undo (newest-first for selected entries; delivery adds, edits, thrown-away marks, deletes, inventory checks); older undos refuse when a newer edit changed the same fields, and restored entries sync back to D1.
 - **All databases view (inventory)** — desktop and web Database selectors include a read-only combined view of every aisle database with a Database column, combined stats, search, sort and export.
 - **Inventory data quality + enrichment preview** — desktop and web `/inventory/` report duplicate UPCs across aisles, missing vendor/cost/category, and GS1 check-digit/length issues; guided actions preview filling only empty fields from a keeper/cross-aisle/external lookup source (choose source, fields and database scope per batch), move duplicate rows to another aisle, and explicitly remove a duplicate with confirmation + Undo history (never auto-delete). Existing values are never overwritten.
+- **Multi-user workflow (shared web + desktop)** — roles admin / manager / staff / readonly with per-aisle none/read/write/manage permissions, assignable tasks (counts, markdowns, planogram resets, receiving, custom; statuses open/in progress/blocked/done; priority, assignee, aisle, optional UPC, due date, description), notes with `@mentions`, and a shared Inbox for task assignments/updates/mentions/edit conflicts plus relevant activity. Optional per-user email notifications via the Worker/Brevo path. Desktop apps get a **Workflow…** window with named-user sign-in cached in git-ignored `workflow-session.json` (mode 0600, passwords never saved; last-known identity offline fallback); web adds header **Inbox / Tasks / Users** with unread badge. Admin-only user/aisle/email editor; manager metadata/delete/task permissions within assigned aisles; staff stock/task/comment actions.
 - **Thrown-away tracking** — partial or full throws reduce stock/reports, show struck-through rows and remaining units.
 - **Expiration status list + 7-day report** with color coding, search, sorting, CSV/JSON export and red-flag notices for large quantities expiring in 3-4 days.
 - **Email reports** — color-coded week report, admin-managed recipients and daily automatic sending.
@@ -191,11 +192,15 @@ One Cloudflare Worker + D1 backend now serves both apps:
   for multiple employees at once; web apps auto-refresh cloud state every 30s
   and cloud scans use atomic upserts/additive sync so concurrent writes do not
   collide or overwrite each other. **Named accounts:** login uses
-  username (case-insensitive) + password (case-sensitive); three roles —
-  Admin (full read/write/manage), Staff (read + inventory scans/count
-  amendments + catalog audit + spoilage check-ins/edits, no metadata/delete/
-  DB management), Read-only (read/export only; sole write exception is Audit
-  catalog mode shelf scans). New accounts use a temporary password and must set
+  username (case-insensitive) + password (case-sensitive); four roles —
+  Admin (full read/write/manage/user settings), Manager (metadata edits/deletes,
+  task creation/assignment and stock actions within assigned aisles, no DB/
+  category/sync/user management), Staff (read + inventory scans/count
+  amendments + catalog audit + spoilage check-ins/edits and assigned-task
+  completion/notes), Read-only (read/export only; sole write exception is Audit
+  catalog mode shelf scans). Admins can restrict any user to selected aisles
+  with none/read/write/manage access; see the Multi-user workflow bullet and
+  `web/README.md`. New accounts use a temporary password and must set
   their own password at first login; Change password is in the header.
   Product/expiration edits use per-field conflict checks: only changed fields
   are sent with their original values (`base_fields`); edits to different
@@ -852,14 +857,14 @@ name in barcode-inventory shows up here automatically.
 | `web/public/camera-scan.js` | Shared mobile camera scanner overlay: mobile detection, `getUserMedia`, viewfinder + torch/flip, native BarcodeDetector + ZXing WASM fallback, permission recovery |
 | `web/public/camera-scan.css` | Camera overlay + mobile-only app redesign (scan card, card tables, bottom action bar, bottom-sheet modals, safe areas) |
 | `web/public/vendor/` | Self-hosted barcode-detector IIFE + `zxing_reader.wasm` (+ third-party licenses) |
-| `web/tests/` | Node test suite (`npm test`, 69 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases + data-quality report/previews |
+| `web/tests/` | Node test suite (`npm test`, 73 tests): fields, lookup parity, offline outbox, report/recipients, mapEntry sync, session cookies, camera mobile detection/normalization/error copy/Web Audio ding, inventory all-databases + data-quality report/previews, multi-user workflow roles/per-aisle/tasks/notes/inbox/conflict+email |
 | `HANDOFF.md` | Handoff notes: cloud architecture, deploy/run, offline/sync, pitfalls, next steps |
 
 ## Tests
 
 ```bash
-python3 -m unittest test_spoilage -v   # 32 offline tests
-cd web && npm test                     # 36 Node tests (fields/lookup/outbox/report/session + camera mobile/normalization/ding)
+xvfb-run -a python3 -m unittest test_spoilage -v   # 39 tests (36 headless + 3 Xvfb workflow GUI tests; skips GUI without DISPLAY)
+cd web && npm test                     # 73 Node tests (fields/lookup/outbox/report/session/camera + data-quality + workflow)
 ```
 
 ## Notes & limits

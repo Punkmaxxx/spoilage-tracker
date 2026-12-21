@@ -2,7 +2,7 @@
 
 import {
   json, apiError, readJson, nowIso, slugify, nextRev, getSyncRev,
-  opIdFrom, findCachedOp, rememberOp,
+  opIdFrom, findCachedOp, rememberOp, canAccessAisle,
 } from "./util.js";
 import { lookupProduct, normalizeBrand } from "./lookup.js";
 import { parseFieldMeta, changedUpdateFields, mergeFieldMeta } from "./fields.js";
@@ -99,10 +99,18 @@ async function dbList(env) {
 
 export const ALL_DATABASES_SLUG = "__all__";
 
-export async function handleInventoryState(env, url) {
-  const databases = await dbList(env);
+export async function handleInventoryState(env, url, auth = null) {
+  const allDatabasesList = await dbList(env);
+  const databases = auth
+    ? allDatabasesList.filter((d) => canAccessAisle(auth, d.slug, "read"))
+    : allDatabasesList;
   const wanted = (url.searchParams.get("db") || "").trim();
   const allDatabases = wanted === ALL_DATABASES_SLUG;
+  if (!allDatabases && wanted) {
+    const exists = allDatabasesList.some((d) => d.slug === wanted);
+    const allowed = databases.some((d) => d.slug === wanted);
+    if (exists && !allowed) return apiError("forbidden", "You do not have access to this aisle database.", 403);
+  }
   let selected = allDatabases
     ? { slug: ALL_DATABASES_SLUG, label: "All databases" }
     : (databases.find((d) => d.slug === wanted) || databases[0] || null);
@@ -114,7 +122,8 @@ export async function handleInventoryState(env, url) {
        WHERE p.deleted = 0
        ORDER BY p.last_scanned_at DESC, d.sort_order ASC, d.label COLLATE NOCASE ASC, p.upc ASC`
     ).all();
-    products = (res.results || []).map(mapProduct);
+    products = (res.results || []).map(mapProduct)
+      .filter((p) => !auth || databases.some((d) => d.slug === p.db_slug));
   } else if (selected) {
     const res = await env.DB.prepare(
       `SELECT * FROM inventory_products

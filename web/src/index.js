@@ -2,7 +2,7 @@
 
 import {
   json, apiError, readJson, SESSION_TTL_SECONDS,
-  sessionCookieHeader, timingSafeEqual, bearerToken, getAuth, permissionsFor,
+  sessionCookieHeader, timingSafeEqual, bearerToken, getAuth, permissionsFor, canAccessAisle,
 } from "./util.js";
 import * as spoilage from "./spoilage.js";
 import * as inv from "./inventory.js";
@@ -14,6 +14,7 @@ import * as history from "./history.js";
 import * as dataQuality from "./data_quality.js";
 import * as coposSim from "./copos_sim.js";
 import * as coposBridge from "./copos_bridge.js";
+import * as workflow from "./workflow.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -84,14 +85,44 @@ async function handleApi(request, env, url, ctx) {
     return users.handleChangePassword(request, env, auth);
   }
   if (path === "/api/activity" && method === "GET") {
-    return users.handleActivityList(env, url);
+    return users.handleActivityList(env, url, auth);
   }
   if (path === "/api/users" && method === "GET") {
     if (!auth.permissions.canManageUsers) return forbid();
     return users.handleListUsers(env);
   }
+  // --- multi-user workflow (tasks, notes/@mentions, inbox, roles/aisles) ----
+  if (path === "/api/workflow/users" && (method === "GET" || method === "POST")) {
+    return workflow.handleWorkflowUsers(request, env, auth, url);
+  }
+  const wfUserMatch = /^\/api\/workflow\/users\/(\d+)$/.exec(path);
+  if (wfUserMatch) {
+    return workflow.handleWorkflowUsers(request, env, auth, url);
+  }
+  if (path === "/api/workflow/directory" && method === "GET") {
+    return workflow.handleWorkflowDirectory(env);
+  }
+  if (path === "/api/workflow/tasks" && (method === "GET" || method === "POST")) {
+    return workflow.handleWorkflowTasks(request, env, auth, url);
+  }
+  if (/^\/api\/workflow\/tasks\/\d+$/.test(path)) {
+    return workflow.handleWorkflowTasks(request, env, auth, url);
+  }
+  if (path === "/api/workflow/notes" && (method === "GET" || method === "POST")) {
+    return workflow.handleWorkflowNotes(request, env, auth, url);
+  }
+  if (/^\/api\/workflow\/notes\/\d+$/.test(path)) {
+    return workflow.handleWorkflowNotes(request, env, auth, url);
+  }
+  if (path === "/api/workflow/inbox" && (method === "GET" || method === "POST")) {
+    return workflow.handleWorkflowInbox(request, env, auth, url);
+  }
   if (path === "/api/history") {
     if (method !== "GET") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (String(url.searchParams.get("app") || "").toLowerCase() === "inventory") {
+      const scope = String(url.searchParams.get("scope") || "").trim();
+      if (scope && !canAccessAisle(auth, scope, "read")) return forbid("You do not have access to this aisle database.");
+    }
     return history.handleHistoryList(env, url, auth);
   }
   if (path === "/api/inventory/undo") {
@@ -158,14 +189,14 @@ async function handleApi(request, env, url, ctx) {
 
   // --- inventory -----------------------------------------------------------
   if (path === "/api/inventory/state" && method === "GET") {
-    return inv.handleInventoryState(env, url);
+    return inv.handleInventoryState(env, url, auth);
   }
   if (path === "/api/inventory/data-quality" && method === "GET") {
-    return dataQuality.handleDataQuality(env);
+    return dataQuality.handleDataQuality(env, auth);
   }
   if (path === "/api/inventory/enrich/preview" && method === "POST") {
     if (!auth.permissions.canWriteInventory) return forbid();
-    return dataQuality.handleEnrichPreview(request, env);
+    return dataQuality.handleEnrichPreview(request, env, auth);
   }
   if (path === "/api/inventory/databases" && method === "POST") {
     if (!auth.permissions.canManageDatabases) return forbid();
@@ -198,7 +229,7 @@ async function handleApi(request, env, url, ctx) {
     return invprod.handleRelookup(request, env, auth);
   }
   if (path === "/api/inventory/queue" && method === "GET") {
-    return invprod.handleQueueStatus(env);
+    return invprod.handleQueueStatus(env, auth);
   }
   if (path === "/api/inventory/queue/drain" && method === "GET") {
     return apiError("method_not_allowed", "Method not allowed.", 405);
@@ -206,7 +237,7 @@ async function handleApi(request, env, url, ctx) {
   if (path === "/api/inventory/queue/drain") {
     if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
     if (!auth.permissions.canWriteInventory) return forbid();
-    return invprod.handleDrainQueue(request, env, url);
+    return invprod.handleDrainQueue(request, env, url, auth);
   }
   const dbMatch = /^\/api\/inventory\/databases\/([^/]+)(?:\/(clear|copy))?$/.exec(path);
   if (dbMatch) {
@@ -232,6 +263,7 @@ async function handleApi(request, env, url, ctx) {
     try { upc = decodeURIComponent(moveMatch[1]); }
     catch (_) { return apiError("bad_request", "Invalid URL encoding.", 400); }
     if (method !== "POST") return apiError("method_not_allowed", "Method not allowed.", 405);
+    if (!auth.permissions.canEditProductMetadata) return forbid("Manager or admin permission is required to move products between databases.");
     return invprod.handleMoveProduct(request, env, upc, url, auth);
   }
       const restoreMatch = /^\/api\/inventory\/products\/([^/]+)\/restore$/.exec(path);
@@ -261,6 +293,7 @@ async function handleApi(request, env, url, ctx) {
 
   // --- sync (change feed + bulk inventory import) ---------------------------
   if (path === "/api/sync/changes" && method === "GET") {
+    if (!auth.permissions.canSyncWrite) return forbid("Admin permission is required to sync data.");
     return sync.handleSyncChanges(env, url);
   }
   if (path === "/api/sync/inventory" && method === "POST") {
@@ -268,6 +301,7 @@ async function handleApi(request, env, url, ctx) {
     return sync.handleSyncInventory(request, env, auth);
   }
   if (path === "/api/sync/inventory/export" && method === "GET") {
+    if (!auth.permissions.canSyncWrite) return forbid("Admin permission is required to export sync data.");
     return sync.handleSyncInventoryExport(env);
   }
   if (path === "/api/sync/inventory/add" && method === "POST") {

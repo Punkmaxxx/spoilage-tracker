@@ -21,6 +21,49 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Multi-user workflow layer (2026-12-20)** — roles, per-aisle permissions,
+  assignable tasks, @mention notes and shared Inbox/activity/conflict feed
+  landed across Worker/web and both desktop apps. D1 migration
+  `0013_workflow.sql` added `users.email|aisles_restricted|notify_email`,
+  `user_aisles`, `workflow_tasks`, `workflow_notes`, `workflow_notifications`;
+  applied to production `spoilage-tracker-db` after a 20 MB export backup, and
+  `d1_migrations` backfilled with all 13 migration rows (production had only
+  0001 recorded while later files had been applied manually). Server:
+  `src/workflow.js` (+ `src/util.js` manager role & aisle helpers,
+  `src/users.js` session aisles, per-aisle filters in inventory/data-quality/
+  activity/history/sync, conflict notifications in inventory/spoilage, Brevo
+  email helper); endpoints `GET/POST /api/workflow/users`, `PATCH
+  /api/workflow/users/:id`, `GET /api/workflow/directory`, `GET/POST
+  /api/workflow/tasks`, `GET/PATCH/DELETE /api/workflow/tasks/:id`,
+  `GET/POST /api/workflow/notes`, `DELETE /api/workflow/notes/:id`,
+  `GET/POST /api/workflow/inbox` (+read). Web: shared `public/workflow.js` +
+  `workflow.css` loaded on `/inventory/` and `/spoilage/` — header
+  Inbox(unread)/Tasks/Users, phone-responsive modal, task form/detail/notes/
+  @mention chips, claim/unclaim/status, admin role/email/notify/restrict and
+  per-aisle access matrix; inventory app effective read-only permissions per
+  aisle; restricted state/data-quality filtering; shell cache
+  `spoiled-rotten-shell-v23`. Desktop: `workflow_client.py` (stdlib cookie
+  client, git-ignored `workflow-session.json` mode 0600, no passwords saved,
+  cached last-known identity offline fallback) + `workflow_ui.py`
+  (WorkflowWindow tabs Inbox/Tasks/Activity/Users, sign-in/switch/logout,
+  TaskEditor notes+mentions, UserEditor per-aisle rows; **Workflow…** header
+  button in both apps; Barcode Inventory filters/locks local aisles &
+  read-only controls; Spoilage Tracker disables write/delete/email/recipient/
+  sync controls by identity and filters reference source labels). Tests:
+  **inventory 149/149**, **spoilage 39/39** (36 + 3 Xvfb GUI workflow tests),
+  **web 73/73** (incl. node:sqlite D1 workflow tests), **copos-bridge 48/48**,
+  **copos-sim 42/42**. Local API integration verified role/aisle filtering,
+  read-only blocks, task lifecycle/CAS conflicts, claim/unclaim, notes/
+  @mentions, inbox, event conflicts, email request; browser verified admin
+  Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
+  WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
+  login/list/restore/logout against local Worker. Latest deployed Worker
+  **`c6899e4c-f6cf-4cb8-a575-04574f1b5d1d`**; production read-only checks
+  passed: `/workflow.js`, `/workflow.css`, `/sw.js` (v23), unauth workflow
+  401, admin session 18 aisles/6 users, empty inbox/tasks, production UI
+  header Inbox/Tasks/Users and admin Users manager opened without mutations.
+  Note: `d1_migrations` now lists 0001-0013; future migration commands use
+  `migrations apply` or the documented `--file` flow.
 - **Data quality tools + CoPOS adapter contract/backups quick wins (2026-12-20)** —
   `/inventory/` and desktop `barcode-inventory` gained **Data quality…** reports
   (duplicate UPCs across aisle DBs, missing vendor/cost/category, GS1
@@ -39,7 +82,7 @@
   list|restore|delete|prune` CLI, header **Backups…** GUI dialog with Restore /
   Delete / Prune; restore takes a pre-restore safety snapshot and removes
   files the import created). `copos-sim`/`spoilage-tracker` docs link the
-  contract. Latest Worker deploy:
+  contract. At that stage Worker deploy:
   **`bc79f728-fd1c-460e-ab51-c56688b4357e`** (shell
   `spoiled-rotten-shell-v22`; supersedes `28c346f4-b82c-4194-9f33-4fdfc20d71b1`,
   `542407d7-391b-4e90-928c-2a81cb94b03b`). Live verified `/api/health`,

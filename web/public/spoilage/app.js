@@ -91,22 +91,25 @@
   }
 
   function defaultPermissions(role) {
-    const r = role || "readonly";
+    const r = ["admin", "manager", "staff", "readonly"].includes(role) ? role : "readonly";
+    const w = r === "admin" || r === "manager" || r === "staff";
     return {
       role: r, canRead: true, canExport: true,
       canManageDatabases: r === "admin", canAddCategory: r === "admin",
-      canEditProductMetadata: r === "admin", canDeleteInventory: r === "admin",
-      canRelookup: r === "admin", canSyncWrite: r === "admin", canManageUsers: r === "admin",
-      canWriteInventory: r === "admin" || r === "staff",
-      canAmendInventory: r === "admin" || r === "staff",
-      canAuditCatalog: true, canAuditInventory: r === "admin" || r === "staff",
-      canWriteSpoilage: r === "admin" || r === "staff", canDeleteSpoilage: r === "admin",
+      canEditProductMetadata: r === "admin" || r === "manager",
+      canDeleteInventory: r === "admin" || r === "manager",
+      canRelookup: r === "admin" || r === "manager", canSyncWrite: r === "admin",
+      canManageUsers: r === "admin", canManageAisles: r === "admin",
+      canWriteInventory: w, canAmendInventory: w,
+      canAuditCatalog: true, canAuditInventory: w,
+      canWriteSpoilage: w, canDeleteSpoilage: r === "admin" || r === "manager",
       canManageRecipients: r === "admin", canSendReportEmail: r === "admin",
+      canManageTasks: r === "admin" || r === "manager", canUseWorkflow: true,
     };
   }
 
   function roleLabel(role) {
-    return role === "admin" ? "Admin (read/write)" : (role === "staff" ? "Staff (stock)" : "Read-only");
+    return role === "admin" ? "Admin (read/write)" : (role === "manager" ? "Manager" : (role === "staff" ? "Staff (stock)" : "Read-only"));
   }
 
   function applyIdentity(data) {
@@ -121,8 +124,26 @@
     applyPermissions();
   }
 
+function effectivePermissions() {
+    const base = state.permissions || defaultPermissions(state.role);
+    if (!state.role || state.role === "admin") return base;
+    const wf = window.StoreWorkflow;
+    const s = wf && wf.getSession ? wf.getSession() : null;
+    if (!s || !s.aisles_restricted) return base;
+    const slug = state.dbSlug;
+    if (!slug || slug === (typeof ALL_DB_SLUG !== "undefined" ? ALL_DB_SLUG : "__all__")) return base;
+    const found = (s.aisles || []).find((a) => a.slug === slug);
+    const access = found ? found.access : "none";
+    if (access === "read" || access === "none") {
+      return { ...base, canWriteInventory: false, canAmendInventory: false, canEditProductMetadata: false,
+        canDeleteInventory: false, canRelookup: false, canAuditInventory: false,
+        canWriteSpoilage: false, canDeleteSpoilage: false };
+    }
+    return base;
+  }
+
   function applyPermissions() {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     if (el.scanInput) {
       el.scanInput.disabled = !p.canWriteSpoilage;
       el.scanInput.placeholder = p.canWriteSpoilage
@@ -153,7 +174,7 @@
   }
 
   function updateModeButtons() {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     const inv = state.scanMode === "inventory";
     if (el.modeDeliveryBtn) {
       el.modeDeliveryBtn.disabled = !p.canWriteSpoilage;
@@ -632,7 +653,7 @@
 
   function updateActionButtons() {
     const exists = state.entries.some((e) => e.id === state.selectedId);
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     el.editBtn.disabled = !exists || !p.canWriteSpoilage;
     el.deleteBtn.disabled = !exists || !p.canDeleteSpoilage;
     if (el.throwBtn) el.throwBtn.disabled = !exists || !p.canWriteSpoilage;
@@ -885,7 +906,7 @@
 
   async function openUndoModal() {
     if (!state.authed) return;
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Your permission level cannot undo spoilage changes.", true);
       return;
@@ -993,7 +1014,7 @@
   }
 
   function openEntryModal(product, entry) {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot add or edit spoilage entries.", true);
       return;
@@ -1022,7 +1043,7 @@
   // Inventory check mode: location -> total -> expiration-date/unit lots
   // ---------------------------------------------------------------------
   function openInventoryCheck(product) {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot perform inventory checks.", true);
       return;
@@ -1200,7 +1221,7 @@
   }
 
   function openThrowModal() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot mark entries thrown away.", true);
       return;
@@ -1341,7 +1362,7 @@
   }
 
   function editEntry(id) {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot edit entries.", true);
       return;
@@ -1419,7 +1440,7 @@
 
   async function onSubmitEntry(ev) {
     ev.preventDefault();
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       el.entryError.textContent = "Read-only accounts cannot save entries.";
       return;
@@ -1547,7 +1568,7 @@
   }
 
   async function deleteSelected() {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canDeleteSpoilage) {
       notice("Admin permission is required to delete expiration entries.", true);
       return;
@@ -1609,7 +1630,7 @@
   // Scanner / manual code entry
   // -----------------------------------------------------------------------
   async function handleCode(raw) {
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot add spoilage entries.", true);
       return;
@@ -1790,7 +1811,7 @@
   }
 
   async function openRecipientsModal() {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     if (!p.canManageRecipients) {
       notice("Admin permission is required to manage report recipients.", true);
       return;
@@ -1840,7 +1861,7 @@
   }
 
   async function sendReportEmail() {
-    const p = state.permissions || defaultPermissions(state.role);
+    const p = effectivePermissions();
     if (!p.canSendReportEmail) {
       notice("Admin permission is required to send the report email.", true);
       return;
@@ -2205,7 +2226,7 @@
 
   function openCameraScanner() {
     if (!state.authed) return;
-    const perms = state.permissions || defaultPermissions(state.role);
+    const perms = effectivePermissions();
     if (!perms.canWriteSpoilage) {
       notice("Read-only accounts cannot add spoilage entries.", true);
       return;
@@ -2267,6 +2288,7 @@
         el.loginError.textContent = err.message || "Could not reach the server.";
       }
     }
+    window.addEventListener("wf-session", () => applyPermissions());
     window.addEventListener("online", () => {
       setOffline(false);
       flushOutbox().then(() => loadData({ quiet: true })).catch(() => {});

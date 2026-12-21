@@ -250,27 +250,72 @@ export async function hasSession(request, env) {
 }
 
 export function permissionsFor(role) {
-  const r = ["admin", "staff", "readonly"].includes(role) ? role : "readonly";
+  const r = ["admin", "manager", "staff", "readonly"].includes(role) ? role : "readonly";
+  const isAdmin = r === "admin";
+  const isManager = r === "manager";
+  const isStaff = r === "staff";
+  const writes = isAdmin || isManager || isStaff;
   return {
     role: r,
     canRead: true,
     canExport: true,
-    canManageDatabases: r === "admin",
-    canAddCategory: r === "admin",
-    canEditProductMetadata: r === "admin",
-    canDeleteInventory: r === "admin",
-    canRelookup: r === "admin",
-    canSyncWrite: r === "admin",
-    canManageUsers: r === "admin",
-    canWriteInventory: r === "admin" || r === "staff",
-    canAmendInventory: r === "admin" || r === "staff",
+    canManageDatabases: isAdmin,
+    canAddCategory: isAdmin,
+    canEditProductMetadata: isAdmin || isManager,
+    canDeleteInventory: isAdmin || isManager,
+    canRelookup: isAdmin || isManager,
+    canSyncWrite: isAdmin,
+    canManageUsers: isAdmin,
+    canManageAisles: isAdmin,
+    canWriteInventory: writes,
+    canAmendInventory: writes,
     canAuditCatalog: true,                  // read-only exception: catalog shelf audit
-    canAuditInventory: r === "admin" || r === "staff",
-    canWriteSpoilage: r === "admin" || r === "staff",
-    canDeleteSpoilage: r === "admin",
-    canManageRecipients: r === "admin",
-    canSendReportEmail: r === "admin",
+    canAuditInventory: writes,
+    canWriteSpoilage: writes,
+    canDeleteSpoilage: isAdmin || isManager,
+    canManageRecipients: isAdmin,
+    canSendReportEmail: isAdmin,
+    canManageTasks: isAdmin || isManager,
+    canUseWorkflow: true,
   };
+}
+
+const AISLE_ACCESS_RANK = { none: 0, read: 1, write: 2, manage: 3 };
+
+/**
+ * Effective per-aisle access for an authenticated actor: none/read/write/manage.
+ * Admins and SYNC_TOKEN requests get manage on every aisle. Users with
+ * aisles_restricted=0 keep the historical role defaults (manager=manage,
+ * staff=write, readonly=read) so existing accounts behave unchanged until an
+ * admin restricts them to selected aisles.
+ */
+export function aisleAccessFor(auth, slug) {
+  if (!auth) return "manage"; // handler unit tests call with no auth; routes always authenticate
+  if (auth.role === "admin" || auth.via === "token") return "manage";
+  const role = ["manager", "staff", "readonly"].includes(auth.role) ? auth.role : "readonly";
+  if (!auth.aisles_restricted) {
+    return role === "manager" ? "manage" : (role === "staff" ? "write" : "read");
+  }
+  const key = String(slug || "");
+  const raw = auth.aisle_accesses && Object.prototype.hasOwnProperty.call(auth.aisle_accesses, key)
+    ? auth.aisle_accesses[key] : "none";
+  if (role === "readonly") return raw === "none" ? "none" : "read";
+  if (role === "staff") return raw === "read" ? "read" : (raw === "none" ? "none" : "write");
+  return ["read", "write", "manage"].includes(raw) ? raw : "none";
+}
+
+export function canAccessAisle(auth, slug, need = "read") {
+  const have = AISLE_ACCESS_RANK[aisleAccessFor(auth, slug)] ?? 0;
+  const want = AISLE_ACCESS_RANK[need] ?? 1;
+  return have >= want;
+}
+
+export function canManageTasksForAisle(auth, slug = "") {
+  if (!auth) return true;
+  if (auth.role === "admin" || auth.via === "token") return true;
+  if (auth.role !== "manager") return false;
+  if (!slug) return true;
+  return aisleAccessFor(auth, slug) !== "none";
 }
 
 // Resolve the authenticated identity for a request: signed session cookie
@@ -287,17 +332,30 @@ export async function getAuth(request, env) {
   if (session && env && env.DB) {
     try {
       const row = await env.DB.prepare(
-        "SELECT id, username, display_name, role, must_change_password, active, legacy, password_hash, password_salt FROM users WHERE id = ?"
+        "SELECT id, username, display_name, role, must_change_password, active, legacy, password_hash, password_salt, email, aisles_restricted, notify_email FROM users WHERE id = ?"
       ).bind(session.uid).first();
       if (row && Number(row.active || 0) === 1) {
         const expectedVer = await sessionVersion(env, row);
         if (timingSafeEqual(session.ver, expectedVer)) {
-          const role = ["admin", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
+          const role = ["admin", "manager", "staff", "readonly"].includes(row.role) ? row.role : "readonly";
+          const aisleAccesses = {};
+          try {
+            const aisleRes = await env.DB.prepare(
+              "SELECT db_slug, access FROM user_aisles WHERE user_id = ?"
+            ).bind(row.id).all();
+            for (const a of (aisleRes.results || [])) {
+              if (a && a.db_slug) aisleAccesses[String(a.db_slug)] = String(a.access || "read");
+            }
+          } catch (_) { /* migration not applied yet / test doubles */ }
           return {
             id: row.id,
             username: row.username,
             display_name: row.display_name || row.username,
             role,
+            email: row.email || "",
+            aisles_restricted: Number(row.aisles_restricted || 0) === 1,
+            notify_email: Number(row.notify_email ?? 1) === 1,
+            aisle_accesses: aisleAccesses,
             must_change_password: Number(row.must_change_password || 0) === 1,
             via: "session",
             device,
@@ -319,6 +377,10 @@ export async function getAuth(request, env) {
       via: "token",
       device: device || "desktop",
       permissions: permissionsFor("admin"),
+      email: "",
+      aisles_restricted: false,
+      notify_email: false,
+      aisle_accesses: {},
     };
   }
   return null;
