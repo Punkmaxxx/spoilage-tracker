@@ -58,9 +58,10 @@
   Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
   WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
   login/list/restore/logout against local Worker. Latest deployed Worker
-  **`bd5dbf90-bdd3-4f4f-9c71-92d3c36ad478`** (shell `spoiled-rotten-shell-v24`); finished-task visibility
+  **`59ed5381-54b5-4239-980d-ae588ae8f13b`** (shell `spoiled-rotten-shell-v25`); finished-task visibility
   added: web/desktop task filters expose **Finished tasks** (status done) and
-  **All tasks**, plus a one-click Finished/Back-to-active button, and the
+  **All tasks**, and task type `planogram_reset` displays as **Aisle reset** (corrected
+  spelling of the request);, plus a one-click Finished/Back-to-active button, and the
   completion UI label is `Finished`; notices point to Finished tasks after
   completing a task. Production read-only check confirmed the finished task
   created on the store account rendered under Finished tasks with completed-by

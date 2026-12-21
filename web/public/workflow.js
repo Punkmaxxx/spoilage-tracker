@@ -23,7 +23,7 @@
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const esc = (v) => String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const TYPE_LABELS = { counts: "Counts", markdowns: "Markdowns", planogram_reset: "Planogram reset", receiving: "Receiving", custom: "Custom" };
+  const TYPE_LABELS = { counts: "Counts", markdowns: "Markdowns", planogram_reset: "Aisle reset", receiving: "Receiving", custom: "Custom" };
   const STATUS_LABELS = { open: "Open", in_progress: "In progress", blocked: "Blocked", done: "Finished" };
   const PRIORITY_LABELS = { low: "Low", normal: "Normal", high: "High", urgent: "Urgent" };
   const KIND_LABELS = { task_assigned: "Assignment", task_updated: "Task update", task_comment: "Task note", mention: "Mention", conflict: "Conflict", activity: "Activity" };
@@ -506,7 +506,7 @@
         ${notesHtml(state.taskView)}
       </div>` : ""}
       <div class="wf-list">
-        ${state.tasks.length ? state.tasks.map((t) => taskCardHtml(t)).join("") : `<div class="wf-empty">No tasks${f.status === "active" ? " — finished tasks are hidden; choose Finished tasks (or All tasks) to see them" : ""}${f.status === "done" ? " marked finished yet" : ""}.${canManageTasks() ? " Use New task to assign counts, markdowns, planogram resets or receiving." : " Tasks assigned to your aisles will appear here."}</div>`}
+        ${state.tasks.length ? state.tasks.map((t) => taskCardHtml(t)).join("") : `<div class="wf-empty">No tasks${f.status === "active" ? " — finished tasks are hidden; choose Finished tasks (or All tasks) to see them" : ""}${f.status === "done" ? " marked finished yet" : ""}.${canManageTasks() ? " Use New task to assign counts, markdowns, aisle resets or receiving." : " Tasks assigned to your aisles will appear here."}</div>`}
       </div>`;
   }
 
