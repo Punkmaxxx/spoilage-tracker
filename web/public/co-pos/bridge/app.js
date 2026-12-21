@@ -668,6 +668,11 @@ function bindEventsOnce() {
     for (const d of state.catalog?.databases || []) state.selectedDbs.add(d.slug);
     renderDbPicker(); renderTargetSelect(); invalidateExport(); clearPlan();
   });
+  $("importDbNoneBtn").addEventListener("click", () => {
+    state.selectedDbs.clear();
+    renderDbPicker(); renderTargetSelect(); invalidateExport(); clearPlan();
+    notice("All databases deselected in Counts & export scope. Item imports still use the single Target database below.");
+  });
   $("fieldsAllBtn").addEventListener("click", () => setFieldChecks("all"));
   $("fieldsVendorsBtn").addEventListener("click", () => setFieldChecks(["vendor"]));
   $("fieldsCostsBtn").addEventListener("click", () => setFieldChecks(["cost"]));
