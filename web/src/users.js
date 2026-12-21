@@ -1,4 +1,5 @@
 // User accounts, password changes, permissions info, and activity log.
+import { logSiteAccess } from "./access_log.js";
 import {
   json, apiError, readJson, nowIso, issueSession, getCookie,
   SESSION_COOKIE, SESSION_TTL_SECONDS, sessionCookieHeader,
@@ -161,6 +162,7 @@ export async function handleLogin(request, env) {
   const auth = authFromUserRow(updated, env);
   auth.aisle_accesses = await loadAisleAccesses(env, user.id);
   const aisleInfo = await loadSessionAisles(env, auth);
+  await logSiteAccess(env, auth, { event: "login", page: "Sign in", path: "/api/login", request });
   return json({
     ok: true,
     must_change_password: Number(user.must_change_password || 0) === 1,

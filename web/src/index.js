@@ -17,6 +17,7 @@ import * as coposBridge from "./copos_bridge.js";
 import * as workflow from "./workflow.js";
 import * as priceBatches from "./price_batches.js";
 import * as categoryChanges from "./category_changes.js";
+import { logSiteAccess, pageLabelForPath, handleAccessLog } from "./access_log.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -90,6 +91,12 @@ async function handleApi(request, env, url, ctx) {
   }
   if (path === "/api/activity" && method === "GET") {
     return users.handleActivityList(env, url, auth);
+  }
+  if (path === "/api/admin/access-log" && method === "GET") {
+    if (auth.role !== "admin" || auth.via === "token") {
+      return forbid("Only signed-in admin accounts can view the site access log.");
+    }
+    return handleAccessLog(env, url, auth);
   }
   if (path === "/api/users" && method === "GET") {
     if (!auth.permissions.canManageUsers) return forbid();
@@ -486,6 +493,18 @@ export default {
       }
     }
     if (env.ASSETS) {
+      // Site access log: record authenticated app page loads (admin-only log).
+      const pageLabel = pageLabelForPath(url.pathname);
+      if (pageLabel && request.method === "GET") {
+        try {
+          const auth = await getAuth(request, env);
+          if (auth && auth.via === "session" && auth.id) {
+            await logSiteAccess(env, auth, {
+              event: "page-load", page: pageLabel, path: url.pathname, request,
+            });
+          }
+        } catch (_) { /* never block page delivery */ }
+      }
       try { return withSecurityHeaders(await env.ASSETS.fetch(request)); }
       catch (_) { /* fall through */ }
     }

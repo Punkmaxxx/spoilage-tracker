@@ -69,3 +69,19 @@
   .wf-header-actions { width: 100%; }
   .wf-assign-table { display: block; overflow-x: auto; }
 }
+
+/* Admin-only site access log */
+.wf-access-tag {
+  display: inline-block; margin-right: 6px; padding: 1px 7px; border-radius: 999px;
+  background: #e8f2ff; color: #0a5bd7; font-size: 10px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: 0.03em; vertical-align: 1px;
+}
+.wf-access-tag.changes { background: #eef2f7; color: #3d4a5c; }
+.wf-access-filters { flex-wrap: wrap; gap: 8px; }
+.wf-access-filters select, .wf-access-filters input[type="search"] {
+  height: 34px; padding: 5px 8px; border: 1px solid var(--border, #d1d1d6);
+  border-radius: 8px; background: var(--card, #fff); color: inherit; font: inherit; font-size: 13px;
+}
+.wf-access-filters input[type="search"] { flex: 1 1 240px; min-width: 180px; }
+body.is-mobile .wf-access-filters label { display: none; }
+body.is-mobile .wf-access-filters input[type="search"] { flex-basis: 100%; }

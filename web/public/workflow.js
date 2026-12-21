@@ -19,6 +19,9 @@
     notes: [],
     usersData: null,
     userForm: null,
+    accessLog: null,
+    accessKind: "all",
+    accessQuery: "",
     loading: false,
   };
   const $ = (sel, root = document) => root.querySelector(sel);
@@ -126,6 +129,7 @@
     wrap.innerHTML =
       `<button class="btn wf-btn" type="button" data-wf-open="inbox">Inbox<span id="wfUnreadBadge" class="wf-badge hidden">0</span></button>` +
       `<button class="btn wf-btn" type="button" data-wf-open="tasks">Tasks</button>` +
+      (canManageUsers() ? `<button class="btn wf-btn" type="button" data-wf-open="access">Access log</button>` : "") +
       (canManageUsers() ? `<button class="btn wf-btn" type="button" data-wf-open="users">Users</button>` : "");
     wrap.addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-wf-open]");
@@ -183,6 +187,13 @@
     });
     modal.addEventListener("change", handleBodyChange);
     modal.addEventListener("submit", handleBodySubmit);
+    modal.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && ev.target && ev.target.matches && ev.target.matches("[data-wf-access-search]")) {
+        ev.preventDefault();
+        state.accessQuery = String(ev.target.value || "");
+        if (state.tab === "access") loadActiveTab();
+      }
+    });
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape" && !modal.classList.contains("hidden") && !$("#productModal")?.classList.contains("open")) closeModal();
     });
@@ -196,6 +207,7 @@
       ["tasks", "Tasks", null],
       ["activity", "Activity", null],
     ];
+    if (canManageUsers()) defs.push(["access", "Access log", null]);
     if (canManageUsers()) defs.push(["users", "Admin / Users", null]);
     tabs.innerHTML = defs.map(([id, label, count]) =>
       `<button type="button" class="wf-tab${state.tab === id ? " active" : ""}" data-wf-tab="${id}">${esc(label)}${count ? `<span class="wf-tab-count">(${count})</span>` : ""}</button>`
@@ -244,6 +256,7 @@
     if (state.tab === "inbox") body.innerHTML = inboxHtml();
     else if (state.tab === "tasks") body.innerHTML = tasksHtml();
     else if (state.tab === "activity") body.innerHTML = activityHtml();
+    else if (state.tab === "access") body.innerHTML = accessHtml();
     else if (state.tab === "users") body.innerHTML = usersHtml();
     else body.innerHTML = `<div class="wf-empty">Nothing here.</div>`;
   }
@@ -264,6 +277,7 @@
       if (state.tab === "inbox") await loadInbox();
       else if (state.tab === "tasks") await loadTasks();
       else if (state.tab === "activity") await loadActivity();
+      else if (state.tab === "access") await loadAccessLog();
       else if (state.tab === "users") await loadUsers();
     } catch (err) {
       setNotice(err.message || "Could not load workflow data.", true);
@@ -331,6 +345,59 @@
         <div class="wf-meta">${esc(e.actor || "System")}${e.actor_role ? ` (${esc(ROLE_LABELS[e.actor_role] || e.actor_role)})` : ""} · ${esc(timeLabel(e.at))}${e.db_slug ? ` · ${esc(aisleLabel(e.db_slug))}` : ""}</div></div></div>
         ${e.detail ? `<div class="wf-body-text">${esc(e.detail)}</div>` : ""}
       </div>`).join("")}</div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Admin-only site access log (page loads + global changes)
+  // ---------------------------------------------------------------------------
+  async function loadAccessLog() {
+    const params = new URLSearchParams({ limit: "300" });
+    if (state.accessKind && state.accessKind !== "all") params.set("kind", state.accessKind);
+    if (state.accessQuery && state.accessQuery.trim()) params.set("q", state.accessQuery.trim());
+    state.accessLog = await api("/api/admin/access-log?" + params.toString());
+  }
+  function accessEventTitle(e) {
+    if (e.source === "access") {
+      const label = e.action === "login" ? "Sign in" : "Page load";
+      return `${label} \u00b7 ${e.page || e.path || "page"}`;
+    }
+    return `${e.action || "Activity"}${e.target ? ` \u00b7 ${e.target}` : ""}`;
+  }
+  function accessHtml() {
+    const data = state.accessLog || { entries: [], counts: {} };
+    const entries = data.entries || [];
+    const counts = data.counts || {};
+    const rows = entries.map((e) => {
+      const isAccess = e.source === "access";
+      const meta = [
+        e.actor || "Unknown",
+        ROLE_LABELS[e.actor_role] || e.actor_role || "",
+        timeLabel(e.at),
+      ].filter(Boolean);
+      if (e.device) meta.push(`device: ${e.device}`);
+      if (!isAccess && e.db_slug) meta.push(aisleLabel(e.db_slug));
+      if (isAccess && e.path) meta.push(e.path);
+      const detail = [];
+      if (!isAccess && e.detail) detail.push(e.detail);
+      if (isAccess && e.client_ip) detail.push(`IP ${e.client_ip}`);
+      if (isAccess && e.user_agent) detail.push(e.user_agent);
+      return `<div class="wf-item">
+        <div class="wf-item-head"><div><div class="wf-title"><span class="wf-access-tag${isAccess ? "" : " changes"}">${isAccess ? "Site access" : "Change"}</span>${esc(accessEventTitle(e))}</div>
+        <div class="wf-meta">${meta.map((x) => esc(x)).join(" \u00b7 ")}</div></div></div>
+        ${detail.length ? `<div class="wf-body-text">${detail.map((x) => esc(x)).join(" \u00b7 ")}</div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="wf-toolbar wf-access-filters">
+      <button type="button" class="btn wf-btn" data-wf-refresh>Refresh</button>
+      <label>Show <select data-wf-access-kind>
+        <option value="all"${state.accessKind === "all" ? " selected" : ""}>Site access + changes</option>
+        <option value="access"${state.accessKind === "access" ? " selected" : ""}>Site access only</option>
+        <option value="changes"${state.accessKind === "changes" ? " selected" : ""}>Changes only</option>
+      </select></label>
+      <input type="search" data-wf-access-search value="${esc(state.accessQuery)}" placeholder="Filter user, action, target, details… (Enter)">
+      <span class="hint wf-grow">Admin only · ${Number(counts.access || 0)} access · ${Number(counts.changes || 0)} changes</span>
+    </div>
+    <div class="wf-list">${rows || `<div class="wf-empty">No site access or change log entries yet.</div>`}</div>`;
   }
 
   // ---------------------------------------------------------------------------
@@ -754,6 +821,24 @@
       renderLoaded();
       return;
     }
+    if (t.hasAttribute && t.hasAttribute("data-wf-access-kind")) {
+      state.accessKind = String(t.value || "all");
+      try {
+        renderLoading();
+        await loadAccessLog();
+      } catch (err) { setNotice(err.message, true); }
+      renderLoaded();
+      return;
+    }
+    if (t.hasAttribute && t.hasAttribute("data-wf-access-search")) {
+      state.accessQuery = String(t.value || "");
+      try {
+        renderLoading();
+        await loadAccessLog();
+      } catch (err) { setNotice(err.message, true); }
+      renderLoaded();
+      return;
+    }
     const statusId = t.getAttribute && t.getAttribute("data-wf-task-status");
     if (statusId) {
       const task = state.tasks.find((x) => x.id === Number(statusId)) || (state.taskView && state.taskView.id === Number(statusId) ? state.taskView : null);
@@ -887,7 +972,7 @@
         ensureHeaderButtons();
         updateBadge();
         emitSession();
-        if (!s.permissions?.canManageUsers && state.tab === "users") state.tab = "inbox";
+        if (!s.permissions?.canManageUsers && (state.tab === "users" || state.tab === "access")) state.tab = "inbox";
         return true;
       }
       state.session = null;
