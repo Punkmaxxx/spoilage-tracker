@@ -548,8 +548,27 @@ function renderPlan(plan, options) {
 
 async function applyPlan() {
   if (!state.importPlan || !canWrite() || state.busy) return;
-  const { options } = state.importPlan;
+  const { options, plan } = state.importPlan;
   const rows = state.importData.rows;
+  if (options.apply_new) {
+    const newCodes = Number(plan.counts?.new ?? plan.entries.filter((e) => e.status === "new").length) || 0;
+    const targets = options.write_mode === "selected"
+      ? (Array.isArray(options.db_slugs) ? options.db_slugs.length : 1)
+      : 1;
+    const newRows = newCodes * Math.max(1, targets);
+    const targetDesc = options.write_mode === "selected"
+      ? `${Math.max(1, targets)} selected database(s)`
+      : `target database "${options.target_label}"`;
+    const msg = `Are you sure you want to write ${newRows} new items?\n\n` +
+      `This will create ${newCodes} new CoPOS item(s) × ${Math.max(1, targets)} target(s) = ${newRows} new row(s) in ${targetDesc}.\n` +
+      `Tick "Do not create new items" to update existing products only.`;
+    if (!window.confirm(msg)) {
+      logLine("Import cancelled — new items confirmation declined.");
+      notice("Import cancelled — no changes applied.");
+      return;
+    }
+    logLine(`Confirmed writing ${newRows} new item row(s).`);
+  }
   state.busy = true;
   $("applyPlanBtn").disabled = true;
   let added = 0, updated = 0, skipped = 0, conflicts = 0, createdDb = false, errors = 0;
