@@ -44,19 +44,25 @@
   Web shared `public/category-changes.js` loaded on `/inventory/` and
   `/spoilage/` adds admin/manager header **Categories** modal (audit table,
   source/target/note preview, submit approval button, request list with admin
-  Approve & apply / Reject). Production pending request **#1** created for
-  **`Bakery & Bread → Bread`** with preview **109 cloud products** (not applied;
-  waiting for admin approval in UI). Shell cache `spoiled-rotten-shell-v29`;
+  Approve & apply / Reject). Desktop parity added same day: shared
+  `category_changes_ui.py` + WorkflowClient category methods + **Categories…**
+  button in WorkflowWindow (manager preview/submit, admin Approve & apply /
+  Reject confirmations, audit tab with category counts/registry/aisle breakdown
+  and missing/unused/similar notes). Production request **#1**
+  `Bakery & Bread → Bread` was approved by **Zack** and applied to **109 cloud
+  products** across 12 aisles (old registry label soft-deleted); desktop
+  production window loaded 62 categories/1 request read-only (button disabled
+  because request now applied). Run desktop Sync Data pull to align local old
+  labels. Shell cache `spoiled-rotten-shell-v29`;
   deployed Worker **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`**. Live read-only
   checks: unauth 401, admin audit 200 (62 categories, 0 missing registry, 10
   unused, 0 pending before request), preview 109 products, production browser
   header **Categories** + modal + pending request + Approve button verified.
   Tests: web **79/79** (+3 category-change suites: audit/roles, preview/request/
   approve merge+registry repair/CAS/duplicate, reject/orphan merge); desktop
-  inventory **149/149**, spoilage **39/39**, copos-bridge **48/48**, copos-sim
-  **42/42**. Note: approval UI is currently web; desktop parity for request
-  creation/approval remains a follow-up. No production product categories were
-  changed by approval yet.
+  inventory **149/149** (+1 smoke for the new desktop window run manually, suite
+  count unchanged), spoilage **39/39**, copos-bridge **48/48**, copos-sim
+  **42/42**. Desktop approval parity complete; request #1 was applied by Zack.
 - **Price batches layer (2026-12-20)** — staged SRP/Cost changes with
   approval, scheduling, auto/manual apply and rollback landed web + desktop,
   without any CoPOS reads/writes (works solely on cloud inventory; ready for a
