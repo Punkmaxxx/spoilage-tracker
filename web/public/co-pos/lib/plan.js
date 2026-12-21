@@ -339,7 +339,18 @@ export function buildImportPlan(coposInputItems, catalog, options = {}) {
   const selectedFields = resolveFieldSelection(options.fields);
   const mapping = options.mapping || {};
   const targetLabel = options.target_label || mapping.target_label || "copos-import";
-  const catalogNorm = filterCatalogByDbs(normalizeCatalog(catalog), options.db_slugs);
+  let catalogNorm = filterCatalogByDbs(normalizeCatalog(catalog), options.db_slugs);
+  if (options.target_only) {
+    // Single-target item import: match/write only the chosen target database.
+    const tSlug = cleanText(options.target_slug || "");
+    const tLabel = cleanText(targetLabel);
+    const products = (catalogNorm.products || []).filter((p) => {
+      const slug = cleanText(p.db_slug || p.source_slug);
+      if (tSlug) return slug === tSlug;
+      return cleanText(p.source_db) === tLabel;
+    });
+    catalogNorm = { ...catalogNorm, products };
+  }
   const revCats = reverseCategoryMap(mapping);
   const categoriesByCode = options.categories_by_code || {};
   const localByKey = new Map();

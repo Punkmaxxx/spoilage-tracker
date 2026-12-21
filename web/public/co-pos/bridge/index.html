@@ -110,12 +110,12 @@
         <div id="importFileSummary" class="summary-grid"></div>
       </div>
       <div class="card panel-card" id="importScopeCard">
-        <div class="panel-title"><h2>2. Databases to update</h2></div>
-        <p class="hint">Only checked inventory databases are matched and updated by item or count imports. This is the same selection used by Export → CoPOS; new items go to the target database chosen below. Uncheck databases you do not want touched.</p>
+        <div class="panel-title"><h2>2. Counts &amp; export scope</h2></div>
+        <p class="hint">These checkboxes choose databases for <strong>counts</strong> compare/apply and are shared with Export → CoPOS. <strong>Item imports use only the single Target database chosen in section 3</strong> — matching, updates and new items all go to that one database, never to multiple selected databases.</p>
         <div id="importDbPicker" class="db-picker"></div>
         <div class="options-row">
           <button id="importDbAllBtn" class="btn small" type="button">Select all databases</button>
-          <span class="hint">Single-database imports update only that database.</span>
+          <span class="hint">Counts imports update only checked databases; item imports follow Target database below.</span>
         </div>
       </div>
 
@@ -136,12 +136,12 @@
           <button id="fieldsCostsBtn" class="btn small" type="button">Costs only</button>
           <button id="fieldsPricesBtn" class="btn small" type="button">Prices only</button>
         </div>
-        <p class="hint">Field/heading-only import: untick fields you do not want touched. Matching still uses UPC/alt codes. Vendor Code → Vendor, Unit Cost → Cost, and Price fill empty fields and conflict when different — tick "Overwrite differing fields" to amend existing entries. To amend existing products only, also tick "Do not create new items".</p>
+        <p class="hint">Field/heading-only import: untick fields you do not want touched. Matching still uses UPC/alt codes. Vendor Code → Vendor, Unit Cost → Cost, and Price fill empty fields and conflict when different — tick "Overwrite differing fields" to amend existing entries. To amend existing products only, also tick "Do not create new items". All item updates and new items go only to the single Target database selected here (all databases are listed).</p>
         <div class="options-row">
           <label class="check-label"><input id="optOverwrite" type="checkbox"> Overwrite differing fields</label>
           <label class="check-label"><input id="optOverwriteQty" type="checkbox"> Overwrite quantities (requires Qty selected)</label>
           <label class="check-label"><input id="optNoNew" type="checkbox"> Do not create new items</label>
-          <label>Target database:
+          <label>Import target database (single database — match &amp; write):
             <select id="targetSelect" class="input"></select>
           </label>
           <label id="newTargetWrap">New database label <input id="newTargetInput" class="input" type="text" value="copos-import" maxlength="60"></label>

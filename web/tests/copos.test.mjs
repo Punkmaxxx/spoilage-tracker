@@ -418,3 +418,31 @@ test("buildImportPlan uses staged ITMCAT category reference descriptions", () =>
   });
   assert.equal(p.entries[0].fill.category, "Snack Zone");
 });
+
+
+test("item imports with target_only match/write only the single target database (not other selected DBs)", () => {
+  const catalog = makeCatalog();
+  const items = plan.parseCoposItemsFromRows([
+    { code: "012000161001", description: "Cheerios", unit_srp: "6.49", qty_on_hand: "9" },
+  ]);
+  // Target B while both A and B are in db_slugs: only B may match.
+  const bPlan = plan.buildImportPlan(items, catalog, {
+    fields: ["price"], target_label: "B", target_slug: "b", target_only: true, db_slugs: ["a", "b"],
+  });
+  assert.equal(bPlan.local_rows, 2);
+  const bm = bPlan.entries.find((e) => e.status === "matched");
+  assert.equal(bm.local.db_slug, "b");
+  // Target A only: B's identical UPC must not be updated/selected.
+  const aPlan = plan.buildImportPlan(items, catalog, {
+    fields: ["price"], target_label: "A", target_slug: "a", target_only: true, db_slugs: ["a", "b"],
+  });
+  const am = aPlan.entries.find((e) => e.status === "matched");
+  assert.equal(am.local.db_slug, "a");
+  assert.equal(aPlan.entries.filter((e) => e.local && e.local.db_slug !== "a").length, 0);
+  // New target: no matches anywhere, all entries new.
+  const nPlan = plan.buildImportPlan(items, catalog, {
+    fields: ["price"], target_label: "Brand New", target_slug: "brand-new", target_only: true, db_slugs: null,
+  });
+  assert.equal(nPlan.local_rows, 0);
+  assert.equal(nPlan.entries[0].status, "new");
+});

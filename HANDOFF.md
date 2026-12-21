@@ -21,7 +21,8 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
-- **UI fixes — category audit layout + price-batch auto-detect (2026-12-20)** — category audit modal got dedicated responsive CSS (`public/category-changes.css`): wider card (up to 1080px), stacked bordered panels, CSS-grid fields, wrap-friendly aisle chips/table with min-width override, mobile breakpoints; similar-name review now only normalized-equal or 1-letter edit-distance variants (false substring warnings like Meat↔Frozen Meat removed); form values persist across re-renders and stale Working… notice removed. Price batches add_lines now supports auto-detect by UPC when db_slug is blank/auto (manager only editable aisles), with explicit wrong-aisle error naming where product actually exists (`found in dairy`); web Add price line defaults to Auto-detect aisle, preserves failed inputs, desktop combo gains Auto-detect option. Production diagnosed screenshot: UPC **812813025510** (`Fruity Punch`) is in cloud **dairy** (cost $2.97, no SRP), not baking. Shell cache `spoiled-rotten-shell-v31`; Worker **`001f0f0d-78a8-4204-b788-c9881eb452ab`**; browser read-only check verified Auto-detect default + layout metrics; tests web **80/80**, inventory **149/149**, spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**.
+- **CoPOS Bridge import target + desktop source fixes (2026-12-20)** — web Import ← CoPOS: bottom Import target database is authoritative single destination for item imports and now lists all cloud databases (+ New database label…); `buildImportPlan` target_only filter and server `handleBridgeImportItems` restrict matched updates + new items to that target, even if multiple top checkboxes are selected; top bar renamed Counts & export scope (counts compare/apply unchanged). Desktop: `default_barcode_dir` prefers barcode-inventory databases folder over copos-sim.db; Import tab adds visible Database/source bar with Folder/DB file/Barcode DBs/Reload; Xvfb smoke verified 18 scope vars and all target choices. Web tests 81/81 (+target isolation/new-target), bridge 48/48; Worker `472139fe-58f1-4233-abb1-b97a7c74e633`, shell v32.
+- **UI fixes — category audit layout + price-batch auto-detect (2026-12-20)** — category audit modal got dedicated responsive CSS (`public/category-changes.css`): wider card (up to 1080px), stacked bordered panels, CSS-grid fields, wrap-friendly aisle chips/table with min-width override, mobile breakpoints; similar-name review now only normalized-equal or 1-letter edit-distance variants (false substring warnings like Meat↔Frozen Meat removed); form values persist across re-renders and stale Working… notice removed. Price batches add_lines now supports auto-detect by UPC when db_slug is blank/auto (manager only editable aisles), with explicit wrong-aisle error naming where product actually exists (`found in dairy`); web Add price line defaults to Auto-detect aisle, preserves failed inputs, desktop combo gains Auto-detect option. Production diagnosed screenshot: UPC **812813025510** (`Fruity Punch`) is in cloud **dairy** (cost $2.97, no SRP), not baking. Shell cache `spoiled-rotten-shell-v32`; Worker **`472139fe-58f1-4233-abb1-b97a7c74e633`**; browser read-only check verified Auto-detect default + layout metrics; tests web **81/81**, inventory **149/149**, spoilage **39/39**, copos-bridge **48/48**, copos-sim **42/42**.
 - **Category parity & approval layer (2026-12-20)** — diagnosed a real
   desktop→cloud category mismatch: local desktop category edits/new labels
   (`Bread`, `Deserts`) did not propagate all cloud product rows (`Bakery &
@@ -54,12 +55,12 @@
   products** across 12 aisles (old registry label soft-deleted); desktop
   production window loaded 62 categories/1 request read-only (button disabled
   because request now applied). Run desktop Sync Data pull to align local old
-  labels. Shell cache `spoiled-rotten-shell-v31`;
-  deployed Worker **`001f0f0d-78a8-4204-b788-c9881eb452ab`**. Live read-only
+  labels. Shell cache `spoiled-rotten-shell-v32`;
+  deployed Worker **`472139fe-58f1-4233-abb1-b97a7c74e633`**. Live read-only
   checks: unauth 401, admin audit 200 (62 categories, 0 missing registry, 10
   unused, 0 pending before request), preview 109 products, production browser
   header **Categories** + modal + pending request + Approve button verified.
-  Tests: web **80/80** (+3 category-change suites: audit/roles, preview/request/
+  Tests: web **81/81** (+3 category-change suites: audit/roles, preview/request/
   approve merge+registry repair/CAS/duplicate, reject/orphan merge); desktop
   inventory **149/149** (+1 smoke for the new desktop window run manually, suite
   count unchanged), spoilage **39/39**, copos-bridge **48/48**, copos-sim
@@ -85,8 +86,8 @@
   add/remove, approve/apply/rollback confirmations); desktop shared
   `price_batches_ui.py` + `WorkflowClient` price methods adds **Price batches…**
   button inside WorkflowWindow. Latest deployed Worker
-  **`001f0f0d-78a8-4204-b788-c9881eb452ab`**, shell
-  `spoiled-rotten-shell-v31`. Live read-only checks: unauth `/api/price-batches`
+  **`472139fe-58f1-4233-abb1-b97a7c74e633`**, shell
+  `spoiled-rotten-shell-v32`. Live read-only checks: unauth `/api/price-batches`
   401, admin GET 200 with 0 batches/can_approve true; production browser showed
   header button, modal, empty state and new-draft form; desktop Xvfb logged-in
   PriceBatchesWindow showed Connected/0 batches with fake client and production
@@ -133,7 +134,7 @@
   Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
   WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
   login/list/restore/logout against local Worker. Latest deployed Worker
-  **`001f0f0d-78a8-4204-b788-c9881eb452ab`** (shell `spoiled-rotten-shell-v31`); finished-task visibility
+  **`472139fe-58f1-4233-abb1-b97a7c74e633`** (shell `spoiled-rotten-shell-v32`); finished-task visibility
   added: web/desktop task filters expose **Finished tasks** (status done) and
   **All tasks**, task type `planogram_reset` displays as **Aisle reset** (corrected
   spelling of the request), and Inbox fixes: missing `POST /api/workflow/inbox/read`

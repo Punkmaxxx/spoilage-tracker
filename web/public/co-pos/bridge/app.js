@@ -250,33 +250,42 @@ function setTab(tab) {
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
+function slugifyLabel(label) {
+  return String(label || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "database";
+}
 function renderTargetSelect() {
   if (!state.catalog || !$("targetSelect")) return;
   const sel = $("targetSelect");
   const prev = sel.value;
-  const dbs = state.catalog.databases.filter((d) => state.selectedDbs.has(d.slug));
+  // All inventory databases are available as a single import target (not just
+  // the checkbox scope above, which remains for Export/counts scope).
+  const dbs = state.catalog.databases || [];
   const existing = dbs.map((d) => `<option value="${esc(d.slug)}">${esc(d.label)} (${d.count})</option>`).join("");
-  const hasCoposImport = dbs.some((d) => d.slug === "copos-import");
   sel.innerHTML = `${existing}<option value="__new__">+ New database label…</option>`;
   if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
-  else if (hasCoposImport) sel.value = "copos-import";
+  else if (state.selectedDbs.size === 1) sel.value = [...state.selectedDbs][0];
+  else if (dbs.some((d) => d.slug === "copos-import")) sel.value = "copos-import";
   else if (dbs.length) sel.value = dbs[0].slug;
   else sel.value = "__new__";
   updateNewTargetVisibility();
   sel.onchange = () => { updateNewTargetVisibility(); clearPlan(); };
+}
+function chosenTarget() {
+  const sel = $("targetSelect");
+  if (!sel) return { slug: "", label: "copos-import", isNew: true };
+  if (sel.value === "__new__") {
+    const label = ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
+    return { slug: slugifyLabel(label), label, isNew: true };
+  }
+  const db = (state.catalog?.databases || []).find((d) => d.slug === sel.value);
+  return { slug: sel.value, label: db ? db.label : sel.value, isNew: false };
 }
 function updateNewTargetVisibility() {
   const wrap = $("newTargetWrap");
   if (!wrap) return;
   wrap.classList.toggle("hidden", $("targetSelect")?.value !== "__new__");
 }
-function chosenTargetLabel() {
-  const sel = $("targetSelect");
-  if (!sel) return "copos-import";
-  if (sel.value === "__new__") return ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
-  const db = state.catalog?.databases.find((d) => d.slug === sel.value);
-  return db ? db.label : ($("newTargetInput")?.value || "copos-import").trim() || "copos-import";
-}
+function chosenTargetLabel() { return chosenTarget().label; }
 function selectedFieldsFromUi() {
   const boxes = [...document.querySelectorAll("#fieldChecks input[data-field]")];
   const sel = boxes.filter((b) => b.checked).map((b) => b.dataset.field);
@@ -428,7 +437,7 @@ function renderImportFileSummary() {
     $("itemsImportOptions").classList.remove("hidden");
     renderTargetSelect();
     updateNewTargetVisibility();
-    $("planMeta").textContent = `${d.rows.length} row(s) parsed — fields selectable; match by canonical UPC/alt code against ${state.catalog?.products.length || 0} cloud product rows.`;
+    $("planMeta").textContent = `${d.rows.length} row(s) parsed — item imports match and write only the single Target database selected below.`;
     logLine(`Rows ready for bridge import: ${d.rows.length}.`);
   } else if (d.kind === "counts") {
     $("countsImportOptions").classList.remove("hidden");
@@ -460,17 +469,20 @@ function previewPlan() {
   if (!state.importData || state.importData.kind !== "items") return;
   let fields;
   try { fields = selectedFieldsFromUi(); } catch (err) { notice(err.message, true); return; }
+  const target = chosenTarget();
+  if (target.isNew && !target.label) { notice("Enter a new target database label.", true); return; }
   const options = {
     fields,
     overwrite: Boolean($("optOverwrite").checked),
     overwrite_qty: Boolean($("optOverwriteQty").checked),
     apply_new: !Boolean($("optNoNew").checked),
-    target_label: chosenTargetLabel(),
+    target_label: target.label,
+    target_slug: target.slug,
+    target_only: true,
     mapping: effectiveCategoryMapping(state.catalog, state.mapping),
-    db_slugs: [...state.selectedDbs],
+    db_slugs: target.isNew ? null : [target.slug],
     categories_by_code: state.categoryReference || {},
   };
-  if (!options.db_slugs.length) { notice("Select at least one database in '2. Databases to update'.", true); return; }
   try {
     const plan = buildImportPlan(state.importData.rows, state.catalog, options);
     state.importPlan = { plan, options };

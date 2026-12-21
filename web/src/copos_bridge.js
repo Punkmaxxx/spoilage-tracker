@@ -155,16 +155,16 @@ export async function handleBridgeImportItems(request, env, auth) {
   const categoriesByCode = sanitizeCategoryReference(body.categories_by_code);
   const coposItems = parseCoposItemsFromRows(body.rows);
   if (!coposItems.length) return apiError("bad_input", "No usable CoPOS item rows found.", 400);
+  // Single-target item import: the target database dropdown is authoritative,
+  // so matched products and new items are only written to that database.
+  const targetDb = catalog.databases.find((d) => d.slug === targetSlug) || null;
   const plan = buildImportPlan(coposItems, catalog, {
-    fields: selectedFields, mapping, target_label: targetLabel, db_slugs: dbSlugs,
+    fields: selectedFields, mapping, target_label: targetLabel,
+    target_slug: targetSlug, target_only: true,
+    db_slugs: targetDb ? [targetSlug] : null,
     categories_by_code: categoriesByCode,
   });
   const qtyAllowed = plan.selected_fields === null || plan.selected_fields.includes("qty_on_hand");
-  const targetDb = catalog.databases.find((d) => d.slug === targetSlug) || null;
-  if (dbSlugs && targetDb && !dbSlugs.includes(targetSlug)) {
-    return apiError("bad_input",
-      "The target database for new items must be one of the selected databases, or a new database label.", 400);
-  }
   const hasNew = plan.entries.some((e) => e.status === "new" && e.fill && e.fill.upc);
   const matchedEntries = plan.entries.filter((e) => e.status === "matched");
   const newEntries = applyNew ? plan.entries.filter((e) => e.status === "new" && e.fill?.upc) : [];
