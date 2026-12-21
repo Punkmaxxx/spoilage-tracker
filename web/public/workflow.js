@@ -24,7 +24,7 @@
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const esc = (v) => String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const TYPE_LABELS = { counts: "Counts", markdowns: "Markdowns", planogram_reset: "Planogram reset", receiving: "Receiving", custom: "Custom" };
-  const STATUS_LABELS = { open: "Open", in_progress: "In progress", blocked: "Blocked", done: "Done" };
+  const STATUS_LABELS = { open: "Open", in_progress: "In progress", blocked: "Blocked", done: "Finished" };
   const PRIORITY_LABELS = { low: "Low", normal: "Normal", high: "High", urgent: "Urgent" };
   const KIND_LABELS = { task_assigned: "Assignment", task_updated: "Task update", task_comment: "Task note", mention: "Mention", conflict: "Conflict", activity: "Activity" };
   const ROLE_LABELS = { admin: "Admin", manager: "Manager", staff: "Staff", readonly: "Read-only" };
@@ -485,7 +485,7 @@
 
   function tasksHtml() {
     const f = state.filters;
-    const statuses = [["active", "Active (not done)"], ["open", "Open"], ["in_progress", "In progress"], ["blocked", "Blocked"], ["done", "Done"], ["all", "All"]];
+    const statuses = [["active", "Active tasks (not finished)"], ["open", "Open"], ["in_progress", "In progress"], ["blocked", "Blocked"], ["done", "Finished tasks"], ["all", "All tasks"]];
     const types = [["", "All types"], ...Object.entries(TYPE_LABELS)];
     const realAssigneeOpts = [`<option value="">All assignees</option>`, ...state.directory.map((u) => `<option value="${esc(u.username)}" ${f.assignee === u.username ? "selected" : ""}>${esc(u.display_name || u.username)}</option>`)];
     const aisleOpts = [`<option value="">All accessible aisles</option>`, ...(state.session?.aisles || []).map((a) => `<option value="${esc(a.slug)}" ${f.db_slug === a.slug ? "selected" : ""}>${esc(a.label || a.slug)}</option>`)];
@@ -495,6 +495,7 @@
         <select data-wf-filter="assignee">${realAssigneeOpts.join("")}</select>
         <select data-wf-filter="db_slug">${aisleOpts.join("")}</select>
         <span class="wf-grow"></span>
+        <button type="button" class="btn wf-btn${f.status === "done" ? " primary" : ""}" data-wf-show-finished>${f.status === "done" ? "Back to active tasks" : "Finished tasks"}</button>
         ${canManageTasks() ? `<button type="button" class="btn primary wf-btn" data-wf-new-task>New task</button>` : ""}
         <button type="button" class="btn wf-btn" data-wf-refresh>Refresh</button>
       </div>
@@ -505,7 +506,7 @@
         ${notesHtml(state.taskView)}
       </div>` : ""}
       <div class="wf-list">
-        ${state.tasks.length ? state.tasks.map((t) => taskCardHtml(t)).join("") : `<div class="wf-empty">No tasks${f.status === "active" ? " (done tasks are hidden — choose Done or All to see them)" : ""}.${canManageTasks() ? " Use New task to assign counts, markdowns, planogram resets or receiving." : " Tasks assigned to your aisles will appear here."}</div>`}
+        ${state.tasks.length ? state.tasks.map((t) => taskCardHtml(t)).join("") : `<div class="wf-empty">No tasks${f.status === "active" ? " — finished tasks are hidden; choose Finished tasks (or All tasks) to see them" : ""}${f.status === "done" ? " marked finished yet" : ""}.${canManageTasks() ? " Use New task to assign counts, markdowns, planogram resets or receiving." : " Tasks assigned to your aisles will appear here."}</div>`}
       </div>`;
   }
 
@@ -602,6 +603,14 @@
       return el ? el.getAttribute(name) : null;
     };
     if (t.closest("[data-wf-refresh]")) { loadActiveTab(); return; }
+    if (t.closest("[data-wf-show-finished]")) {
+      state.filters.status = state.filters.status === "done" ? "active" : "done";
+      state.taskView = null;
+      state.notes = [];
+      try { renderLoading(); await loadTasks(); } catch (err) { setNotice(err.message, true); }
+      renderLoaded();
+      return;
+    }
     if (t.closest("[data-wf-new-task]")) {
       state.taskForm = { mode: "new", busy: false }; state.taskView = null; state.notes = []; render();
       return;
@@ -743,7 +752,9 @@
       if (!task) return;
       try {
         await patchTask(task, { status: t.value });
-        setNotice(`Task status changed to ${STATUS_LABELS[t.value] || t.value}.`);
+        setNotice(t.value === "done"
+          ? "Task marked finished — use Finished tasks to view completed work."
+          : `Task status changed to ${STATUS_LABELS[t.value] || t.value}.`);
         await loadTasks();
       } catch (err) { setNotice(err.message, true); }
       render();

@@ -58,10 +58,14 @@
   Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
   WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
   login/list/restore/logout against local Worker. Latest deployed Worker
-  **`c6899e4c-f6cf-4cb8-a575-04574f1b5d1d`**; production read-only checks
-  passed: `/workflow.js`, `/workflow.css`, `/sw.js` (v23), unauth workflow
-  401, admin session 18 aisles/6 users, empty inbox/tasks, production UI
-  header Inbox/Tasks/Users and admin Users manager opened without mutations.
+  **`bd5dbf90-bdd3-4f4f-9c71-92d3c36ad478`** (shell `spoiled-rotten-shell-v24`); finished-task visibility
+  added: web/desktop task filters expose **Finished tasks** (status done) and
+  **All tasks**, plus a one-click Finished/Back-to-active button, and the
+  completion UI label is `Finished`; notices point to Finished tasks after
+  completing a task. Production read-only check confirmed the finished task
+  created on the store account rendered under Finished tasks with completed-by
+  metadata; earlier checks passed `/workflow.js`, `/workflow.css`, `/sw.js`,
+  unauth workflow 401, admin session 18 aisles/6 users, UI header/modal.
   Note: `d1_migrations` now lists 0001-0013; future migration commands use
   `migrations apply` or the documented `--file` flow.
 - **Data quality tools + CoPOS adapter contract/backups quick wins (2026-12-20)** —

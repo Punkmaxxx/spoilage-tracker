@@ -180,6 +180,9 @@ test("tasks: manager creates/assigns, staff claims/completes, notes with @mentio
   assert.equal(task.status, "done"); assert.equal(task.completed_by, "Staff One");
   const active = await jbody(await handleWorkflowTasks(req("GET", "/api/workflow/tasks"), env, S, new URL("https://example.test/api/workflow/tasks")));
   assert.equal(active.tasks.some((t) => t.id === created.id), false);
+  const finished = await jbody(await handleWorkflowTasks(req("GET", "/api/workflow/tasks?status=done"), env, S, new URL("https://example.test/api/workflow/tasks?status=done")));
+  assert.equal(finished.tasks.some((t) => t.id === created.id && t.status === "done"), true);
+  assert.equal(finished.tasks.every((t) => t.status === "done"), true);
   const all = await jbody(await handleWorkflowTasks(req("GET", "/api/workflow/tasks?include_done=1"), env, S, new URL("https://example.test/api/workflow/tasks?include_done=1")));
   assert.equal(all.tasks.some((t) => t.id === created.id && t.status === "done"), true);
   res = await handleWorkflowNotes(req("POST", "/api/workflow/notes", { db_slug: "dairy", body: "no" }), env, R, new URL("https://example.test/api/workflow/notes"));
