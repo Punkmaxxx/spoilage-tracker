@@ -21,6 +21,42 @@
 - **MULTI-USER RULE (standing):** the entire system — inventory app, spoilage
   app, and shared D1 database — is meant for multiple employees at once.
   Every change must be safe for concurrent writes and timely refresh.
+- **Category parity & approval layer (2026-12-20)** — diagnosed a real
+  desktop→cloud category mismatch: local desktop category edits/new labels
+  (`Bread`, `Deserts`) did not propagate all cloud product rows (`Bakery &
+  Bread` had 110 cloud / 2 local rows; 108 differing products across aisles).
+  Added D1 migration `0015_category_changes.sql` (`category_change_requests`
+  with kind/old/new/note/status/requester/approver/preview/result/rev; applied
+  production after 20 MB pre-0015 export; `d1_migrations` now 15 rows) and
+  `src/category_changes.js`:
+  - `GET /api/category-changes/audit` — categories with active product counts
+    per aisle, registry membership, missing_registry, unused_registry,
+    near_variants, pending count;
+  - `POST /api/category-changes/preview` — read-only preview old→new with
+    product_count, affected aisles, registry state, warnings, sample;
+  - `GET/POST /api/category-changes` — manager/admin list/create pending merge
+    request (duplicate pending conflict), 403 staff/readonly;
+  - admin-only `POST /api/category-changes/:id/approve|reject` — approve
+    recomputes preview, moves all active `inventory_products` rows old→new
+    across aisles (keyset pagination, rev/update attribution), repairs
+    `inventory_categories` (activate target, soft-delete old), logs activity,
+    stores result; reject leaves products untouched.
+  Web shared `public/category-changes.js` loaded on `/inventory/` and
+  `/spoilage/` adds admin/manager header **Categories** modal (audit table,
+  source/target/note preview, submit approval button, request list with admin
+  Approve & apply / Reject). Production pending request **#1** created for
+  **`Bakery & Bread → Bread`** with preview **109 cloud products** (not applied;
+  waiting for admin approval in UI). Shell cache `spoiled-rotten-shell-v29`;
+  deployed Worker **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`**. Live read-only
+  checks: unauth 401, admin audit 200 (62 categories, 0 missing registry, 10
+  unused, 0 pending before request), preview 109 products, production browser
+  header **Categories** + modal + pending request + Approve button verified.
+  Tests: web **79/79** (+3 category-change suites: audit/roles, preview/request/
+  approve merge+registry repair/CAS/duplicate, reject/orphan merge); desktop
+  inventory **149/149**, spoilage **39/39**, copos-bridge **48/48**, copos-sim
+  **42/42**. Note: approval UI is currently web; desktop parity for request
+  creation/approval remains a follow-up. No production product categories were
+  changed by approval yet.
 - **Price batches layer (2026-12-20)** — staged SRP/Cost changes with
   approval, scheduling, auto/manual apply and rollback landed web + desktop,
   without any CoPOS reads/writes (works solely on cloud inventory; ready for a
@@ -42,8 +78,8 @@
   add/remove, approve/apply/rollback confirmations); desktop shared
   `price_batches_ui.py` + `WorkflowClient` price methods adds **Price batches…**
   button inside WorkflowWindow. Latest deployed Worker
-  **`c5ca11ea-13f2-4b4e-a6f2-aaffaf9929cb`**, shell
-  `spoiled-rotten-shell-v28`. Live read-only checks: unauth `/api/price-batches`
+  **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`**, shell
+  `spoiled-rotten-shell-v29`. Live read-only checks: unauth `/api/price-batches`
   401, admin GET 200 with 0 batches/can_approve true; production browser showed
   header button, modal, empty state and new-draft form; desktop Xvfb logged-in
   PriceBatchesWindow showed Connected/0 batches with fake client and production
@@ -90,7 +126,7 @@
   Inbox/Tasks/notes/Users UI, staff filtered read aisle UI; desktop
   WorkflowWindow/UserEditor/TaskEditor Xvfb verified, real WorkflowClient
   login/list/restore/logout against local Worker. Latest deployed Worker
-  **`c5ca11ea-13f2-4b4e-a6f2-aaffaf9929cb`** (shell `spoiled-rotten-shell-v28`); finished-task visibility
+  **`b576fc1f-10cf-43a5-86ac-75ead3da08a5`** (shell `spoiled-rotten-shell-v29`); finished-task visibility
   added: web/desktop task filters expose **Finished tasks** (status done) and
   **All tasks**, task type `planogram_reset` displays as **Aisle reset** (corrected
   spelling of the request), and Inbox fixes: missing `POST /api/workflow/inbox/read`

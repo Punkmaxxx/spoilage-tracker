@@ -16,6 +16,7 @@ import * as coposSim from "./copos_sim.js";
 import * as coposBridge from "./copos_bridge.js";
 import * as workflow from "./workflow.js";
 import * as priceBatches from "./price_batches.js";
+import * as categoryChanges from "./category_changes.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
@@ -128,6 +129,18 @@ async function handleApi(request, env, url, ctx) {
   }
   if (/^\/api\/price-batches\/\d+(\/(approve|apply|rollback))?$/.test(path)) {
     return priceBatches.handlePriceBatches(request, env, auth, url);
+  }
+  if (path === "/api/category-changes" && (method === "GET" || method === "POST")) {
+    return categoryChanges.handleCategoryChanges(request, env, auth, url);
+  }
+  if (path === "/api/category-changes/audit" && method === "GET") {
+    return categoryChanges.handleCategoryChanges(request, env, auth, url);
+  }
+  if (path === "/api/category-changes/preview" && method === "POST") {
+    return categoryChanges.handleCategoryChanges(request, env, auth, url);
+  }
+  if (/^\/api\/category-changes\/\d+\/(approve|reject)$/.test(path)) {
+    return categoryChanges.handleCategoryChanges(request, env, auth, url);
   }
   if (path === "/api/history") {
     if (method !== "GET") return apiError("method_not_allowed", "Method not allowed.", 405);
