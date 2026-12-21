@@ -15,11 +15,14 @@ import * as dataQuality from "./data_quality.js";
 import * as coposSim from "./copos_sim.js";
 import * as coposBridge from "./copos_bridge.js";
 import * as workflow from "./workflow.js";
+import * as priceBatches from "./price_batches.js";
 
 async function runScheduledTask(env) {
   // Shared by the native scheduled() trigger and the protected /api/run-cron
   // endpoint used by external schedulers when Cloudflare cron is unavailable.
-  return invprod.drainLookupQueue(env, { limit: 3 });
+  const lookupDrain = await invprod.drainLookupQueue(env, { limit: 3 });
+  const priceAutoApply = await priceBatches.applyDuePriceBatches(env);
+  return { lookupDrain, priceAutoApply };
 }
 
 async function handleRunCron(request, env, ctx) {
@@ -119,6 +122,12 @@ async function handleApi(request, env, url, ctx) {
   }
   if (path === "/api/workflow/inbox" && (method === "GET" || method === "POST")) {
     return workflow.handleWorkflowInbox(request, env, auth, url);
+  }
+  if (path === "/api/price-batches" && (method === "GET" || method === "POST")) {
+    return priceBatches.handlePriceBatches(request, env, auth, url);
+  }
+  if (/^\/api\/price-batches\/\d+(\/(approve|apply|rollback))?$/.test(path)) {
+    return priceBatches.handlePriceBatches(request, env, auth, url);
   }
   if (path === "/api/history") {
     if (method !== "GET") return apiError("method_not_allowed", "Method not allowed.", 405);
