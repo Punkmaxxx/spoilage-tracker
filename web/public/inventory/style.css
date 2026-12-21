@@ -197,7 +197,7 @@ label { font-size: 13px; color: var(--text); }
   border-radius: 12px;
   position: relative;
 }
-table { width: 100%; border-collapse: collapse; min-width: 1120px; }
+table { width: 100%; border-collapse: collapse; min-width: 1180px; table-layout: fixed; }
 thead th {
   position: sticky;
   top: 0;
@@ -227,7 +227,6 @@ tbody td {
   border-top: 1px solid #f0f0f3;
   font-size: 14px;
   white-space: nowrap;
-  max-width: 300px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -244,7 +243,20 @@ tbody tr.selected td { outline: 1px solid var(--accent); }
 
 td.stock, th.stock { text-align: right; }
 
-/* Right-side compact price/cost/vendor columns (desktop table) */
+/* Fixed compact column widths (desktop table): short Size/Brand/Category and
+   price/cost/vendor stay compact while Product takes remaining width. */
+#entriesTable { table-layout: fixed; }
+#headRow th[data-col="status"] { width: 84px; }
+#headRow th[data-col="upc"] { width: 118px; }
+#headRow th[data-col="brand"] { width: 100px; }
+#headRow th[data-col="category"] { width: 138px; }
+#headRow th[data-col="size"] { width: 92px; }
+#headRow th[data-col="srp"] { width: 52px; }
+#headRow th[data-col="cost"] { width: 52px; }
+#headRow th[data-col="vendor"] { width: 76px; }
+#headRow th[data-col="stock"] { width: 44px; }
+#headRow th[data-col="last_scanned"] { width: 104px; }
+#headRow th[data-col="database"] { width: 90px; }
 #headRow th[data-col="srp"],
 #headRow th[data-col="cost"],
 #headRow th[data-col="vendor"],
@@ -252,12 +264,8 @@ td.stock, th.stock { text-align: right; }
   padding-left: 7px;
   padding-right: 7px;
 }
-#headRow th[data-col="srp"],
-#headRow th[data-col="cost"],
-#headRow th[data-col="stock"] { width: 58px; }
-#headRow th[data-col="vendor"] { width: 88px; }
 tbody td.vendor-col {
-  max-width: 90px;
+  max-width: none;
   padding-left: 7px;
   padding-right: 7px;
   overflow: hidden;
@@ -267,6 +275,7 @@ tbody td.vendor-col {
   font-size: 13px;
 }
 tbody td.stock { font-variant-numeric: tabular-nums; padding-left: 7px; padding-right: 7px; }
+tbody td.cat-cell select.inline-category { min-width: 0; max-width: 100%; }
 
 td.status-cell { font-weight: 600; }
 td.empty-title { color: #999; }
@@ -400,7 +409,7 @@ td.status-cell.missing { color: #8a5a00; }
 td.cat-cell { padding-top: 4px; padding-bottom: 4px; overflow: visible; }
 select.inline-category {
   width: 100%;
-  min-width: 130px;
+  min-width: 0;
   max-width: 210px;
   border: 1px solid var(--border);
   border-radius: 6px;
