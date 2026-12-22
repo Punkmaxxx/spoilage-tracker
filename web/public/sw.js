@@ -1,5 +1,5 @@
 // Spoiled Rotten service worker — caches the app shell so both apps can open offline.
-const CACHE_NAME = "spoiled-rotten-shell-v45";
+const CACHE_NAME = "spoiled-rotten-shell-v46";
 const SHELL = [
   "/",
   "/landing.css",
