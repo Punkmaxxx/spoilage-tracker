@@ -16,6 +16,9 @@ run_worker_first = true
 [observability]
 enabled = true
 
+[triggers]
+crons = ["*/15 * * * *"]
+
 [vars]
 STORE_TZ = "America/New_York"
 REPORT_DAYS = "6"
