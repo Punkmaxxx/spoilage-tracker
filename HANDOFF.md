@@ -40,7 +40,7 @@
   folder defaults to sibling `barcode-inventory/databases` (upstream
   `ReferenceCatalog` default); no prototype `data/` requirement in `main()`
   (`prepare_demo.py` optionally copies into git-ignored `data/`).
-- **Tests (2026-12-24, all green):** `test_spoilage.py` **57/57** (Xvfb);
+- **Tests (2026-12-24, all green):** `test_spoilage.py` **58/58** (Xvfb);
   `spoilage_qt/tests` **42/42**; `suiteqt/tests` **36/36** (offscreen, temp
   synthetic data, no network):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s spoilage_qt/tests -q`
