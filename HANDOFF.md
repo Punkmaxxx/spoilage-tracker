@@ -16,6 +16,15 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Table UX + parity fixes**: expiry Status pills (Expired/Today/Tomorrow/
+  In 2 days/upcoming/OK) with Columns menu (show/hide/reorder/reset via
+  QSettings), sticky Status column, Ctrl+C/copy context menu, non-blocking
+  toasts, consistent Interactive headings; screenshot-only 180 s safety
+  timer (no forced normal-use exit), read-only deep-link parity, Enter
+  no-op on location step, pre-dialog export emptiness check, 10M Audit
+  stock spin range, cloud-Worker recipients copy, conflict(s) summary
+  wording, prototype title/stub removal. Tests: `spoilage_qt` 45,
+  `suiteqt` 40.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
@@ -30,7 +39,7 @@
 - **New layout:** `spoilage_qt/` (`app.py`, `dialogs.py`, `models.py`,
   `tracker_bridge.py`, `prepare_demo.py`, `tests/`), shared `suiteqt/`
   (byte-identical across the four desktop repos: theme/models/widgets/scan/
-  dialogs/workers/workflow_ui/upstream) + `suiteqt/tests/` (framework 18,
+  dialogs/workers/workflow_ui/upstream) + `suiteqt/tests/` (framework 22,
   workflow UI 14, cross-app integration 4). Upstream data/logic modules are
   untouched; `tracker_bridge.py` still imports local modules via
   `suiteqt.upstream` (`SPOILAGE_REPO` / `SUITE_ROOT` overrides).
@@ -47,7 +56,7 @@
   `ReferenceCatalog` default); no prototype `data/` requirement in `main()`
   (`prepare_demo.py` optionally copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** `test_spoilage.py` **58/58** (Xvfb);
-  `spoilage_qt/tests` **42/42**; `suiteqt/tests` **36/36** (offscreen, temp
+  `spoilage_qt/tests` **45/45**; `suiteqt/tests` **40/40** (offscreen, temp
   synthetic data, no network):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s spoilage_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
