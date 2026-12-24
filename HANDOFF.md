@@ -16,6 +16,12 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
+  `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
+  and derives every QSS/inline font size from the effective base size (so a
+  85% system text scale is respected). Overrides: `SUITEQT_UI_FONT`,
+  `SUITEQT_MONO_FONT`, `SUITEQT_FONT_PT`, `SUITEQT_FONT_SCALE`,
+  `SUITEQT_DISABLE_SYSTEM_FONT`.
 - **`spoilage_app.py` launches the PySide6 (Qt 6 Widgets) UI by default** via
   `spoilage_qt.app.main()`; the Tk module stays importable (`test_spoilage.py`
   imports its classes/messagebox patches unchanged) and is the one-release
