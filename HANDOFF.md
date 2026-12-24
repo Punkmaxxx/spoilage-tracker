@@ -16,6 +16,17 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **GUI feature wave (#11/#14/#16a/#20)**: painted expiry dashboard cards
+  (`spoilage_qt/dashboard.py`: next-7-day unit bars, red-flag card, waste
+  trend card; click bars/red-flag card to filter, Clear filters resets);
+  multi-select ExtendedSelection with bulk **Thrown away selected** (marks
+  every remaining unit per selected entry with one confirmation + stock parity
+  sync), bulk **Delete selected**, and **Export selected** CSV/JSON; compact
+  dropdown toolbar (**Entries ▾ / Email ▾ / Data ▾ / Columns ▾**) retaining
+  QAction-compatible attributes; shared Settings dialog (Help → Settings… /
+  Ctrl+,) with theme light/dark/system, table font size, default aisle/source,
+  auto-refresh interval, confirm-before-delete, auto-sync and scheduled-email
+  toggles. Tests: `spoilage_qt` 52, `suiteqt` 51.
 - **Table UX + parity fixes**: expiry Status pills (Expired/Today/Tomorrow/
   In 2 days/upcoming/OK) with Columns menu (show/hide/reorder/reset via
   QSettings), sticky Status column, Ctrl+C/copy context menu, non-blocking
@@ -30,7 +41,7 @@
   Backstock only / Shelf only) + visible match counts; shortcuts and Help→
   Keyboard shortcuts; unsaved-change guards on expiry/audit/throw-away
   dialogs; Help→Health & diagnostics copyable local report. Tests:
-  `spoilage_qt` 49, `suiteqt` 45.
+  `spoilage_qt` 49, `suiteqt` 45 (now 52 / 51 after the GUI feature wave).
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
