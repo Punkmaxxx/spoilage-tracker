@@ -136,7 +136,8 @@ test("inventory web toolbar mirrors desktop menus and adds quick filters + expor
     assert.match(invHtml, new RegExp(`id="${id}"`));
   }
   // CoPOS populate stays a full-stack-only extra (stripped in Groceryslim).
-  assert.ok(!invHtml.includes('id="coposPopulateBtn"') || invHtml.includes('class="menu-item"'));
+  assert.ok(!invHtml.includes('id="coposPopulateBtn"') ||
+    /id="coposPopulateBtn"[^>]*menu-item/.test(invHtml));
   assert.match(invJs, /QUICK_FILTERS_KEY = "inventory_quick_filters_v1"/);
   assert.match(invJs, /function productMissingInfo\(p\)/);
   assert.match(invJs, /function productMatchesQuickFilters\(p\)/);
