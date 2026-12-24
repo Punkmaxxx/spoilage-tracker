@@ -26,7 +26,13 @@
   QAction-compatible attributes; shared Settings dialog (Help → Settings… /
   Ctrl+,) with theme light/dark/system, table font size, default aisle/source,
   auto-refresh interval, confirm-before-delete, auto-sync and scheduled-email
-  toggles. Tests: `spoilage_qt` 52, `suiteqt` 51.
+  toggles. **Contrast/log polish:** compact two-row header (title + subtitle
+  shared row, workflow badge/button right, stats pill + red flag strip below),
+  tighter margins, wrapping dashboard captions, collapsible Activity Log
+  (Hide log / Show log, persisted `ui/spoilage/log_collapsed`), dark-mode
+  pill/level colors registered for live swaps, brighter secondary/disabled
+  text, and theme-aware dialog status colors. Tests: `spoilage_qt` 53,
+  `suiteqt` 53.
 - **Table UX + parity fixes**: expiry Status pills (Expired/Today/Tomorrow/
   In 2 days/upcoming/OK) with Columns menu (show/hide/reorder/reset via
   QSettings), sticky Status column, Ctrl+C/copy context menu, non-blocking
