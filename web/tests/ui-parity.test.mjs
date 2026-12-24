@@ -129,12 +129,14 @@ test("inventory web toolbar mirrors desktop menus and adds quick filters + expor
   // Every old button id remains reachable inside the menus.
   for (const id of [
     "newDbBtn", "manageDbBtn", "bulkCatBtn", "syncDataBtn", "refreshBtn", "editBtn",
-    "qtyPlusBtn", "qtyMinusBtn", "deleteBtn", "relookupBtn", "coposPopulateBtn",
+    "qtyPlusBtn", "qtyMinusBtn", "deleteBtn", "relookupBtn",
     "dataQualityBtn", "undoBtn", "addCatBtn", "manageCatBtn", "auditBtn",
     "inventoryAuditBtn", "anomaliesBtn", "exportCsvBtn", "exportJsonBtn",
   ]) {
     assert.match(invHtml, new RegExp(`id="${id}"`));
   }
+  // CoPOS populate stays a full-stack-only extra (stripped in Groceryslim).
+  assert.ok(!invHtml.includes('id="coposPopulateBtn"') || invHtml.includes('class="menu-item"'));
   assert.match(invJs, /QUICK_FILTERS_KEY = "inventory_quick_filters_v1"/);
   assert.match(invJs, /function productMissingInfo\(p\)/);
   assert.match(invJs, /function productMatchesQuickFilters\(p\)/);
