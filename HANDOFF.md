@@ -14,6 +14,39 @@
 | **Runtime** | Python 3.10+ stdlib + PySide6 6.12 desktop UI (legacy Tk one-release escape hatch) + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
+## Web UI parity (2026-12-24 — local, shell v54)
+
+- **Shared helpers `public/ui.js`:** light/dark/system theme selector in both headers
+  (shared desktop palette, dark contrast tuning, `spoil_theme_v1` persisted, no light
+  flash), `<details class="menu-btn">` dropdown positioning/closing (outside click,
+  Escape, resize/scroll, viewport clamp), and collapsible bottom Activity Log
+  (`Show log` / `Hide log`, per-app persisted open state).
+- **Compact headers + grouped dropdown toolbars:** both apps put title + subtitle on
+  one row beside the stats pill, user/theme controls; old standalone buttons (plus
+  price batches / category changes injected header buttons) now live inside
+  `Databases ▾ / Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾` (inventory)
+  and `Entries ▾ / Email ▾ / Data ▾` (spoilage). All existing button IDs preserved.
+- **Quick filters + export selected:** desktop chip parity — inventory `Missing info`
+  / `Low stock` / `Discontinued`, spoilage `Expiring ≤3d` / `Expired` / `Backstock
+  only` / `Shelf only` — with `Clear filters`, match counts, persisted chip state,
+  and selected-row CSV/JSON export. Activity Log moved below the table on both apps.
+- **Spoilage expiration dashboard cards:** next-7-day units bars, red-flag count/units
+  card, and 7-day waste-trend card (recent vs prior 7 days). Clicking a day bar or
+  red-flag card filters the table; clicking again or `Clear filters` clears (with
+  active filter hint). Pure local data from the loaded entries.
+- **Spoilage multi-select rows:** plain click selects one; Ctrl/⌘-click toggles;
+  Shift-click selects a range in the current sorted order. Multi-selection enables
+  bulk **Thrown away selected** (marks every remaining unit across selected entries
+  with one confirmation, stock parity via normal PATCH), **Delete selected**, and
+  **Export selected**; single-row Details/Edit/Audit stay single-selection.
+- **Service worker:** `spoiled-rotten-shell-v54`, `/ui.js` added to the shell cache.
+  Tests: `tests/ui-parity.test.mjs` (7 tests; web **119/119** green) covering the shared
+  theme helpers, HTML parity markers, dashboard/filter/selection JS, CSS palette and
+  shell cache. Verified in a local browser harness at 780px and 1440px (light + dark):
+  headers, menu clamping, theme/dark contrast, dashboard filter clicks, multi-select
+  bulk labels and collapsible log all behaved. Production is unchanged (**not deployed
+  this round** — live shell remains v53).
+
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
 - **GUI feature wave (#11/#14/#16a/#20)**: painted expiry dashboard cards
