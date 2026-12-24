@@ -44,8 +44,11 @@
   theme helpers, HTML parity markers, dashboard/filter/selection JS, CSS palette and
   shell cache. Verified in a local browser harness at 780px and 1440px (light + dark):
   headers, menu clamping, theme/dark contrast, dashboard filter clicks, multi-select
-  bulk labels and collapsible log all behaved. Production is unchanged (**not deployed
-  this round** — live shell remains v53).
+  bulk labels and collapsible log all behaved. Deployed 2026-12-24: Worker version
+  `381bc386-5940-4813-b40e-1f1e1010b217`, live shell **`spoiled-rotten-shell-v54`**;
+  verified live `/sw.js` v54, `/ui.js` HTTP 200, new HTML markers on `/inventory/` +
+  `/spoilage/`, `/api/health` 200, and `SuiteUi` loaded on the live login page. A
+  previously-open tab needs a reload / hard refresh to replace its old v53 page.
 - **Inventory product modal simplification (2026-12-24):** `/inventory/` edit modal
   omits the legacy **Allergens**, **Ingredients**, and **Nutriments (JSON)** inputs
   (`pfAllergens`/`pfIngredients`/`pfNutriments` removed from markup, `FORM_FIELDS`,
