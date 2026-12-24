@@ -30,7 +30,7 @@
   Backstock only / Shelf only) + visible match counts; shortcuts and Help→
   Keyboard shortcuts; unsaved-change guards on expiry/audit/throw-away
   dialogs; Help→Health & diagnostics copyable local report. Tests:
-  `spoilage_qt` 48, `suiteqt` 45.
+  `spoilage_qt` 49, `suiteqt` 45.
 - **Typography follows the desktop**: `suiteqt/theme.py` reads GNOME
   `font-name` / `monospace-font-name` / `text-scaling-factor` via `gsettings`
   and derives every QSS/inline font size from the effective base size (so a
@@ -62,7 +62,7 @@
   `ReferenceCatalog` default); no prototype `data/` requirement in `main()`
   (`prepare_demo.py` optionally copies into git-ignored `data/`).
 - **Tests (2026-12-24, all green):** `test_spoilage.py` **58/58** (Xvfb);
-  `spoilage_qt/tests` **48/48**; `suiteqt/tests` **45/45** (offscreen, temp
+  `spoilage_qt/tests` **49/49**; `suiteqt/tests` **45/45** (offscreen, temp
   synthetic data, no network):
   `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s spoilage_qt/tests -q`
   and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
