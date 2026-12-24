@@ -11,8 +11,43 @@
 | **Repos** | https://github.com/Punkmaxxx/spoilage-tracker (public, `main`) · private data repo `Punkmaxxx/spoilage-tracker-data` |
 | **Live** | https://spoiled-rotten.date (`/` landing, `/spoilage/`, `/inventory/`, `/co-pos/` simulator & bridge area; also `www`) |
 | **Local path** | `/home/zoat/Public/sandbox/spoilage-tracker` |
-| **Runtime** | Python 3.10+ stdlib Tk GUI/CLI + Cloudflare Worker + D1 (`web/`) |
+| **Runtime** | Python 3.10+ stdlib + PySide6 6.12 desktop UI (legacy Tk one-release escape hatch) + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
+
+## PySide6 desktop UI port-back (2026-12-24 — latest)
+
+- **`spoilage_app.py` launches the PySide6 (Qt 6 Widgets) UI by default** via
+  `spoilage_qt.app.main()`; the Tk module stays importable (`test_spoilage.py`
+  imports its classes/messagebox patches unchanged) and is the one-release
+  escape hatch (`--legacy-tk`, `GROCERY_UI=tk` / `tkinter`; PySide6 import
+  failure warns and falls back to Tk).
+- **New layout:** `spoilage_qt/` (`app.py`, `dialogs.py`, `models.py`,
+  `tracker_bridge.py`, `prepare_demo.py`, `tests/`), shared `suiteqt/`
+  (byte-identical across the four desktop repos: theme/models/widgets/scan/
+  dialogs/workers/workflow_ui/upstream) + `suiteqt/tests/` (framework 18,
+  workflow UI 14, cross-app integration 4). Upstream data/logic modules are
+  untouched; `tracker_bridge.py` still imports local modules via
+  `suiteqt.upstream` (`SPOILAGE_REPO` / `SUITE_ROOT` overrides).
+- **Parity:** full desktop spoilage feature set ported (merged listing,
+  delivery/inventory check with confirm + deep-link prefill, throw-away/edit/
+  delete/details + shared notes, admin Audit stock, undo, expiring report,
+  CSV/JSON export, absolute stock parity mirror, workflow roles/permissions,
+  recipients dialog local + shared cloud schedule, email/sync workers,
+  15s scheduler + shutdown sync). Final CLI flag set adds `--no-parity`,
+  `--shot`, `--mail-config`, `--sync-config`, `--workflow-session`.
+- **Defaults preserved:** `spoilage.db`, `spoilage-mail.json`,
+  `spoilage-sync.json`, `workflow-session.json` next to the scripts; reference
+  folder defaults to sibling `barcode-inventory/databases` (upstream
+  `ReferenceCatalog` default); no prototype `data/` requirement in `main()`
+  (`prepare_demo.py` optionally copies into git-ignored `data/`).
+- **Tests (2026-12-24, all green):** `test_spoilage.py` **57/57** (Xvfb);
+  `spoilage_qt/tests` **42/42**; `suiteqt/tests` **36/36** (offscreen, temp
+  synthetic data, no network):
+  `QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s spoilage_qt/tests -q`
+  and `… -s suiteqt/tests -q` (run with the PySide6 venv interpreter).
+- **Remaining / next:** field sign-off then retire Tk escape hatch/modules;
+  Linux `.deb` PySide6 runtime + data-root split; Windows PyInstaller onedir +
+  per-user Inno Setup on Windows CI. Web/D1 behavior unchanged.
 
 ## Current snapshot (2026-12-23 — authoritative)
 
