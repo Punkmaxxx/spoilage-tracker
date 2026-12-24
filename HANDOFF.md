@@ -46,6 +46,13 @@
   headers, menu clamping, theme/dark contrast, dashboard filter clicks, multi-select
   bulk labels and collapsible log all behaved. Production is unchanged (**not deployed
   this round** — live shell remains v53).
+- **Inventory product modal simplification (2026-12-24):** `/inventory/` edit modal
+  omits the legacy **Allergens**, **Ingredients**, and **Nutriments (JSON)** inputs
+  (`pfAllergens`/`pfIngredients`/`pfNutriments` removed from markup, `FORM_FIELDS`,
+  metadata ids and element cache). Values remain in product data/exports/sync and
+  untouched when other fields save. `tests/ui-parity.test.mjs` asserts the removed
+  inputs are absent; desktop `ProductDetailsDialog` / Tk `DetailPopover` mirror this
+  and renamed the image button to **Image** (barcode-inventory commit).
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
