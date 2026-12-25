@@ -61,7 +61,9 @@
 
 - **GUI feature wave (#11/#14/#16a/#20)**: painted expiry dashboard cards
   (`spoilage_qt/dashboard.py`: next-7-day unit bars, red-flag card, waste
-  trend card; click bars/red-flag card to filter, Clear filters resets);
+  trend card; click bars/red-flag card to filter, Clear filters resets; waste
+  trend converts UTC `updated_at`/`recorded_at` timestamps to the local
+  calendar day so evening throw-aways count as today);
   multi-select ExtendedSelection with bulk **Thrown away selected** (marks
   every remaining unit per selected entry with one confirmation + stock parity
   sync), bulk **Delete selected**, and **Export selected** CSV/JSON; compact
@@ -74,8 +76,8 @@
   tighter margins, wrapping dashboard captions, collapsible Activity Log
   (Hide log / Show log, persisted `ui/spoilage/log_collapsed`), dark-mode
   pill/level colors registered for live swaps, brighter secondary/disabled
-  text, and theme-aware dialog status colors. Tests: `spoilage_qt` 53,
-  `suiteqt` 53.
+  text, and theme-aware dialog status colors. Tests: `spoilage_qt` **53**,
+  `suiteqt` **54**.
 - **Table UX + parity fixes**: expiry Status pills (Expired/Today/Tomorrow/
   In 2 days/upcoming/OK) with Columns menu (show/hide/reorder/reset via
   QSettings), sticky Status column, Ctrl+C/copy context menu, non-blocking
