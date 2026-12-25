@@ -14,7 +14,10 @@
 | **Runtime** | Python 3.10+ stdlib + PySide6 6.12 desktop UI (legacy Tk one-release escape hatch) + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
-## Web UI parity (2026-12-24 — local, shell v54)
+## Web UI parity (2026-12-24 — live, shell v55)
+
+- **PLU suffix cross-check for zero-padded UPCs (2026-12-24):** web `src/copos_lookup.js` + `public/co-pos/lib/{format,plan,amend}.js` and desktop `copos-bridge` now translate zero-padded PLU-style UPCs (5+ leading zeros) by checking the last **3–6 digits** against CoPOS code/alt_code (`000000050128 → 50128 POTATO SALAD`, `000000050111 → 50111 TURKEY & BRIE SANDWICH`; `.PLU` forms included). Target lookup returns `match_method: "plu_suffix"` and the Populate modal shows **Matched via PLU suffix cross-check (last 3–6 digits)**; bulk imports only fall back on incomplete/not-found local rows and skip ambiguous suffix collisions; amend and web simulator candidates use the same helper. **Deployed live**: Worker **`8edeae1f-91ce-469e-a2e0-4b45f20a9e5c`**, shell **`spoiled-rotten-shell-v55`**; live read-only lookup `000000050128` → matched / `plu_suffix` / `50128` POTATO SALAD; web tests **122/122** (narrowed `tests/copos-lookup.test.mjs`, `copos.test.mjs`, `copos-amend.test.mjs`); live `/sw.js` v55, unauth lookup 401, `/api/health` 200. Reload open tabs for v55.
+- **Web UI parity (local shell v54)**:
 
 - **Modern-minimal Graphite + Teal desktop UI refresh (2026-12-24):** shared
   `suiteqt/theme.py` now ships neutral graphite surfaces, restrained teal
