@@ -59,6 +59,9 @@
 
 ## PySide6 desktop UI port-back (2026-12-24 — latest)
 
+- **Compact non-bold buttons (2026-12-24):** shared `suiteqt/theme.py` now
+  sizes `QPushButton`/`QToolButton` at `0.84×` base font, weight 400 (primary
+  500), 4×9px padding / 6px radius so labels fit; no behavior/count changes.
 - **GUI feature wave (#11/#14/#16a/#20)**: painted expiry dashboard cards
   (`spoilage_qt/dashboard.py`: next-7-day unit bars, red-flag card, waste
   trend card; click bars/red-flag card to filter, Clear filters resets; waste
