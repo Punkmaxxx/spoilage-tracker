@@ -14,8 +14,9 @@
 | **Runtime** | Python 3.10+ stdlib + PySide6 6.12 desktop UI (legacy Tk one-release escape hatch) + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
-## Web UI parity (2026-12-24 — live, shell v55)
+## Web UI parity (2026-12-25 — live, shell v56)
 
+- **Not found hidden/view toggle + unknown-last sorting (2026-12-25):** `/inventory/` hides unknown products (`lookup_status` not `found`, `manually_populated=0`) from the normal table; **Product ▾ → Show not found products (N)** (synced with the **Not found (N)** quick chip) isolates them, counts update live, Clear filters restores the normal view; in-flight scans and Audit catalog mode stay visible, manual-populated products are normal rows, all-databases view works too. Sorting groups unknown/no-info rows after identified/manual rows in both directions. **Deployed live**: Worker **`6f149d0c-b463-4edb-95ce-082336b6ab94`**, shell **`spoiled-rotten-shell-v56`**; verified live `/sw.js` v56, `chipNotFoundBtn` in `/inventory/`, JS markers, `/api/health` 200, unauth state 401; web tests **122/122** (slim web omits CoPOS tests and mirrors the same inventory resolution files). Reload open tabs for v56.
 - **PLU suffix cross-check for zero-padded UPCs (2026-12-24):** web `src/copos_lookup.js` + `public/co-pos/lib/{format,plan,amend}.js` and desktop `copos-bridge` now translate zero-padded PLU-style UPCs (5+ leading zeros) by checking the last **3–6 digits** against CoPOS code/alt_code (`000000050128 → 50128 POTATO SALAD`, `000000050111 → 50111 TURKEY & BRIE SANDWICH`; `.PLU` forms included). Target lookup returns `match_method: "plu_suffix"` and the Populate modal shows **Matched via PLU suffix cross-check (last 3–6 digits)**; bulk imports only fall back on incomplete/not-found local rows and skip ambiguous suffix collisions; amend and web simulator candidates use the same helper. **Deployed live**: Worker **`8edeae1f-91ce-469e-a2e0-4b45f20a9e5c`**, shell **`spoiled-rotten-shell-v55`**; live read-only lookup `000000050128` → matched / `plu_suffix` / `50128` POTATO SALAD; web tests **122/122** (narrowed `tests/copos-lookup.test.mjs`, `copos.test.mjs`, `copos-amend.test.mjs`); live `/sw.js` v55, unauth lookup 401, `/api/health` 200. Reload open tabs for v55.
 - **Web UI parity (local shell v54)**:
 
@@ -37,7 +38,7 @@
   price batches / category changes injected header buttons) now live inside
   `Databases ▾ / Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾` (inventory)
   and `Entries ▾ / Email ▾ / Data ▾` (spoilage). All existing button IDs preserved.
-- **Quick filters + export selected:** desktop chip parity — inventory `Missing info`
+- **Quick filters + export selected:** desktop chip parity — inventory `Not found (N)` (unknown rows hidden from the normal view by default; the chip / Product ▾ **Show not found products (N)** toggles isolation for pruning, with unknown rows sorted after identified rows), `Missing info`
   / `Low stock` / `Discontinued`, spoilage `Expiring ≤3d` / `Expired` / `Backstock
   only` / `Shelf only` — with `Clear filters`, match counts, persisted chip state,
   and selected-row CSV/JSON export. Activity Log moved below the table on both apps.
