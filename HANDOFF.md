@@ -16,6 +16,14 @@
 
 ## Web UI parity (2026-12-24 — local, shell v54)
 
+- **Modern-minimal Graphite + Teal desktop UI refresh (2026-12-24):** shared
+  `suiteqt/theme.py` now ships neutral graphite surfaces, restrained teal
+  accent, regular-weight controls (primary 500, KPI values 600), 6–8px radii,
+  flat 1px cards, compact combobox drop-downs, and a color-scheme hint for
+  matching native window title bars; status pills use medium weight. Shared
+  `button_row` action rows wrap via `FlowLayout`; legacy Tk keeps its old
+  palette synced to the new light tokens. Spoilage Qt **53/53** green.
+
 - **Shared helpers `public/ui.js`:** light/dark/system theme selector in both headers
   (shared desktop palette, dark contrast tuning, `spoil_theme_v1` persisted, no light
   flash), `<details class="menu-btn">` dropdown positioning/closing (outside click,
