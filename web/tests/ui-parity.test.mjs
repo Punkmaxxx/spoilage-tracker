@@ -266,6 +266,6 @@ test("mobile card layout constrains long product titles and dialogs within the v
 });
 
 test("service worker caches the shared UI kit and bumps the shell version", () => {
-  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v62|groceryslim-shell-v12)"/);
+  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v63|groceryslim-shell-v12)"/);
   assert.match(swJs, /"\/ui\.js"/);
 });
