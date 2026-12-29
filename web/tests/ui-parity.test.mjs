@@ -317,7 +317,7 @@ test("spoilage Trash can and hidden thrown-away filter are shipped on web", () =
 });
 
 test("service worker caches the shared UI kit and bumps the shell version", () => {
-  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v7[12]|groceryslim-shell-v20)"/);
+  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v7[23]|groceryslim-shell-v20)"/);
   assert.match(swJs, /"\/ui\.js"/);
 });
 
@@ -328,6 +328,11 @@ test("spoilage mode toggle uses two buttons and mobile check actions share a row
   assert.match(spoJs, /el\.modeDeliveryBtn\.addEventListener\("click", \(\) => setScanMode\("delivery"\)\)/);
   assert.match(spoJs, /el\.modeInventoryBtn\.addEventListener\("click", \(\) => setScanMode\("inventory"\)\)/);
   assert.match(spoHtml, /id="checkCancelMobileBtn"[^>]*>Cancel check</);
-  assert.match(spoCss, /#checkStepTotal \.check-total-actions \{ flex-direction: row; flex-wrap: wrap;/);
-  assert.match(spoCss, /#checkStepTotal \.check-total-actions #checkTotalNextBtn \{ order: 3; flex: 0 0 100%;/);
+  assert.match(spoHtml, /id="checkCancelLotsBtn"[^>]*>Cancel check</);
+  assert.match(spoCss, /#checkStepTotal \.check-total-actions,\s*#checkStepLots \.check-lots-actions \{ flex-direction: row; flex-wrap: wrap;/);
+  assert.match(spoCss, /#checkTotalNextBtn,\s*#checkStepLots \.check-lots-actions #checkAddBtn \{ order: 3; flex: 0 0 100%;/);
+  assert.match(spoCss, /#checkModal\[data-step="lots"\] \.check-footer-cancel \{ display: none; \}/);
+  assert.match(spoCss, /@media \(min-width: 701px\) \{ \.check-inline-cancel \{ display: none; \} \}/);
+  assert.match(spoJs, /el\.checkModal\.dataset\.step = step;/);
+  assert.match(spoJs, /el\.checkCancelLotsBtn\.addEventListener\("click", closeModal\)/);
 });

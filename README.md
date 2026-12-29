@@ -58,9 +58,9 @@ the deletion time and days left.
 
 ## Mobile inventory-check action row + spoilage mode toggle buttons (2026-12-28 — latest)
 
-- **Inventory check total step (mobile ≤700px):** **Back** and **Cancel check** now share one row — Back left, Cancel check right-aligned — with the full-width blue **Continue** button below them (desktop keeps Cancel check in the footer).
+- **Inventory check steps (mobile ≤700px):** the total step shows **Back** (left) + **Cancel check** (right) on the top row and the full-width blue **Continue** button below; the lots step shows **Remove last** (left) + **Cancel check** (right) on the top row and the full-width blue **Add lot** button below. The footer Cancel check is hidden on those mobile steps (`#checkModal[data-step]`) so exactly one Cancel check is visible per step; desktop hides the inline mobile cancels (`.check-inline-cancel`) and keeps the single footer Cancel check.
 - **Mode control:** the spoilage toolbar mode toggle is again two buttons — **Delivery check-in** / **Inventory check** (`#modeDeliveryBtn` / `#modeInventoryBtn`, active button accented, disabled for read-only roles) instead of the `<select>` dropdown.
-- **Verified/deploy:** web tests **156/156**, `node --check` clean. Worker **`3b7bc839-664e-4c74-9f2f-ae65e29886de`**, shell **`spoiled-rotten-shell-v72`**; live `/api/health` 200, live `/sw.js` v72 (cache-busted), `/spoilage/` has `modeDeliveryBtn`/`modeInventoryBtn` and no `modeSelect`, `/spoilage/style.css` has the single-row action layout and `/spoilage/app.js` wires the mode buttons; mobile 390px geometry verified (Back/Cancel check y=446, Continue full-width y=496 blue `rgb(0,122,255)`). No D1 migration; no production rows written.
+- **Verified/deploy:** web tests **156/156**, `node --check` clean. Worker **`1c73d4b0-57a9-4d81-b255-0a38ec876e4c`**, shell **`spoiled-rotten-shell-v73`**; live `/api/health` 200, live `/sw.js` v73 (cache-busted), `/spoilage/` has `modeDeliveryBtn`/`modeInventoryBtn` and no `modeSelect`, has `checkCancelLotsBtn` + `check-footer-cancel`; mobile 390px geometry verified (total: Back/Cancel y=446, Continue y=496 w=312; lots: Remove last/Cancel y=495, Add lot y=545 w=312; 1 visible Cancel check each; desktop 1280: footer Cancel only). No D1 migration; no production rows written.
 
 ## Local↔web UI & feature parity wave (2026-12-28)
 

@@ -2221,6 +2221,7 @@ function effectivePermissions() {
   function checkShowStep(step) {
     if (!state.check) return;
     state.check.step = step;
+    el.checkModal.dataset.step = step;
     el.checkStepLocation.classList.toggle("hidden", step !== "location");
     el.checkStepTotal.classList.toggle("hidden", step !== "total");
     el.checkStepLots.classList.toggle("hidden", step !== "lots");
@@ -3641,6 +3642,7 @@ function effectivePermissions() {
     el.checkTotalBackBtn.addEventListener("click", checkTotalBack);
     el.checkTotalNextBtn.addEventListener("click", checkSubmitTotal);
     if (el.checkCancelMobileBtn) el.checkCancelMobileBtn.addEventListener("click", closeModal);
+    if (el.checkCancelLotsBtn) el.checkCancelLotsBtn.addEventListener("click", closeModal);
     el.checkTotalInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); checkSubmitTotal(); }
     });
@@ -3823,7 +3825,7 @@ function effectivePermissions() {
       "checkStepLocation", "checkStepTotal", "checkStepLots", "checkStepConfirm",
       "checkConfirmSummary", "checkConfirmBackBtn", "checkConfirmSaveBtn",
       "checkShelfBtn", "checkBackBtn", "checkTotalLabel", "checkTotalInput",
-      "checkTotalBackBtn", "checkTotalNextBtn", "checkCancelMobileBtn", "checkLotsHeading",
+      "checkTotalBackBtn", "checkTotalNextBtn", "checkCancelMobileBtn", "checkCancelLotsBtn", "checkLotsHeading",
       "checkProgress", "checkDate", "checkQty", "checkRemoveBtn", "checkAddBtn",
       "checkLotsList", "checkError", "checkCancelBtn",
       "recipientsModal", "recipientsSource", "recipientsList",

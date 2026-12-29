@@ -16,9 +16,9 @@
 
 ## Mobile inventory-check action row + spoilage mode toggle buttons (2026-12-28 — latest)
 
-- **Inventory check total step (mobile ≤700px):** **Back** and **Cancel check** share one row — Back left, Cancel check right-aligned — with the full-width blue **Continue** button below; desktop keeps Cancel check in the footer.
+- **Inventory check steps (mobile ≤700px):** total step = **Back** (left) + **Cancel check** (right) on the top row with the full-width blue **Continue** button below; lots step = **Remove last** (left) + **Cancel check** (right) on the top row with the full-width blue **Add lot** button below. The footer Cancel check is hidden on those steps on mobile (`#checkModal[data-step]`) so exactly one Cancel check shows; desktop hides the inline cancels (`.check-inline-cancel`) and keeps the single footer Cancel check.
 - **Mode control:** spoilage toolbar mode toggle is again two buttons — **Delivery check-in** / **Inventory check** (`#modeDeliveryBtn` / `#modeInventoryBtn`, active accented, disabled for read-only roles) instead of the `<select>` dropdown.
-- **Verified/deploy:** web tests **156/156**, `node --check` clean. Worker **`3b7bc839-664e-4c74-9f2f-ae65e29886de`**, shell **`spoiled-rotten-shell-v72`**; live `/api/health` 200, live `/sw.js` v72, `/spoilage/` has `modeDeliveryBtn`/`modeInventoryBtn` and no `modeSelect`; mobile 390px geometry verified. No D1 migration; no production rows written.
+- **Verified/deploy:** web tests **156/156**, `node --check` clean. Worker **`1c73d4b0-57a9-4d81-b255-0a38ec876e4c`**, shell **`spoiled-rotten-shell-v73`**; live `/api/health` 200, live `/sw.js` v73, `/spoilage/` has `modeDeliveryBtn`/`modeInventoryBtn` and no `modeSelect`, has `checkCancelLotsBtn` + `check-footer-cancel`; mobile 390px geometry verified (1 visible Cancel check each step; desktop 1280 footer Cancel only). No D1 migration; no production rows written.
 
 ## Local↔web UI & feature parity wave (2026-12-28)
 
