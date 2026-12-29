@@ -205,9 +205,13 @@ function effectivePermissions() {
   function updateModeButtons() {
     const p = effectivePermissions();
     const inv = state.scanMode === "inventory";
-    if (el.modeSelect) {
-      el.modeSelect.disabled = !p.canWriteSpoilage;
-      el.modeSelect.value = state.scanMode;
+    if (el.modeDeliveryBtn) {
+      el.modeDeliveryBtn.disabled = !p.canWriteSpoilage;
+      el.modeDeliveryBtn.classList.toggle("active", !inv);
+    }
+    if (el.modeInventoryBtn) {
+      el.modeInventoryBtn.disabled = !p.canWriteSpoilage;
+      el.modeInventoryBtn.classList.toggle("active", inv);
     }
     if (el.scanModeHint) {
       el.scanModeHint.textContent = inv
@@ -3626,7 +3630,8 @@ function effectivePermissions() {
     el.reportBtn.addEventListener("click", openReport);
     el.sendEmailBtn.addEventListener("click", sendReportEmail);
     el.recipientsBtn.addEventListener("click", openRecipientsModal);
-    if (el.modeSelect) el.modeSelect.addEventListener("change", () => setScanMode(el.modeSelect.value));
+    el.modeDeliveryBtn.addEventListener("click", () => setScanMode("delivery"));
+    el.modeInventoryBtn.addEventListener("click", () => setScanMode("inventory"));
     if (el.entryQty) el.entryQty.addEventListener("input", updateEntryStockInfo);
     if (el.entryShelfQty) el.entryShelfQty.addEventListener("input", updateEntryStockInfo);
     if (el.entryBackQty) el.entryBackQty.addEventListener("input", updateEntryStockInfo);
@@ -3793,7 +3798,7 @@ function effectivePermissions() {
       "auditCancelBtn", "auditSaveBtn",
       "undoModal", "undoWho", "undoList", "undoEmpty", "undoError", "undoCancelBtn", "undoApplyBtn",
       "trashModal", "trashSummary", "trashList", "trashEmpty", "trashError", "trashCloseBtn", "trashRestoreBtn",
-      "sendEmailBtn", "recipientsBtn", "modeSelect", "scanModeHint", "showThrownBtn", "syncNowBtn",
+      "sendEmailBtn", "recipientsBtn", "modeDeliveryBtn", "modeInventoryBtn", "scanModeHint", "showThrownBtn", "syncNowBtn",
       "columnsMenu", "columnsPanel",
       "redFlagBanner", "exportCsvBtn", "exportJsonBtn", "exportSelCsvBtn", "exportSelJsonBtn",
       "chipExpiringBtn", "chipExpiredBtn", "chipBackstockBtn", "chipShelfBtn", "chipThrownBtn",

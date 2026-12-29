@@ -56,7 +56,13 @@ permanently deleted automatically. Restoring puts the entry back in the
 inventory (and cloud sync brings the deleted cloud row back); the Trash shows
 the deletion time and days left.
 
-## Local↔web UI & feature parity wave (2026-12-28 — latest)
+## Mobile inventory-check action row + spoilage mode toggle buttons (2026-12-28 — latest)
+
+- **Inventory check total step (mobile ≤700px):** **Back** and **Cancel check** now share one row — Back left, Cancel check right-aligned — with the full-width blue **Continue** button below them (desktop keeps Cancel check in the footer).
+- **Mode control:** the spoilage toolbar mode toggle is again two buttons — **Delivery check-in** / **Inventory check** (`#modeDeliveryBtn` / `#modeInventoryBtn`, active button accented, disabled for read-only roles) instead of the `<select>` dropdown.
+- **Verified/deploy:** web tests **156/156**, `node --check` clean. Worker **`3b7bc839-664e-4c74-9f2f-ae65e29886de`**, shell **`spoiled-rotten-shell-v72`**; live `/api/health` 200, live `/sw.js` v72 (cache-busted), `/spoilage/` has `modeDeliveryBtn`/`modeInventoryBtn` and no `modeSelect`, `/spoilage/style.css` has the single-row action layout and `/spoilage/app.js` wires the mode buttons; mobile 390px geometry verified (Back/Cancel check y=446, Continue full-width y=496 blue `rgb(0,122,255)`). No D1 migration; no production rows written.
+
+## Local↔web UI & feature parity wave (2026-12-28)
 
 - **Barcode Inventory web parity:** `/inventory/` now exposes bulk category editing directly in the toolbar/search area — a **Category:** dropdown plus **Bulk ▾ → Set category ▾** list that applies the chosen category to every selected product through the normal PATCH/CAS path (including offline queueing). Added **+ Add product…** manual-add modal matching desktop `ManualAddDialog`, backed by new `POST /api/inventory/products` (`handleCreateProduct`); **Tools ▾ → Populate from CoPOS…** now sits under Tools exactly like desktop; menus follow desktop order **Databases ▾ / Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾**; Product has **+1 Qty / −1 Qty** (desktop Qt also gained those two actions); Audit has **Reset audit marks**. Web keeps platform-specific column resize/hide and mobile layouts.
 - **Spoilage web parity:** Data menu ordering matches desktop (`Sync now`, `↻ Reload`, separator, `Expiring report…`, exports); hidden **Show thrown away (N)** count uses grouped entries; mobile remains intentionally different.

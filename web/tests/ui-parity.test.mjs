@@ -317,6 +317,17 @@ test("spoilage Trash can and hidden thrown-away filter are shipped on web", () =
 });
 
 test("service worker caches the shared UI kit and bumps the shell version", () => {
-  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v71|groceryslim-shell-v20)"/);
+  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v7[12]|groceryslim-shell-v20)"/);
   assert.match(swJs, /"\/ui\.js"/);
+});
+
+test("spoilage mode toggle uses two buttons and mobile check actions share a row", () => {
+  assert.match(spoHtml, /id="modeDeliveryBtn"[^>]*>Delivery check-in</);
+  assert.match(spoHtml, /id="modeInventoryBtn"[^>]*>Inventory check</);
+  assert.doesNotMatch(spoHtml, /id="modeSelect"/);
+  assert.match(spoJs, /el\.modeDeliveryBtn\.addEventListener\("click", \(\) => setScanMode\("delivery"\)\)/);
+  assert.match(spoJs, /el\.modeInventoryBtn\.addEventListener\("click", \(\) => setScanMode\("inventory"\)\)/);
+  assert.match(spoHtml, /id="checkCancelMobileBtn"[^>]*>Cancel check</);
+  assert.match(spoCss, /#checkStepTotal \.check-total-actions \{ flex-direction: row; flex-wrap: wrap;/);
+  assert.match(spoCss, /#checkStepTotal \.check-total-actions #checkTotalNextBtn \{ order: 3; flex: 0 0 100%;/);
 });

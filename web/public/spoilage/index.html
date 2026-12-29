@@ -120,11 +120,9 @@
 
     <div class="scan-row">
       <span class="mode-toggle" role="group" aria-label="Check-in mode">
-        <label for="modeSelect" class="hint">Mode:</label>
-        <select id="modeSelect" class="mode-select" aria-label="Check-in mode">
-          <option value="delivery">Delivery check-in</option>
-          <option value="inventory">Inventory check</option>
-        </select>
+        <span class="hint">Mode:</span>
+        <button id="modeDeliveryBtn" class="btn mode-btn active" type="button">Delivery check-in</button>
+        <button id="modeInventoryBtn" class="btn mode-btn" type="button">Inventory check</button>
       </span>
       <label for="scanInput">Scan or enter UPC/EAN:</label>
       <input id="scanInput" type="text" inputmode="numeric" autocomplete="off"
