@@ -14,6 +14,14 @@
 | **Runtime** | Python 3.10+ stdlib + PySide6 6.12 desktop UI (legacy Tk one-release escape hatch) + Cloudflare Worker + D1 (`web/`) |
 | **Entry points** | `spoilage_app.py` (desktop GUI), `spoilage_cli.py`, `web/` (Worker) |
 
+## Local↔web UI & feature parity wave (2026-12-28 — latest)
+
+- **Barcode Inventory web parity:** `/inventory/` now exposes bulk category editing directly in the toolbar/search area — a **Category:** dropdown plus **Bulk ▾ → Set category ▾** list that applies the chosen category to every selected product through the normal PATCH/CAS path (including offline queueing). Added **+ Add product…** manual-add modal matching desktop `ManualAddDialog`, backed by new `POST /api/inventory/products` (`handleCreateProduct`); **Tools ▾ → Populate from CoPOS…** now sits under Tools exactly like desktop; menus follow desktop order **Databases ▾ / Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾**; Product has **+1 Qty / −1 Qty** (desktop Qt also gained those two actions); Audit has **Reset audit marks**. Web keeps platform-specific column resize/hide and mobile layouts.
+- **Spoilage web parity:** Data menu ordering matches desktop (`Sync now`, `↻ Reload`, separator, `Expiring report…`, exports); hidden **Show thrown away (N)** count uses grouped entries; mobile remains intentionally different.
+- **CoPOS Bridge web parity:** labels/controls aligned with desktop — **Preview import**, **Apply daily movement**, **Generate CoPOS files…**, **Save ZIP…**, **Create new items** (unchecked by default, same meaning as desktop), **Overwrite existing fields**, **Databases to match/update (import scope)**, **Target database for new items**, plus **Auto-map new** and **Edit selected mapping…** (inline edits remain available).
+- **CoPOS Simulator web parity:** added missing desktop screens/capabilities — reports **3.4 Movement**, **3.7 Returns**, **8.10.7 Missing Cost**, **8.10.2 On Sale**; exports **MOVEMENT.TXT** and **TLOG (txMMDDYY.txt)**; imports for **SA######.TXT sale files** and **location files**; **4.1.1 merge items**, **4.2 merge categories**, **6.9 replace text**, **8.9 price/sale file processing**; **9.8.1 JSON backup download**, **9.8.3 disk usage**, **9.10.6 item count**, **10.9 department list**; desktop-congruent main/submenu labels and informational scope pages (menus 2/5/7, 4.7, 6.10). Platform differences: cloud backup is a JSON snapshot rather than SQLite; movement/TLOG remain export/report outputs (not import files, same as desktop).
+- **Verified/deploy:** web tests **155/155** (new `tests/copos-sim-parity.test.mjs`), upstream inventory Qt **194/194**, staging inventory **194/194**, `node --check` clean. Worker **`18c924b1-1cf8-4539-8c6e-a41822248736`**, shell **`spoiled-rotten-shell-v70`** (slim **`groceryslim-shell-v19`**); live `/api/health` 200, live `/sw.js` v70, `/inventory/` has `bulkCategorySelect`/`manualAddBtn`/`resetAuditBtn`, `/co-pos/sim/app.js` has merge/replace/TLOG/department/backup markers, `/co-pos/bridge/` has new labels, unauth `POST /api/inventory/products`, `GET /api/copos/sim/backup` and `POST /api/copos/sim/merge/items` return 401. No D1 migration; no production rows written.
+
 ## PLU reference prefix cross-check across CoPOS imports (2026-12-28 — latest)
 
 - **Rule:** zero-padded PLU-style local UPCs (5+ leading zeros) now recognise scale-style codes carrying one trailing check/sequence digit after the CoPOS PLU: significant 4-, 6- or 8-digit forms drop the final digit (`000000800235 → 80023`, `000000506670 → 50667`, `000000003032 → 303`), while the prior last-3–6-digit/full-stripped candidates remain. Mirrored in `copos-bridge/normalize.py`, web `public/co-pos/lib/format.js` and `copos-sim/copos_sim_db.py`.
@@ -543,9 +551,11 @@
   items/categories/etc.). Live checks: `/co-pos/`, `/co-pos/sim/`,
   `/co-pos/bridge/`, new assets 200; home + Spoilage/Inventory links;
   shell cache v15; CSP headers; unauthenticated `/api/copos/*` 401. Deploy/
-  migration details in `web/README.md` → "CoPOS area". Web limits: no
-  TLOG/sale-file/movement/location import, no merge or backup download, single
-  tax rate, no local SQLite simulator DB.
+  migration details in `web/README.md` → "CoPOS area". Web limits (current): movement/TLOG are export/report outputs, not import files;
+  simulator backup is a JSON snapshot; single tax rate; cloud D1 replaces the
+  local SQLite simulator DB. Reports, sale/location imports, merge items /
+  categories, replace text, 8.9 price/sale processing, disk usage, item count
+  and department list are all implemented in the web simulator now.
 - **Code audit hardening (2026-12-19)** — audited all five repos and fixed
   concrete findings: Worker sessions are `v3` and bind to the current
   credential (named-user PBKDF2 hash+salt or legacy `APP_PASSWORD`), so
