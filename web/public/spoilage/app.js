@@ -3635,6 +3635,7 @@ function effectivePermissions() {
     el.checkBackBtn.addEventListener("click", () => checkChooseLocation("backstock"));
     el.checkTotalBackBtn.addEventListener("click", checkTotalBack);
     el.checkTotalNextBtn.addEventListener("click", checkSubmitTotal);
+    if (el.checkCancelMobileBtn) el.checkCancelMobileBtn.addEventListener("click", closeModal);
     el.checkTotalInput.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); checkSubmitTotal(); }
     });
@@ -3817,7 +3818,7 @@ function effectivePermissions() {
       "checkStepLocation", "checkStepTotal", "checkStepLots", "checkStepConfirm",
       "checkConfirmSummary", "checkConfirmBackBtn", "checkConfirmSaveBtn",
       "checkShelfBtn", "checkBackBtn", "checkTotalLabel", "checkTotalInput",
-      "checkTotalBackBtn", "checkTotalNextBtn", "checkLotsHeading",
+      "checkTotalBackBtn", "checkTotalNextBtn", "checkCancelMobileBtn", "checkLotsHeading",
       "checkProgress", "checkDate", "checkQty", "checkRemoveBtn", "checkAddBtn",
       "checkLotsList", "checkError", "checkCancelBtn",
       "recipientsModal", "recipientsSource", "recipientsList",
