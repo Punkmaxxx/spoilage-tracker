@@ -73,7 +73,7 @@ both inventories stay in absolute parity. **Exception:** the web-only **Back-sto
 - **Category parity & change approval** — web header **Categories** modal and desktop **Workflow… → Categories…** window (shared `category_changes_ui.py`) audit category labels vs the shared registry, preview merges/renames across all active aisles, submit manager/admin approval requests, and let admins approve & apply (repairs `inventory_categories`, updates all active cloud products) or reject. Migration `0015_category_changes.sql`; request #1 `Bakery & Bread → Bread` was approved by Zack and applied to 109 cloud products. Web audit modal uses dedicated responsive `public/category-changes.css` (up to 1080px, stacked sections, CSS-grid fields, wrapping aisle chips, fixed-layout table with preserved form values; similar-name review normalized-equal or 1-letter variants).
 - **Category management** — **Manage categories…** lists categories with usage counts for the current database; Rename (`PATCH /api/inventory/categories`) updates every active product across all databases and replaces the category row (tombstone old + active new) for desktop sync; Delete (`DELETE /api/inventory/categories`) refuses while any product still uses the category and otherwise tombstones the unused row. Desktop apps queue the same operations with `ensure:true` so unused preset defaults sync too; cloud category tombstones are applied to desktop registries on pull.
 - **Undo changes…** — both web apps show a query window listing the last 10 edits by the signed-in user and allow selecting multiple entries; they are undone newest-first, stopping at the first conflict with a partial-success report. Undo a scan, quantity/field edit, add, delete, thrown-away mark, or inventory-check lot replacement. Stale same-field conflicts are refused (409) until newer edits are undone; entries are removed from history as they are undone.
-- **Sync and offline support** — additive Sync Data, two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
+- **Sync and offline support** — additive Sync Data plus admin override sync (push local deletes/moves/database changes to cloud), two-way desktop↔D1 sync, 30s auto-refresh, service-worker shell, localStorage caches and op-id outboxes.
 - **Mobile support** — mobile camera barcode scanner, compact cards and a read-only scrollable Table mode with heading sorting.
 - **Admin tooling** — users/roles, report recipients, activity log, trigger-protected daily email and lookup-queue drain.
 
@@ -155,10 +155,11 @@ POST   /api/inventory/relookup          {db, upc}
 PATCH  /api/inventory/products/:upc?db=slug
 DELETE /api/inventory/products/:upc?db=slug
 POST   /api/inventory/products/:upc/restore?db=slug  admin/desktop sync: restore a soft-deleted product snapshot (idempotent op_id; used by Undo delete)
-POST   /api/inventory/products/:upc/move   move a product to another aisle database {from_db,to_db,base_rev,discontinued?,op_id}; undoable move-db history
+POST   /api/inventory/products/:upc/move   move a product to another aisle database {from_db,to_db,base_rev,discontinued?,product?,force?,op_id}; undoable move-db history; optional local product snapshot
 POST   /api/inventory/undo              {db, id} selectively undo one of your last-10 inventory edits (409 when newer edits conflict; web UI applies multiple selected ids newest-first)
 POST   /api/inventory/products/quantity-batch  bulk absolute-quantity apply for desktop outbox batching (max 60 items; per-item statuses; idempotent op_id)
 POST   /api/sync/inventory/add          additive-only Sync Data push (missing DBs/categories/products; never overwrites)
+POST   /api/sync/inventory/override     authoritative Sync Data override (admin): local snapshot upsert + delete_keys/delete_databases soft-deletes
 GET    /api/sync/inventory/export       active catalog snapshot (databases + categories + products + rev) for Sync Data pull
 ```
 
@@ -928,7 +929,9 @@ sync uses `cloud_sync.py` with the same additive endpoints.
   `spoilage-tracker` desktop app remains a local-first SQLite copy (local
   backups are its own files; its snapshot sync still uses `spoilage.db` +
   GitHub data repo). Desktop `barcode-inventory` has **Sync Data** manual
-  additive push/pull/merge, backed-up wipe-refresh, a **Live Mode** toggle
+  additive push/pull/merge, an admin **Override cloud with local** mode
+  (pushes local deletes/moves/database changes and backs up the cloud export),
+  backed-up wipe-refresh, a **Live Mode** toggle
   that turns the desktop into a cloud client (disposable mirror, direct cloud
   scans/edits with conflict Keep/Force prompts, 30s background refresh;
   operator/device label via `cloud-sync.json` `"operator"`/`BARCODE_SYNC_ACTOR`
