@@ -397,5 +397,5 @@ test("unknown-product dialog, inventory add deep link and user permission toggle
   assert.match(workflowJs, /data-wf-role-select/);
   assert.match(workflowJs, /permission_catalog/);
   assert.match(workflowJs, /permissions\.\[?/);
-  assert.match(swJs, /const CACHE_NAME = "spoiled-rotten-shell-v8[0-9]"/);
+  assert.match(swJs, /const CACHE_NAME = "(?:spoiled-rotten-shell-v8[0-9]|groceryslim-shell-v2[0-9]|groceryslim-shell-v3[0-9])"/);
 });
