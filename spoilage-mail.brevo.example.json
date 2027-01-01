@@ -6,7 +6,7 @@
   "username": "your-brevo-login-email@example.com",
   "password": "your-brevo-smtp-key",
   "from_addr": "your-verified-sender@example.com",
-  "to_addrs": ["punkmaxx@gmail.com"],
+  "to_addrs": ["store@example.com"],
   "daily_time": "07:00",
   "subject_prefix": "Spoilage report"
 }

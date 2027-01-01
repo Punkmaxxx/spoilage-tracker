@@ -6,7 +6,7 @@
   "username": "your-smtp2go-smtp-user",
   "password": "your-smtp2go-smtp-password",
   "from_addr": "your-verified-sender@example.com",
-  "to_addrs": ["punkmaxx@gmail.com"],
+  "to_addrs": ["store@example.com"],
   "daily_time": "07:00",
   "subject_prefix": "Spoilage report"
 }
