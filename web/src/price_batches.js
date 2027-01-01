@@ -2,6 +2,7 @@
 // auto-apply when due -> rollback using stored previous values.
 import { json, apiError, readJson, nowIso } from "./util.js";
 import { aisleAccessFor, hasPermission } from "./util.js";
+import { recordProvenance } from "./mapping_registry.js";
 
 export const PRICE_BATCH_STATUSES = ["draft", "approved", "scheduled", "applied", "rolled_back"];
 const MAX_LINES = 500;
@@ -239,6 +240,20 @@ async function applyBatchInternal(env, batchId, auth) {
             `UPDATE inventory_products SET ${sets.join(", ")}, rev = rev + 1, updated_at = ?
               WHERE db_slug = ? AND upc = ? AND deleted = 0`
           ).bind(...vals, now, line.db_slug, line.upc).run();
+          try {
+            const prov = [];
+            if (line.new_srp !== null) prov.push({
+              entity_type: "product", entity_key: line.upc, field_name: "srp",
+              value: String(line.new_srp), source_system: "Price batch",
+              source_ref: `#${batchId}`, confidence: 1.0, updated_by: actorName,
+            });
+            if (line.new_cost !== null) prov.push({
+              entity_type: "product", entity_key: line.upc, field_name: "cost",
+              value: String(line.new_cost), source_system: "Price batch",
+              source_ref: `#${batchId}`, confidence: 1.0, updated_by: actorName,
+            });
+            if (prov.length) await recordProvenance(env, auth, prov);
+          } catch (_) { /* provenance best-effort */ }
           detail = bits.join(", ");
           // Previous values are snapshotted at apply time for rollback.
           await env.DB.prepare(
