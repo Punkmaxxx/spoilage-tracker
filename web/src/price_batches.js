@@ -2,7 +2,6 @@
 // auto-apply when due -> rollback using stored previous values.
 import { json, apiError, readJson, nowIso } from "./util.js";
 import { aisleAccessFor, hasPermission } from "./util.js";
-import { recordProvenance } from "./mapping_registry.js";
 
 export const PRICE_BATCH_STATUSES = ["draft", "approved", "scheduled", "applied", "rolled_back"];
 const MAX_LINES = 500;
@@ -252,7 +251,10 @@ async function applyBatchInternal(env, batchId, auth) {
               value: String(line.new_cost), source_system: "Price batch",
               source_ref: `#${batchId}`, confidence: 1.0, updated_by: actorName,
             });
-            if (prov.length) await recordProvenance(env, auth, prov);
+            if (prov.length) {
+              const mod = await import("./mapping_registry.js");
+              if (mod && mod.recordProvenance) await mod.recordProvenance(env, auth, prov);
+            }
           } catch (_) { /* provenance best-effort */ }
           detail = bits.join(", ");
           // Previous values are snapshotted at apply time for rollback.
