@@ -626,6 +626,24 @@ test("bridge web UI exposes Analytics tab and shell cache bumped", () => {
   assert.match(app, /class="analytics-bars"/);
   assert.match(app, /title="\$\{esc\(title\)\}"/);
   assert.ok(!/onclick=/.test(app.slice(app.indexOf("function renderAnalytics"), app.indexOf("async function refreshAnalytics"))));
-  assert.match(sw, /const CACHE_NAME = "spoiled-rotten-shell-v94"/);
+  // Stale-cached bridge HTML (pre-Analytics) must not break boot: every Analytics DOM access is guarded.
+  assert.ok(app.includes('if ($("tabAnalytics")) $("tabAnalytics").classList.toggle'));
+  assert.ok(app.includes('if ($("analyticsPanel")) $("analyticsPanel").classList.toggle'));
+  assert.ok(app.includes('if (tab === "analytics" && $("analyticsPanel")) initAnalytics()'));
+  assert.ok(app.includes('if ($("tabAnalytics")) $("tabAnalytics").addEventListener'));
+  assert.ok(app.includes('if ($("analyticsRefreshBtn")) $("analyticsRefreshBtn").addEventListener'));
+  assert.ok(app.includes('if ($("analyticsExportJsonBtn")) $("analyticsExportJsonBtn").addEventListener'));
+  assert.ok(app.includes('if ($("analyticsDailyCsvBtn")) $("analyticsDailyCsvBtn").addEventListener'));
+  assert.ok(app.includes('if ($("analyticsTopCsvBtn")) $("analyticsTopCsvBtn").addEventListener'));
+  assert.ok(app.includes('const el = $(id);\n    if (el) el.addEventListener("change", () => refreshAnalytics(false));'));
+  assert.ok(app.includes('if (!$("analyticsPanel")) return;'));
+  assert.ok(app.includes('if (!$("analyticsPanel") || !$("analyticsSummary")) return;'));
+  assert.ok(app.includes('if (!$("analyticsPanel") || !state.analyticsResult) return;'));
+  for (const line of app.split("\n")) {
+    if (/\$\("(tabAnalytics|analyticsRefreshBtn|analyticsExportJsonBtn|analyticsDailyCsvBtn|analyticsTopCsvBtn)"\)\.addEventListener/.test(line)) {
+      assert.ok(/^\s*if \(\$\("[^"]+"\)\)/.test(line), `unguarded analytics binding: ${line.trim()}`);
+    }
+  }
+  assert.match(sw, /const CACHE_NAME = "spoiled-rotten-shell-v95"/);
   assert.match(sw, /const CACHE_NAME = "spoiled-rotten-shell-v[0-9]+"/);
 });
